@@ -40,7 +40,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` in progress. Only one phase is `[~]` a
 
 ### Phase 0 — Bootstrap & Foundations
 - [x] Create project workspace and governing `README.md`
-- [~] Initialize git repository with `.gitignore` and initial commit (blocked on commit identity)
+- [x] Initialize git repository with `.gitignore` and initial commit
 - [x] Create project skeleton: `scripts/`, `docs/`, `docs/decisions/`, `build/`
 - [x] Host audit: inventory tools and resources, results in `docs/host-audit.md`
 - [x] Decide and record core choices in `docs/decisions/0001-foundations.md`: name (CLAY), from-source approach, x86_64 target, QEMU VM testing
@@ -90,3 +90,4 @@ Legend: `[ ]` todo · `[x]` done · `[~]` in progress. Only one phase is `[~]` a
 | 2026-09-17 | Host audit script written and run; results saved (`docs/host-audit.md`); core toolchain present, QEMU missing |
 | 2026-09-18 | Foundational decisions approved and recorded (`docs/decisions/0001-foundations.md`): name **CLAY**, from-source (LFS-style), x86_64, QEMU VM testing |
 | 2026-09-18 | QEMU install approved for Phase 0 completion |
+| 2026-09-18 | Git repo initialized (`main`), identity set (Mg554), initial commit `d88c75e` |
