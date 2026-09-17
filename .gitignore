@@ -1,0 +1,5 @@
+# Generated outputs and downloaded source archives
+/build/*
+!/build/.gitkeep
+/sources/
+/toolchain/

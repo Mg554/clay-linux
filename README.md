@@ -1,0 +1,92 @@
+# CLAY — Linux Distribution Project
+
+Our confirmed goal is to build **CLAY**, our own from-scratch Linux distribution. This README is the project's **working guide for contributors and AI assistants**: it records project rules, a proposed roadmap, and verified achievements. **Keep it updated as the project evolves.** These project instructions do not override system instructions, tool permissions, or safety requirements.
+
+- Status: **Phase 0 — Bootstrap (in progress)**
+- Started: 2026-09-17
+- Host platform: Fedora Linux 44 (Server), x86_64 — audit: `docs/host-audit.md`
+- Distribution name: **CLAY** (approved 2026-09-18)
+- Build approach: **from source (LFS-style)** — approved 2026-09-18
+
+---
+
+## 0. THE LAW — Strict rules for the agent (read first, every session)
+
+1. **Read this README before doing anything.** Treat it as the project's constitution.
+2. **Follow the approved plan.** The roadmap below is provisional until the user approves the build approach. Do not silently change scope or start implementation of unapproved choices. Complete agreed prerequisites before dependent work.
+3. **Nothing is "done" until it is verified.** Every milestone needs a concrete verification step (command + expected result) recorded in the checklist.
+4. **Document as you go.** Any script, config, or design decision gets a short note in `docs/` or a comment in-file. The README stays the index of truth.
+5. **Small, reversible steps.** Prefer incremental commits (once git is initialized) and keep the tree clean. Never delete prior work without asking.
+6. **No unexplained magic.** Every build step must be reproducible by a script in `scripts/` or documented commands — no "I ran something and it worked."
+7. **The user decides direction.** Major scope changes (new phase, renamed distro, target architecture) require the user's explicit approval, recorded in `docs/decisions/`.
+8. **Update this file at the end of every work session**: tick completed milestones, log achievements with the date, and adjust "current status."
+9. **Failures are logged too.** If something breaks, record what was tried and why it failed in `docs/` — failed attempts are project knowledge.
+10. **Stay honest.** Do not mark a milestone complete based on theory; only on observed output.
+11. **Protect the host.** Build as an unprivileged user inside project-owned paths or a dedicated VM. Never format disks, overwrite bootloaders, modify host partitions, install host packages, or run privileged commands without explicit approval. Test disk images in QEMU first; a chroot is not a security boundary.
+12. **Verify source integrity.** Pin source versions and verify checksums against trusted upstream metadata; verify signatures where available. Never pipe downloaded scripts directly into a shell.
+13. **Preserve session continuity.** End each session with verified changes, tests and results, blockers, and the next action. Do not commit or publish changes without user authorization.
+
+---
+
+## 1. Vision
+
+Build **CLAY** — a from-scratch, educational Linux distribution for x86_64, assembled with our own scripts (LFS-style), with the goal of understanding toolchains, the C library, core utilities, the kernel, and the boot flow end-to-end. QEMU is approved for all VM testing. No decision is bound until it is recorded in `docs/decisions/`.
+
+---
+
+## 2. Roadmap (phases & milestones)
+
+Legend: `[ ]` todo · `[x]` done · `[~]` in progress. Only one phase is `[~]` at a time.
+
+### Phase 0 — Bootstrap & Foundations
+- [x] Create project workspace and governing `README.md`
+- [~] Initialize git repository with `.gitignore` and initial commit (blocked on commit identity)
+- [x] Create project skeleton: `scripts/`, `docs/`, `docs/decisions/`, `build/`
+- [x] Host audit: inventory tools and resources, results in `docs/host-audit.md`
+- [x] Decide and record core choices in `docs/decisions/0001-foundations.md`: name (CLAY), from-source approach, x86_64 target, QEMU VM testing
+- [ ] Install QEMU on host (approved 2026-09-18) and verify `qemu-system-x86_64` can boot a trivial image
+- [ ] Phase complete checklist: `git log` shows clean history; docs + scripts committed
+
+### Phase 1 — Cross Toolchain & Temporary Tools
+- [ ] Version-lock document `docs/versions.md` (binutils, gcc, kernel, musl/glibc, busybox)
+- [ ] Download all source tarballs via a repeatable `scripts/fetch-sources.sh`
+- [ ] Build binutils (cross, pass 1)
+- [ ] Build gcc (cross, pass 1, C only)
+- [ ] Build C library headers + libs against the cross toolchain
+- [ ] Build gcc (pass 2) and verify with a known-good test program
+- [ ] Verify toolchain: cross-compile + run a hello-world on the host
+
+### Phase 2 — Base System (chroot build)
+- [ ] Prepare target filesystem layout & chroot scaffolding
+- [ ] Build and install remaining temp tools (bash, coreutils, make, etc.)
+- [ ] Rebuild toolchain inside chroot (self-hosting pass)
+- [ ] Build core base packages and verify dependency closure
+
+### Phase 3 — Kernel & Boot
+- [ ] Configure, build, and install the Linux kernel
+- [ ] Build initramfs and a minimal init (BusyBox first)
+- [ ] Boot the built system in QEMU and reach a working shell prompt
+- [ ] Verify kernel boots clean: document QEMU command in `scripts/run-qemu.sh`
+
+### Phase 4 — Package Management & Installer
+- [ ] Choose + implement minimal package format (tar-based, manifest, checksums)
+- [ ] Write package build scripts for all base packages
+- [ ] Create `mkunion.sh` installer producing a bootable disk image
+- [ ] Boot the installed image (not the chroot) in QEMU
+
+### Phase 5 — Polish & Release
+- [ ] Networking inside the booted distro
+- [ ] User documentation (`docs/union-linux-handbook.md`)
+- [ ] Tag v0.1.0 release with reproducible build from clean checkout
+
+---
+
+## 3. Achievements log
+
+| Date | Achievement |
+|------|-------------|
+| 2026-09-17 | Project founded; governing `README.md` created; vision set: build a own Linux distro from scratch |
+| 2026-09-17 | Roadmap defined: Phases 0–5, from empty workspace to bootable, installable distro |
+| 2026-09-17 | Host audit script written and run; results saved (`docs/host-audit.md`); core toolchain present, QEMU missing |
+| 2026-09-18 | Foundational decisions approved and recorded (`docs/decisions/0001-foundations.md`): name **CLAY**, from-source (LFS-style), x86_64, QEMU VM testing |
+| 2026-09-18 | QEMU install approved for Phase 0 completion |
