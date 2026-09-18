@@ -1,0 +1,142 @@
+# Toolchain build notes
+
+Dated log of build failures, root causes, and resolutions. Keep entries short;
+the fix should also be visible in the relevant `scripts/` file.
+
+## 2026-09-18 — GMP 6.3.0 configure aborts with GCC 16 (host gcc 16.2.1)
+
+**Symptom:** `configure: error: could not find a working compiler` after
+"long long reliability test 1" fails, while a plain `gcc -m64` test program
+builds fine on the same host.
+
+**Root cause:** GCC 16 defaults to the C23 standard, in which an empty
+parameter list `void g(){}` means "no parameters" (previously "unspecified").
+GMP 6.3.0's configure long-long reliability test declares `void g(){}` and
+then calls `g(i, src, n, got, want, 9)` with six arguments. Under C23 this is
+a hard error (`too many arguments to function 'g'; expected 0, have 6`), so
+the test never compiles. GMP 6.3.0 (2023) predates GCC 16.
+
+**Resolution:** build GMP/MPFR/MPC with `CFLAGS="-std=gnu17 -O2"` (GNU17 is
+the last standard permitting the old-style form). Verified: the failing test
+snippet compiles and runs under `-std=gnu17`. Applied in
+`scripts/build-gmp-mpfr-mpc.sh`.
+
+**Watch out:** the same C23-vs-old-source clash can reappear in other pre-2024
+packages; if a configure test fails to compile for no obvious reason, check
+whether it's an old-style prototype issue and consider `-std=gnu17`.
+
+## 2026-09-18 — gcc pass 1 libgcc fails: pthread.h missing (no sysroot yet)
+
+**Symptom:** `gthr-default.h: fatal error: pthread.h: No such file or directory`
+while building libgcc (`unwind-dw2.o`), then `make all` Error 2.
+
+**Root cause:** with `--without-headers` and no sysroot, the pass-1 bootstrap
+compiler still defaulted to the *posix* thread model, so libgcc's gthread shim
+included pthread.h — which cannot exist until glibc is built.
+
+**Resolution:** configure the pass-1 compiler with `--disable-threads`
+(single-thread model: no libc headers referenced) and `--with-newlib`
+(libgcc assumes no target libc). Applied in `scripts/build-gcc-pass1.sh`.
+Pass 2 (final gcc) is built against the new glibc with threads enabled, so the
+real threading support is unaffected.
+
+## 2026-09-18 — gcc pass 1 target runtimes fail to configure (no target libc)
+
+**Symptom:** `configure-target-libatomic/libgomp` → `C compiler cannot create
+executables`; `libquadmath/libssp` → `Link tests are not allowed after
+GCC_NO_EXECUTABLES`; `make all` Error 2.
+
+**Root cause:** the aux target-side runtimes (libgomp, libatomic, libquadmath,
+libssp, libitm, libvtv, libsanitizer, libstdc++) are enabled by default for a
+linux target, but their configure scripts run link tests against the target
+libc, which does not exist yet (`--without-headers` bootstrap). Pass 1 only
+needs `gcc` itself plus libgcc.
+
+**Resolution:** explicitly disable all of them in the pass-1 configure
+(`--disable-lib{atomic,gomp,quadmath,ssp,itm,vtv,sanitizer,stdc++-v3}`).
+Applied in `scripts/build-gcc-pass1.sh`. These runtimes are built properly in
+pass 2, once glibc exists.
+
+## 2026-09-18 — glibc 2.44 `make install` fails on `prefix=` override
+
+**Symptom:** the full glibc cross build succeeded, but `make install
+install_root=… prefix=/usr` aborts:
+`Makerules:914: *** Overriding prefix is not supported. Set DESTDIR instead.`
+
+**Root cause:** glibc 2.44 explicitly forbids overriding `prefix` on the make
+command line. The same /usr value was already set at configure time, so the
+override was redundant anyway.
+
+**Resolution:** drop `prefix=/usr` from the install line and use only
+`make install install_root="$PREFIX"`. (install_root is glibc's classic
+equivalent of DESTDIR and is still honored.) Applied in
+`scripts/build-glibc.sh`. The script is incremental: it no longer wipes the
+build tree on re-run, so the successful compile is reused and only the install
+step re-runs.
+
+## 2026-09-18 — gcc pass 2 configure: `gmp.h: No such file or directory`
+
+**Symptom:** pass-2 configure aborts with "Building GCC requires GMP 4.2+,
+MPFR 3.1.0+ and MPC 0.8.0+", even though `--with-gmp/mpfr/mpc=$PREFIX` pass
+the right `-I`/`-L` flags (visible in config.log). Pass 1 had configured fine
+with identical flags.
+
+**Root cause:** a **header-wipe ordering bug**. `build-linux-headers.sh`
+originally did `rm -rf "$PREFIX/include"` before copying the kernel UAPI
+headers there. That directory also held the gmp/mpfr/mpc headers from
+`build-gmp-mpfr-mpc.sh`. Timeline: gmp/mpfr/mpc → gcc pass 1 (headers still
+present, configure OK) → **linux-headers `rm -rf` wiped them** → glibc (only
+needs kernel headers, unaffected) → gcc pass 2 (gmp.h gone → configure
+fails).
+
+**Resolution:**
+1. Kernel UAPI headers now install to the **sysroot** `$PREFIX/usr/include`
+   (their proper home for `--with-sysroot` compilers); `$PREFIX/include`
+   stays reserved for gcc's host-side deps.
+2. GMP/MPFR/MPC headers re-installed via `make install` in their existing
+   build trees (no rebuild needed).
+Both changes applied to `scripts/build-linux-headers.sh` (and verified by
+re-running gcc pass 2).
+
+## 2026-09-18 — gcc pass 2 libgcc fails: gnu/stubs-32.h missing (multilib)
+
+**Symptom:** `fatal error: gnu/stubs-32.h: No such file or directory` while
+building `x86_64-clay-linux-gnu/32/libgcc` (`generic-morestack.o` via
+`shared-object.mk`); the configure probe had already reported
+`-m32 … ISO C89 … unsupported`.
+
+**Root cause:** for an x86-64 linux target, GCC defaults to **multilib** and
+tries to build a 32-bit libgcc alongside the 64-bit one. Its headers include
+glibc's `gnu/stubs.h`, which on x86_64 references `gnu/stubs-32.h` — but our
+sysroot glibc is 64-bit only, so that file cannot exist.
+
+**Resolution:** configure gcc pass 2 with `--disable-multilib` (CLAY targets
+64-bit only; same choice as LFS). Applied in `scripts/build-gcc-pass2.sh`.
+
+## 2026-09-18 — gcc pass 2 libgcc_s.so link: "cannot find crti.o"
+
+**Symptom:** `ld: cannot find crti.o: No such file or directory` while linking
+`libgcc_s.so` (build-in-tree `xgcc` driver uses `-B$PREFIX/$tgt/lib/`).
+
+**Root cause:** the pass-2 compiler's in-tree driver looks for the target's
+startup objects (`crt1.o/crti.o/crtn.o`) in `$PREFIX/<target>/lib/`, but
+glibc installed them to `$PREFIX/usr/lib64/`.
+
+**Resolution:** seed `$PREFIX/$tgt/lib/` with symlinks to the three crt
+objects from `usr/lib64` before running make (CLFS-style). Applied in
+`scripts/build-gcc-pass2.sh`.
+
+## 2026-09-18 — gcc pass 2 target runtimes: "cannot find Scrt1.o"
+
+**Symptom:** after the crt.o fix, `libgcc` builds, but configure for the target
+runtime libraries (`libgomp`, `libatomic`, `libquadmath`, `libssp`) fails:
+`ld: cannot find Scrt1.o` → `C compiler cannot create executables`.
+
+**Root cause:** gcc pass 2 is configured `--enable-default-pie`, so its test
+executables (and every future executable) are PIE links, which use **Scrt1.o**
+as the startup object. `$PREFIX/$tgt/lib/` had only `crt1.o crti.o crtn.o`
+symlinks; glibc does install `Scrt1.o` (in `$PREFIX/usr/lib64/`), it just
+wasn't seeded.
+
+**Resolution:** add `Scrt1.o` to the crt symlink seed in
+`scripts/build-gcc-pass2.sh` (`crt1.o crti.o crtn.o Scrt1.o`).

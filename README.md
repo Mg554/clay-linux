@@ -50,12 +50,12 @@ Legend: `[ ]` todo · `[x]` done · `[~]` in progress. Only one phase is `[~]` a
 ### Phase 1 — Cross Toolchain & Temporary Tools
 - [x] Version-lock document `docs/versions.md` — binutils 2.46.1, gcc 15.3.0, gmp 6.3.0, mpfr 4.2.2, mpc 1.4.1, glibc 2.44, kernel 6.12.110 (LTS), busybox 1.38.0; all sha256-pinned (decisions: `docs/decisions/0002-toolchain.md`)
 - [x] Download all source tarballs via a repeatable `scripts/fetch-sources.sh` — 8/8 verified (sha256 + GPG where published)
-- [ ] Build binutils (cross, pass 1)
-- [ ] Build gcc (cross, pass 1, C only)
-- [ ] Install Linux UAPI (exported) headers for glibc
-- [ ] Build glibc against the cross toolchain
-- [ ] Build gcc (pass 2) and verify with a known-good test program
-- [ ] Verify toolchain: cross-compile + run a hello-world on the host
+- [x] Build binutils (cross, pass 1) — `scripts/build-binutils-pass1.sh`; verified `x86_64-clay-linux-gnu-ld/as/ar` 2.46.1 in `toolchain/bin/`
+- [x] Build gcc (cross, pass 1, C only) — `scripts/build-gcc-pass1.sh`; `x86_64-clay-linux-gnu-gcc (GCC) 15.3.0` emits x86-64 ELF objects with no libc (libgcc pthread.h + target-runtime issues documented in `docs/toolchain-notes.md`)
+- [x] Install Linux UAPI (exported) headers for glibc — `scripts/build-linux-headers.sh`; `linux/version.h` = 6.12.110 in `toolchain/include/`
+- [x] Build glibc against the cross toolchain — **glibc 2.44 built + installed to sysroot `toolchain/usr/` via `scripts/build-glibc.sh`** (verified: libc.so.6, libm.so.6, libpthread.so.0, crt*.o, stdio.h etc.; kernel headers merged into sysroot)
+- [x] Build gcc (pass 2) and verify with a known-good test program
+- [x] Verify toolchain: cross-compile + run a hello-world on the host
 
 ### Phase 2 — Base System (chroot build)
 - [ ] Prepare target filesystem layout & chroot scaffolding
@@ -95,4 +95,12 @@ Legend: `[ ]` todo · `[x]` done · `[~]` in progress. Only one phase is `[~]` a
 | 2026-09-18 | Toolchain decisions recorded (`docs/decisions/0002-toolchain.md`): **glibc**, kernel series **6.12 LTS**, version-lock + sha256/GPG policy; Phase 0 **complete** |
 | 2026-09-18 | Version lock `docs/versions.md`: 8 packages pinned (binutils, gcc, gmp, mpfr, mpc, glibc, linux, busybox) |
 | 2026-09-18 | `scripts/fetch-sources.sh` written and run: all 8 source tarballs downloaded over HTTPS and verified (**8/8 sha256 OK**, GPG Good signatures for GNU + busybox, kernel hash matches kernel.org) |
+| 2026-09-18 | Cross **binutils 2.46.1** (pass 1) built via `scripts/build-binutils-pass1.sh`; `x86_64-clay-linux-gnu-ld/as/ar` verify in `toolchain/bin/` |
+| 2026-09-18 | **GMP 6.3.0 / MPFR 4.2.2 / MPC 1.4.1** static libs built into `toolchain/lib/` via `scripts/build-gmp-mpfr-mpc.sh` (resolved GCC-16/C23 configure incompatibility, see `docs/toolchain-notes.md`) |
+| 2026-09-18 | Cross **gcc 15.3.0 (pass 1)** built via `scripts/build-gcc-pass1.sh` — C only, `--without-headers`, verified emitting x86-64 ELF objects (2 build issues fixed + logged: pthread.h via `--disable-threads --with-newlib`; target runtimes via `--disable-lib{…}`) |
+| 2026-09-18 | **Linux 6.12.110 UAPI headers** installed into `toolchain/include/` via `scripts/build-linux-headers.sh` (`linux/version.h` = 396398) |
+| 2026-09-18 | **glibc 2.44** cross-built and installed into the sysroot (`toolchain/usr/`) via `scripts/build-glibc.sh` — libc/libm/libpthread + crt objects + headers verified; installed with `install_root` only (2.44 forbids `prefix=` override, logged in `docs/toolchain-notes.md`)
+| 2026-09-18 | Cross **gcc 15.3.0 (pass 2)** built via `scripts/build-gcc-pass2.sh` — canonical cross compiler with `--with-sysroot`, `--enable-default-pie/ssp`; 3 pass-2 issues fixed + logged (multilib vs 64-bit-only glibc → `--disable-multilib`; `crti.o` → seed `$PREFIX/$tgt/lib` with glibc crt objects; `Scrt1.o` for default-PIE links) |
+| 2026-09-18 | **Toolchain verification passed** — `scripts/verify-hello.sh` cross-compiles hello-world (`scripts`-embedded source) with pass-2 gcc and **runs it on the host against CLAY's own glibc** (`CLAY-HELLO: pid … running against CLAY glibc`); **Phase 1 toolchain complete** |
+| 2026-09-18 | **Repo published on GitHub** — private `clay-linux` created + history pushed via gh CLI (authenticated as `Mg554`); `origin/main` tracking upstream |
 | 2026-09-18 | Git repo initialized (`main`), identity set (Mg554), initial commit `d88c75e` |
