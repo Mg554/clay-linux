@@ -9,6 +9,11 @@
 #
 # The rootfs is bound read-WRITE so package builds inside can install files;
 # /tmp and /run are ephemeral tmpfs so the tree stays clean.
+#
+# Env extras:
+#   CLAY_BWRAP_BINDS — extra bwrap args for build drivers, e.g.
+#       CLAY_BWRAP_BINDS="--ro-bind $PWD/sources /sources --bind $PWD/build /build"
+#     (word-split by design; only trusted callers set this)
 set -eu
 export LC_ALL=C
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -50,5 +55,6 @@ exec "$bwrap" \
     --bind "$rootfs" / \
     --proc /proc --dev /dev \
     --tmpfs /tmp --tmpfs /run \
+    ${CLAY_BWRAP_BINDS:-} \
     --chdir / \
     "$cmd" "$@"

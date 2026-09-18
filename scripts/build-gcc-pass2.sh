@@ -11,6 +11,11 @@
 # Requires: glibc installed (scripts/build-glibc.sh), pass-1 binutils,
 # static GMP/MPFR/MPC (scripts/build-gmp-mpfr-mpc.sh).
 #
+# Languages: c,c++ (the pass-2-native compiler build invokes its driver for
+# C++ self-tests; a C-only driver rejects "-xc++").
+# --without-zstd: gcc's zstd probe uses the build machine's g++ and can leak a
+# host libzstd dependency into the compiler binaries (see toolchain-notes).
+#
 # Verification runs a real hello-world: the binary is linked with the
 # --dynamic-linker pointing at CLAY's own loader, and executed on this host
 # (the host is x86-64, and the binary runs against our libc via
@@ -75,7 +80,8 @@ done
     --with-sysroot="$prefix" \
     --disable-nls \
     --disable-multilib \
-    --enable-languages=c \
+    --enable-languages=c,c++ \
+    --without-zstd \
     --enable-default-pie \
     --enable-default-ssp \
     --with-gmp="$prefix" \

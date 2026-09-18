@@ -23,7 +23,11 @@ jobs=$(getconf _NPROCESSORS_ONLN); jobs=${jobs:-1}
 # with a hard error ("too many arguments"), so its "long long reliability test"
 # fails and configure aborts. Building in GNU17 (last standard allowing the
 # old-style form) fixes it. Applied to all three libs for consistency.
-export CFLAGS="-std=gnu17 -O2"
+# -fPIC: static-only libs are linked into PIE executables by the default-pie
+# compilers (cross gcc and the pass-2-native gcc both use --enable-default-pie);
+# non-PIC .a members make gcc's configure gmp/mpfr/mpc link test fail with
+# "relocation R_X86_64_32 ... can not be used when making a PIE object".
+export CFLAGS="-std=gnu17 -O2 -fPIC"
 
 # package_name:version:filename
 packages=(

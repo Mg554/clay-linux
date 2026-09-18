@@ -188,3 +188,56 @@ error (`'bool' is a keyword with -std=c23 onwards`). Fix: export
 its final statement was an informational `printf|head`; the `[[ $out == … ]]`
 test result was discarded (a failed ncurses smoke test was reported PASS).
 Verification now captures an explicit `rc` and returns it.
+
+## 2026-09-18 — pass-2 binutils: plain names in usr/bin, not $tgt-prefixed
+
+When binutils is configured `--host=$tgt --build=<host>` (host==target for
+the produced tools), `make install` puts PLAIN-named programs (`as`, `ld`,
+`ar`, …) into `$(bindir)` (`usr/bin`) plus per-target copies in
+`usr/$tgt/bin/`. There are no `x86_64-clay-linux-gnu-as` files. Inside the
+chroot this is what gcc (host==target) expects: it searches plain `as`/`ld`
+on `PATH=/usr/bin`. Both `build-binutils-pass2.sh` verification and
+`build-gcc-pass2-native.sh` pre-flight were initially written for the
+$tgt-prefixed layout and were corrected.
+## 2026-09-18 — static GMP/MPFR/MPC need -fPIC for the pass-2-native gcc
+
+`build-gmp-mpfr-mpc.sh` builds STATIC-only numeric libs. The phase-1 gcc
+config's gmp link test ran on the host (host==build) and linked non-PIE, so
+non-PIC `.a` members were fine. The pass-2-native gcc build runs its config
+link test with the cross gcc (`--enable-default-pie`): "relocation
+R_X86_64_32 against .rodata… can not be used when making a PIE object".
+Fix: `CFLAGS="-std=gnu17 -O2 -fPIC"` for the static libs.
+## 2026-09-18 — pass-2-native gcc: zstd host-link leak + libstdc++ not installed
+
+Two bugs found by reading NEEDED of the built cc1 (would have broken gcc
+INSIDE the chroot):
+
+1. **zstd:** GCC's configure probes zstd with the BUILD machine's `g++`
+   (`g++ -o conftest conftest.cpp -lzstd`), which linked the HOST Fedora
+   libzstd; the resulting cc1 has `NEEDED libzstd.so.1` which does not exist
+   in the rootfs. Fix: `--without-zstd` (gcc 15 supports it). Verified by
+   checking `readelf -d cc1` for zstd / host paths.
+2. **libstdc++:** cc1 is a C++ program, but `--enable-languages=c` builds
+   libstdc++ for cc1 WITHOUT installing it — no `libstdc++.so.6` in
+   `usr/lib64`. Fix: `--enable-languages=c,c++` (also LFS-standard; the C++
+   runtime ships with the compiler).
+
+Both flags now also pinned in the chroot-native driver
+(`chroot-pass1-native.sh`) for build determinism.
+## 2026-09-18 — pass-2-native needs a c,c++ driver for C++ self-tests
+
+Enabling c,c++ in the pass-2-native gcc made its build run `s-selftest-c++`,
+which invokes the build-time driver found on PATH — the PHASE-1 cross gcc is
+`--enable-languages=c` only and dies with "language c++ not recognized"
+(although all C++ front-end sources compile fine with the C compiler).
+Fix: rebuild the phase-1 cross compiler (scripts/build-gcc-pass2.sh) with
+--enable-languages=c,c++ (also LFS-style) + --without-zstd (same host-zstd
+leak guard as pass-2-native).
+## 2026-09-19 — target-bound compilers cannot smoke-run on the host
+
+Attempted on-host `hello` smoke with the pass-2-native (target-bound) gcc was
+WRONG: the kernel gives the driver AND its forked cc1/collect2 the HOST
+loader + HOST libc (compilers are not leaf processes like the temp tools).
+Removed from build-gcc-pass2-native.sh — static checks (interp, NEEDED,
+libstdc++ presence) are the host-side gate; the runtime proof is the
+in-chroot compile+run in chroot-pass1-native.sh step 4.
