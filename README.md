@@ -44,7 +44,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` in progress. Only one phase is `[~]` a
 - [x] Create project skeleton: `scripts/`, `docs/`, `docs/decisions/`, `build/`
 - [x] Host audit: inventory tools and resources, results in `docs/host-audit.md`
 - [x] Decide and record core choices in `docs/decisions/0001-foundations.md`: name (CLAY), from-source approach, x86_64 target, QEMU VM testing
-- [ ] Install QEMU on host (approved 2026-09-18) and verify `qemu-system-x86_64` can boot a trivial image
+- [x] Install QEMU on host (approved 2026-09-18) and verify `qemu-system-x86_64` can boot a trivial image — verified via `scripts/verify-qemu.sh` (boot sector prints marker on COM1)
 - [ ] Phase complete checklist: `git log` shows clean history; docs + scripts committed
 
 ### Phase 1 — Cross Toolchain & Temporary Tools
@@ -90,4 +90,5 @@ Legend: `[ ]` todo · `[x]` done · `[~]` in progress. Only one phase is `[~]` a
 | 2026-09-17 | Host audit script written and run; results saved (`docs/host-audit.md`); core toolchain present, QEMU missing |
 | 2026-09-18 | Foundational decisions approved and recorded (`docs/decisions/0001-foundations.md`): name **CLAY**, from-source (LFS-style), x86_64, QEMU VM testing |
 | 2026-09-18 | QEMU install approved for Phase 0 completion |
+| 2026-09-18 | QEMU 10.2.2 installed on host; boot verified with reproducible `scripts/verify-qemu.sh` — a trivial 512-byte boot sector boots headless in `qemu-system-x86_64` and prints `CLAY-QEMU-SMOKE-OK` on COM1 |
 | 2026-09-18 | Git repo initialized (`main`), identity set (Mg554), initial commit `d88c75e` |
