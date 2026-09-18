@@ -154,3 +154,37 @@ packages are all pure-alpha, so the bug went unnoticed).
 
 **Resolution:** broaden both patterns to `[a-z0-9]+` in
 `scripts/fetch-sources.sh`. Re-run: **23 verified, 0 failed**.
+## 2026-09-18 — m4 1.4.19 (gnulib) fails under GCC 15 C23 default
+
+**Symptom:** cross-build of m4 1.4.19 dies in `lib/gl_avltree_oset.o`:
+`gl_oset.h:275: error: expected identifier or '(' before 'int'` plus
+`'nodiscard' attribute ignored`.
+
+**Root cause:** the cross gcc is GCC 15.3.0, whose default C standard is
+C23 (`__STDC_VERSION__ 202311L`). m4's bundled gnulib then defines
+`_GL_ATTRIBUTE_NODISCARD` as `[[__nodiscard__]]`, which is invalid between
+`inline` and `int` (`GL_OSET_INLINE _GL_ATTRIBUTE_NODISCARD int`). Same
+family as the Phase 1 GMP `-std=gnu17` issue.
+
+**Resolution:** `scripts/build-temp-tools.sh` exports
+`CFLAGS="-std=gnu17 -O2"` for all temp-tool cross builds, so gnulib selects
+the `__attribute__ ((__warn_unused_result__))` form (config.h line ~2592).
+
+## 2026-09-18 — ncurses 6.5 widec default + bash mkbuiltins host-cc C23
+
+**ncurses 6.5:** since 6.0 the wide-character build is the configure default,
+so a plain build installs `libncursesw.so*` and `-lncurses` fails against it.
+For the temp-tool stage we add `--disable-widec` (8-bit `libncurses`); wide
+support returns with the native rebuild in the chroot.
+
+**bash 5.3:** `builtins/mkbuiltins.c` etc. are built by a host-compiler
+detected by configure (`BUILD_CC`, here the host `gcc` 16). Host GCC 16
+defaults to C23, where `bashansi.h`'s `typedef unsigned char bool` is a hard
+error (`'bool' is a keyword with -std=c23 onwards`). Fix: export
+`CC_FOR_BUILD=gcc CFLAGS_FOR_BUILD="-std=gnu17 -O2"` for bash in
+`scripts/build-temp-tools.sh`.
+
+**Also fixed:** `verify()` in build-temp-tools.sh always returned 0 because
+its final statement was an informational `printf|head`; the `[[ $out == … ]]`
+test result was discarded (a failed ncurses smoke test was reported PASS).
+Verification now captures an explicit `rc` and returns it.
