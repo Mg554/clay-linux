@@ -241,3 +241,17 @@ loader + HOST libc (compilers are not leaf processes like the temp tools).
 Removed from build-gcc-pass2-native.sh — static checks (interp, NEEDED,
 libstdc++ presence) are the host-side gate; the runtime proof is the
 in-chroot compile+run in chroot-pass1-native.sh step 4.
+## 2026-09-19 — glibc binaries request /lib/ld-linux… (getconf/ldconfig dead in chroot)
+
+First run of chroot-pass1-native.sh died at the driver's `getconf` probe:
+"/usr/bin/getconf: cannot execute: required file not found". Root cause: the
+cross glibc was configured `libc_cv_rtlddir=/lib`, so glibc's OWN binaries
+(getconf, ldconfig, ldd, …) request INTERP `/lib/ld-linux-x86-64.so.2`, while
+the loader lives in `/usr/lib64` and cross-gcc-linked binaries request
+`/lib64/…` (which resolves via the merged-usr symlink). `/lib -> usr/lib` did
+NOT serve the loader. Side effect: the chroot's `/sbin/ldconfig` had been
+silently failing behind `|| true` — the loader cache was never populated
+(dynamic binaries only worked via the loader's default search dirs).
+Fix: init-rootfs.sh now adds `usr/lib/ld-linux-x86-64.so.2 ->
+../lib64/ld-linux-x86-64.so.2` and verifies the `/lib/...` path resolves.
+The native glibc rebuild (pass 2) will use rtlddir=/lib64 and drop the need.

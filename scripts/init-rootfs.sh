@@ -83,6 +83,13 @@ ln -s usr/sbin  "$rootfs/sbin"
 ln -s usr/lib   "$rootfs/lib"
 ln -s usr/lib64 "$rootfs/lib64"
 
+# glibc's own binaries (ldconfig, getconf, ldd, …) were cross-built with
+# libc_cv_rtlddir=/lib (build-glibc.sh), so they request INTERP
+# /lib/ld-linux-x86-64.so.2. The loader itself lives in /usr/lib64, so serve
+# the /lib/ path too (relative chain: /lib -> /usr/lib -> ../lib64).
+# The native glibc rebuild (pass 2) uses rtlddir=/lib64 and will not need it.
+ln -sfn ../lib64/ld-linux-x86-64.so.2 "$rootfs/usr/lib/ld-linux-x86-64.so.2"
+
 # --- verification ------------------------------------------------------------
 ok=1
 fail() { printf 'FAIL %s\n' "$1" >&2; ok=0; }
@@ -91,6 +98,7 @@ fail() { printf 'FAIL %s\n' "$1" >&2; ok=0; }
 for f in usr/lib64/ld-linux-x86-64.so.2 \
          usr/lib64/libc.so.6 usr/lib64/libm.so.6 \
          lib64/ld-linux-x86-64.so.2 lib64/libc.so.6 \
+         lib/ld-linux-x86-64.so.2 \
          usr/bin/x86_64-clay-linux-gnu-gcc \
          usr/lib/libgmp.a \
          usr/include/asm/unistd_64.h usr/include/linux/version.h; do

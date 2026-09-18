@@ -67,8 +67,11 @@ driver='
 set -e
 export PATH=/usr/bin:/bin
 export LC_ALL=C
+# uid 0 here is a single-mapped userns root: tar cannot chown to the tarball
+# owner uid (EINVAL), and as "root" it would otherwise try. Never chown.
+export TAR_OPTIONS=--no-same-owner
 tgt=x86_64-clay-linux-gnu
-jobs=$(getconf _NPROCESSORS_ONLN); jobs=${jobs:-1}
+jobs=${CLAY_JOBS:-$(getconf _NPROCESSORS_ONLN)}; jobs=${jobs:-1}
 if command -v gcc >/dev/null 2>&1; then
     cc=gcc
 elif command -v '"$tgt"'-gcc >/dev/null 2>&1; then

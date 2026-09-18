@@ -39,6 +39,12 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 | sed | 4.9 | sed-4.9.tar.xz | 6e226b732e1cd739464ad6862bd1a1aba42d7982922da7a53519631d24975181 | https://ftp.gnu.org/gnu/sed/sed-4.9.tar.xz |
 | tar | 1.35 | tar-1.35.tar.xz | 4d62ff37342ec7aed748535323930c7cf94acf71c3591882b26a7ea50f3edc16 | https://ftp.gnu.org/gnu/tar/tar-1.35.tar.xz |
 | xz | 5.6.4 | xz-5.6.4.tar.xz | 829ccfe79d769748f7557e7a4429a64d06858e27e1e362e25d01ab7b931d9c95 | https://tukaani.org/xz/xz-5.6.4.tar.xz |
+| python | 3.12.12 | Python-3.12.12.tar.xz | fb85a13414b028c49ba18bbd523c2d055a30b56b18b92ce454ea2c51edc656c4 | https://www.python.org/ftp/python/3.12.12/Python-3.12.12.tar.xz |
+| bison | 3.8.2 | bison-3.8.2.tar.xz | 9bba0214ccf7f1079c5d59210045227bcf619519840ebfa80cd3849cff5a5bf2 | https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz |
+| flex | 2.6.4 | flex-2.6.4.tar.gz | e87aae032bf07c26f85ac0ed3250998c37621d95f8bd748b31f15b33c45ee995 | https://github.com/westes/flex/releases/download/v2.6.4/flex-2.6.4.tar.gz |
+| bc | 1.08.1 | bc-1.08.1.tar.xz | 515430115b3334c636317503460a0950dff79940aa3259ce2c1aa67c2881d023 | https://ftp.gnu.org/gnu/bc/bc-1.08.1.tar.xz |
+| zlib | 1.3.1 | zlib-1.3.1.tar.xz | 38ef96b8dfe510d42707d9c781877914792541133e1870841463bfa73f883e32 | https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.xz |
+| elfutils | 0.196 | elfutils-0.196.tar.bz2 | fd5cc6b77ad6773cac93cb3f415f9318ac3b3455eecf801f6b4a742c4f6c7209 | https://sourceware.org/elfutils/ftp/0.196/elfutils-0.196.tar.bz2 |
 
 ## Integrity notes (as verified 2026-09-18)
 
@@ -56,6 +62,36 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 - xz 5.6.4: `.sig` verified — Good signature from Lasse Collin (tukaani.org; key imported).
 - ncurses 6.5: **no upstream GPG signature exists** (Thomas Dickey does not sign
   releases); verified by SHA-256 against the pinned hash only.
+
+## Additions for self-hosting passes 2+3 (pinned 2026-09-19)
+
+New pins, and why each is needed:
+
+- **python 3.12.12** — glibc ≥ 2.28 requires python3 at build time; the native
+  glibc rebuild (chroot pass 2) has no host python available.
+- **bison 3.8.2, flex 2.6.4** — required by the kernel build (kconfig parser);
+  built natively in the chroot before the kernel.
+- **bc 1.08.1** — listed as required by the kernel build docs.
+- **zlib 1.3.1, elfutils 0.196 (libelf)** — the kernel's objtool links
+  libelf (and libelf links zlib); elfutils is built natively in the chroot
+  before the kernel (same reason LFS ships elfutils in chapter 8).
+
+Integrity of the new pins:
+
+- bison 3.8.2: detached `.sig` verified — **Good signature** from Akim Demaille
+  (key imported from keyserver.ubuntu.com; the project GNU keyring lagged).
+- bc 1.08.1: detached `.sig` verified — **Good signature** from Ken Pizzini
+  (key imported from keyserver.ubuntu.com).
+- flex 2.6.4: tarballs were removed from ftp.gnu.org; the release asset lives
+  on the upstream GitHub (westes/flex) which publishes **no signature** —
+  SHA-256 pinned from the official HTTPS asset only.
+- python 3.12.12: upstream moved from GPG to **Sigstore bundles** (PEP 761);
+  no GPG and no plain hash on the release page — SHA-256 pinned from the
+  official HTTPS download only (same policy as ncurses).
+- elfutils 0.196: detached `.sig` verified — **Good signature** from Aaron
+  Merey (maintainer; key imported from keyserver.ubuntu.com).
+- zlib 1.3.1: release assets on the official madler/zlib GitHub publish
+  **no signature** — SHA-256 pinned from the official HTTPS asset only.
 
 ## Host build prerequisites (Phase 1)
 

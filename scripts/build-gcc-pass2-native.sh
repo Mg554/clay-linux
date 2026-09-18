@@ -67,12 +67,20 @@ done
 # lack libstdc++.so.6 and cc1 would not load. LFS builds c,c++ too.
 # --without-zstd: gcc's zstd probe runs with the host g++ and silently links
 # the host libzstd (NEEDED libzstd.so.1, absent from the chroot) into cc1.
+# --with-native-system-header-dir=/usr/include: this gcc is configured as a
+# CROSS compiler (host != build), and cross compilers omit /usr/include from
+# their search paths by design. Without --with-sysroot there is no sysroot to
+# prepend, so this flag is the only way to bake the chroot's /usr/include
+# into cc1's search path (LFS uses it on its pass-2 cross gcc for the same
+# reason). Verified needed: GMP's configure died with "cc1: error: no include
+# path in which to search for stdc-predef.h" before this flag existed.
 CC="$prefix/bin/$tgt-gcc" \
 AR="$prefix/bin/$tgt-ar" RANLIB="$prefix/bin/$tgt-ranlib" \
 NM="$prefix/bin/$tgt-nm" STRIP="$prefix/bin/$tgt-strip" \
 ../configure \
     --prefix=/usr --libdir=/usr/lib64 \
     --host="$tgt" --build="$host_build" --target="$tgt" \
+    --with-native-system-header-dir=/usr/include \
     --disable-nls \
     --disable-multilib \
     --enable-languages=c,c++ \
