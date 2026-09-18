@@ -140,3 +140,17 @@ wasn't seeded.
 
 **Resolution:** add `Scrt1.o` to the crt symlink seed in
 `scripts/build-gcc-pass2.sh` (`crt1.o crti.o crtn.o Scrt1.o`).
+
+## 2026-09-18 — fetch-sources.sh silently skips m4 (digit in package name)
+
+**Symptom:** after extending `docs/versions.md` to 23 packages,
+`scripts/fetch-sources.sh` reported "22 verified, 0 failed" — `m4` was never
+downloaded, verified, or reported, with no error.
+
+**Root cause:** the table parser matched package rows with
+`grep -E '^\| [a-z]+ \|'` and validated names with `^[a-z]+$`. `m4` contains a
+digit, so its row failed the regex and was silently skipped (the original 8
+packages are all pure-alpha, so the bug went unnoticed).
+
+**Resolution:** broaden both patterns to `[a-z0-9]+` in
+`scripts/fetch-sources.sh`. Re-run: **23 verified, 0 failed**.

@@ -12,7 +12,7 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
    kernel were additionally GPG-verified where key material is available (see note below).
 3. BusyBox is not required until Phase 3 but is pinned now so the lock is complete.
 
-## Packages (Phase 1 toolchain + Phase 3 boot)
+## Packages (all phases)
 
 | package | version | filename | sha256 | url |
 |---------|---------|----------|--------|-----|
@@ -24,18 +24,38 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 | glibc | 2.44 | glibc-2.44.tar.xz | 37f600f2bef3c5e8300147059568b2a2e40a7ad6ccc65ce942556d49429cc667 | https://ftp.gnu.org/gnu/glibc/glibc-2.44.tar.xz |
 | linux | 6.12.110 | linux-6.12.110.tar.xz | 8cee19e1839bb6ff4d5254d761933ae6ab670492d5ed030e09a80538320d5c4c | https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.110.tar.xz |
 | busybox | 1.38.0 | busybox-1.38.0.tar.bz2 | 34f9ea6ff8636f2c9241153b9114eefa9e65674a45318ae1ef95bb5f31c53bb2 | https://busybox.net/downloads/busybox-1.38.0.tar.bz2 |
+| m4 | 1.4.19 | m4-1.4.19.tar.xz | 63aede5c6d33b6d9b13511cd0be2cac046f2e70fd0a07aa9573a04a82783af96 | https://ftp.gnu.org/gnu/m4/m4-1.4.19.tar.xz |
+| ncurses | 6.5 | ncurses-6.5.tar.gz | 136d91bc269a9a5785e5f9e980bc76ab57428f604ce3e5a5a90cebc767971cc6 | https://invisible-island.net/archives/ncurses/ncurses-6.5.tar.gz |
+| bash | 5.3 | bash-5.3.tar.gz | 0d5cd86965f869a26cf64f4b71be7b96f90a3ba8b3d74e27e8e9d9d5550f31ba | https://ftp.gnu.org/gnu/bash/bash-5.3.tar.gz |
+| coreutils | 9.7 | coreutils-9.7.tar.xz | e8bb26ad0293f9b5a1fc43fb42ba970e312c66ce92c1b0b16713d7500db251bf | https://ftp.gnu.org/gnu/coreutils/coreutils-9.7.tar.xz |
+| diffutils | 3.11 | diffutils-3.11.tar.xz | a73ef05fe37dd585f7d87068e4a0639760419f810138bd75c61ddaa1f9e2131e | https://ftp.gnu.org/gnu/diffutils/diffutils-3.11.tar.xz |
+| file | 5.46 | file-5.46.tar.gz | c9cc77c7c560c543135edc555af609d5619dbef011997e988ce40a3d75d86088 | https://astron.com/pub/file/file-5.46.tar.gz |
+| findutils | 4.10.0 | findutils-4.10.0.tar.xz | 1387e0b67ff247d2abde998f90dfbf70c1491391a59ddfecb8ae698789f0a4f5 | https://ftp.gnu.org/gnu/findutils/findutils-4.10.0.tar.xz |
+| gawk | 5.4.1 | gawk-5.4.1.tar.xz | 07f6f7342b7febe4313fc2c2542ad93d64fe20ad8717200109f105a826f5fd37 | https://ftp.gnu.org/gnu/gawk/gawk-5.4.1.tar.xz |
+| grep | 3.12 | grep-3.12.tar.xz | 2649b27c0e90e632eadcd757be06c6e9a4f48d941de51e7c0f83ff76408a07b9 | https://ftp.gnu.org/gnu/grep/grep-3.12.tar.xz |
+| gzip | 1.14 | gzip-1.14.tar.xz | 01a7b881bd220bfdf615f97b8718f80bdfd3f6add385b993dcf6efd14e8c0ac6 | https://ftp.gnu.org/gnu/gzip/gzip-1.14.tar.xz |
+| make | 4.4.1 | make-4.4.1.tar.gz | dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3 | https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz |
+| patch | 2.7.6 | patch-2.7.6.tar.xz | ac610bda97abe0d9f6b7c963255a11dcb196c25e337c61f94e4778d632f1d8fd | https://ftp.gnu.org/gnu/patch/patch-2.7.6.tar.xz |
+| sed | 4.9 | sed-4.9.tar.xz | 6e226b732e1cd739464ad6862bd1a1aba42d7982922da7a53519631d24975181 | https://ftp.gnu.org/gnu/sed/sed-4.9.tar.xz |
+| tar | 1.35 | tar-1.35.tar.xz | 4d62ff37342ec7aed748535323930c7cf94acf71c3591882b26a7ea50f3edc16 | https://ftp.gnu.org/gnu/tar/tar-1.35.tar.xz |
+| xz | 5.6.4 | xz-5.6.4.tar.xz | 829ccfe79d769748f7557e7a4429a64d06858e27e1e362e25d01ab7b931d9c95 | https://tukaani.org/xz/xz-5.6.4.tar.xz |
 
 ## Integrity notes (as verified 2026-09-18)
 
-- All eight tarballs above were downloaded over HTTPS from their official upstreams
+- All **23** tarballs above were downloaded over HTTPS from their official upstreams
   and their SHA-256s match the pinned hashes above.
-- GNU packages (binutils, gcc, gmp, mpfr, mpc, glibc): detached `.sig` verified with
-  `gpg --verify` — Good signatures (release managers; keys from the official GNU keyring
-  plus keyserver imports where the keyring lagged).
+- GNU packages (binutils, gcc, gmp, mpfr, mpc, glibc, m4, bash, coreutils,
+  diffutils, findutils, gawk, grep, gzip, make, patch, sed, tar): detached `.sig`
+  verified with `gpg --verify` — **Good signatures** (release managers; keys from the
+  official GNU keyring plus keyserver imports where the keyring lagged).
 - Linux: hash matches the kernel's own `sha256sums.asc` for the `v6.x` directory
   (fetched from `cdn.kernel.org`).
 - BusyBox: `.sig` verified — Good signature from Denis Vlasenko
   (busybox maintainer; key imported from a keyserver).
+- file 5.46: `.asc` verified — Good signature from Christos Zoulas (key imported).
+- xz 5.6.4: `.sig` verified — Good signature from Lasse Collin (tukaani.org; key imported).
+- ncurses 6.5: **no upstream GPG signature exists** (Thomas Dickey does not sign
+  releases); verified by SHA-256 against the pinned hash only.
 
 ## Host build prerequisites (Phase 1)
 

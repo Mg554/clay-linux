@@ -40,7 +40,7 @@ fail=0
 while IFS='|' read -r _ raw_pkg raw_ver raw_file raw_sha raw_url _; do
     pkg=$(printf '%s' "$raw_pkg" | awk '{$1=$1};1')
     [[ "$pkg" == "package" ]] && continue          # skip table header row
-    [[ "$pkg" =~ ^[a-z]+$ ]] || continue          # skip header/separator rows
+    [[ "$pkg" =~ ^[a-z0-9]+$ ]] || continue          # skip header/separator rows
     ver=$(printf '%s' "$raw_ver" | awk '{$1=$1};1')
     file=$(printf '%s' "$raw_file" | awk '{$1=$1};1')
     sha=$(printf '%s' "$raw_sha" | awk '{$1=$1};1')
@@ -78,7 +78,7 @@ while IFS='|' read -r _ raw_pkg raw_ver raw_file raw_sha raw_url _; do
         printf 'FAIL %-10s sha256 mismatch: expected %s, got %s\n' "$pkg" "$sha" "$actual" >&2
         fail=$((fail + 1))
     fi
-done < <(awk '/^## /{inp=0} /^## Packages/{inp=1} inp' "$versions" | grep -E '^\| [a-z]+ \|')
+done < <(awk '/^## /{inp=0} /^## Packages/{inp=1} inp' "$versions" | grep -E '^\| [a-z0-9]+ \|')
 
 rm -rf "$tmp_dir"
 
