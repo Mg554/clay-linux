@@ -65,8 +65,8 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 - [x] Skeleton dirs + minimal `/etc` (`scripts/init-etc.sh`): `dev/ proc/ sys/ run/ tmp/ var/ home/ root/ etc/`; `passwd`, `group`, `hosts`, `fstab`, `resolv.conf`, `profile` — verified: NSS lookup (`getpwnam`) works via CLAY glibc inside rootfs
 - [x] Chroot scaffolding via **bubblewrap** (user namespace, uid 0, no sudo): `scripts/chroot-clay.sh` — bind `rootfs/` at `/`, mount `proc`/`dev`, root inside; smoke test `CHROOT-OK` (full `/bin/sh` test pending bash build)
 - [x] Pin versions + fetch/verify Phase 2 sources (extend `docs/versions.md` + `scripts/fetch-sources.sh`): m4, ncurses, bash, coreutils, diffutils, file, findutils, gawk, grep, gzip, make, patch, sed, tar, xz — **23/23 sha256-verified, 14 new GPG Good** (ncurses checksum-only: no upstream sig)
-- [ ] Build temp tools (cross, into sysroot) — per-package `scripts/build-<pkg>.sh`, each verified by running the binary on the host (same arch: rtld + `LD_LIBRARY_PATH`)
-- [ ] Temp tools usable inside the chroot: `/bin/sh` (bash), `make`, cross `gcc`, `ldconfig` populates the loader cache
+- [x] Build temp tools (cross, into sysroot) — per-package `scripts/build-<pkg>.sh` wrapping `scripts/build-temp-tools.sh`; **15/15 built**, each verified by running the binary on the host via CLAY's own loader (`lib/ld-linux-x86-64.so.2 --library-path usr/lib64:usr/lib <bin>`)
+- [x] Temp tools usable inside the chroot: `/bin/sh` (bash 5.3), `make`, and gzip/grep/awk/tar/xz pipelines all run under CLAY's loader (`scripts/verify-chroot-tools.sh`); `ldconfig` populates the loader cache. Cross `gcc` itself is host-linked (runs on the host only); the native compiler is rebuilt in pass 1
 - [ ] **Self-hosting pass 1**: inside the chroot, rebuild **binutils** then **gcc** with CLAY's own tools; verify the new compiler is itself CLAY-built (no host objects in the chain)
 - [ ] **Self-hosting pass 2**: rebuild **glibc** and the 15 temp tools natively inside the chroot
 - [ ] Retire/replace host-built cross artifacts that are no longer needed; document the final toolchain layout
