@@ -3,3 +3,4 @@
 !/build/.gitkeep
 /sources/
 /toolchain/
+/rootfs/

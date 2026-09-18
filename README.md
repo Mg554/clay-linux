@@ -61,9 +61,9 @@ Legend: `[ ]` todo · `[x]` done · `[~]` in progress. Only one phase is `[~]` a
 ### Phase 2 — Base System (chroot build)
 Method: LFS double-build (cross first, native self-hosting rebuild inside an
 unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.md`.
-- [ ] Assemble `rootfs/` from the sysroot following FHS (`scripts/init-rootfs.sh`): coalesce `bin→usr/bin`, `sbin→usr/sbin`, `lib→usr/lib`, `lib64→usr/lib64`; keep runtime-loader symlinks (`lib64/ld-linux-x86-64.so.2`)
-- [ ] Skeleton dirs + minimal `/etc` (`scripts/init-etc.sh`): `dev/ proc/ sys/ run/ tmp/ var/ home/ root/ etc/`; `passwd`, `group`, `hosts`, `fstab`, `resolv.conf`, `profile`
-- [ ] Chroot scaffolding via **bubblewrap** (user namespace, uid 0, no sudo): `scripts/chroot-clay.sh` — bind `rootfs/` at `/`, mount `proc`/`dev`, run CLAY's own `/bin/sh`; smoke test prints `CLAY-CHROOT-OK`
+- [x] Assemble `rootfs/` from the sysroot following FHS (`scripts/init-rootfs.sh`): coalesce `bin→usr/bin`, `sbin→usr/sbin`, `lib→usr/lib`, `lib64→usr/lib64`; keep runtime-loader symlinks (`lib64/ld-linux-x86-64.so.2`) — verified: CLAY binary runs inside the rootfs (INTERP → loader → libc, no host loader)
+- [x] Skeleton dirs + minimal `/etc` (`scripts/init-etc.sh`): `dev/ proc/ sys/ run/ tmp/ var/ home/ root/ etc/`; `passwd`, `group`, `hosts`, `fstab`, `resolv.conf`, `profile` — verified: NSS lookup (`getpwnam`) works via CLAY glibc inside rootfs
+- [x] Chroot scaffolding via **bubblewrap** (user namespace, uid 0, no sudo): `scripts/chroot-clay.sh` — bind `rootfs/` at `/`, mount `proc`/`dev`, root inside; smoke test `CHROOT-OK` (full `/bin/sh` test pending bash build)
 - [ ] Pin versions + fetch/verify Phase 2 sources (extend `docs/versions.md` + `scripts/fetch-sources.sh`): m4, ncurses, bash, coreutils, diffutils, file, findutils, gawk, grep, gzip, make, patch, sed, tar, xz
 - [ ] Build temp tools (cross, into sysroot) — per-package `scripts/build-<pkg>.sh`, each verified by running the binary on the host (same arch: rtld + `LD_LIBRARY_PATH`)
 - [ ] Temp tools usable inside the chroot: `/bin/sh` (bash), `make`, cross `gcc`, `ldconfig` populates the loader cache
