@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Phase 3: build the Linux kernel and the BusyBox initramfs INSIDE the CLAY
+# chroot (native toolchain), producing:
+#   build/phase2-native/bzImage         — kernel 6.12.110
+#   build/phase2-native/initramfs.cpio.gz — busybox-based rootfs with /init
+# Boot test happens on the HOST via scripts/run-qemu.sh (QEMU itself must run
+# outside the chroot; the images it consumes live under build/phase2-native).
+#
+# Kernel config: defconfig minus debug/BTF, minus loadable modules (everything
+# needed at boot built-in), plus QEMU boot essentials (virtio, 8250 serial
+# console, initramfs support). See the scripts/config lines below.
+#
+# Prereqs inside the chroot: pass-1 native gcc/binutils, pass-2 native glibc
+# + temp tools, and bison/flex/bc/elfutils from chroot-pass2-native.sh.
+#
+# Run from any directory: bash scripts/chroot-build-kernel.sh
+set -eu
+set -o pipefail
+export LC_ALL=C
+project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+sources="$project_root/sources"
+native_dir="$project_root/build/phase2-native"
+log="$native_dir/kernel-build.log"
+
+jobs=${CLAY_JOBS:-$(getconf _NPROCESSORS_ONLN)}; jobs=${jobs:-1}
+binds="--ro-bind $sources /sources --bind $native_dir /build"
+
+clay_run() {
+    local out rc=0
+    out=$(CLAY_BWRAP_BINDS="$binds" \
+        bash "$project_root/scripts/chroot-clay.sh" /bin/sh -c "$1" 2>&1) || rc=$?
+    printf '%s\n' "$out"
+    return "$rc"
+}
+
+: > "$log"
+
+driver='
+set -e
+export PATH=/usr/bin:/bin
+export LC_ALL=C
+export TAR_OPTIONS=--no-same-owner
+jobs=${CLAY_JOBS:-$(getconf _NPROCESSORS_ONLN)}; jobs=${jobs:-1}
+
+echo "== kernel: unpack linux-6.12.110 =="
+cd /build
+rm -rf linux-6.12.110 && tar -xf /sources/linux-6.12.110.tar.xz
+cd linux-6.12.110
+
+echo "== kernel: defconfig + QEMU boot tuning =="
+make defconfig > configure.log 2>&1
+./scripts/config \
+    --disable MODULES \
+    --disable DEBUG_INFO_BTF \
+    --disable DEBUG_INFO_NONE \
+    --enable VIRTIO \
+    --enable VIRTIO_PCI \
+    --enable VIRTIO_BLK \
+    --enable BLK_DEV_INITRD \
+    --enable RD_GZIP \
+    --enable SERIAL_8250 \
+    --enable SERIAL_8250_CONSOLE \
+    --enable DEVTMPFS \
+    --enable DEVTMPFS_MOUNT
+# recompute dependencies after the tweaks (defconfig->olddefconfig keeps our
+# choices, resolves the rest)
+make olddefconfig >> configure.log 2>&1
+
+echo "== kernel: make -j (this is the long part) =="
+make -j "$jobs" > make.log 2>&1
+# headers_install is NOT needed for booting; the bzImage is the deliverable
+cp -f arch/x86/boot/bzImage /build/bzImage
+echo "kernel: $(file /build/bzImage)"
+
+echo "== busybox 1.38.0: static build for the initramfs =="
+cd /build
+rm -rf busybox-1.38.0 && tar -xf /sources/busybox-1.38.0.tar.bz2
+cd busybox-1.38.0
+make defconfig > configure.log 2>&1
+# static link against CLAY glibc (libc.a is installed in /usr/lib64)
+sed -i "s/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/" .config
+yes "" | make oldconfig > /dev/null 2>&1
+make -j "$jobs" > make.log 2>&1
+./busybox echo "busybox ok"
+
+echo "== initramfs: /init + busybox tree =="
+rm -rf /build/initramfs && mkdir -p /build/initramfs/{bin,dev,proc,sys,tmp,root,etc}
+cp -f /build/busybox-1.38.0/busybox /build/initramfs/bin/
+/build/initramfs/bin/busybox --install -s /build/initramfs/bin
+cat > /build/initramfs/init <<EOF
+#!/bin/sh
+export PATH=/bin
+mount -t proc     none /proc
+mount -t sysfs    none /sys
+mount -t devtmpfs none /dev 2>/dev/null || true
+hostname clay
+echo "CLAY BOOT: $(uname -r) — $(uname -m)"
+echo "CLAY-BOOT-SHELL-OK"
+exec /bin/sh
+EOF
+chmod +x /build/initramfs/init
+cd /build/initramfs
+# cpio spec: device nodes (console) via gen_init_cpio — no privileges needed,
+# which busybox cpio cannot do. Ship the busybox binary + every applet symlink.
+{ echo "dir /dev 0755 0 0"; echo "nod /dev/console 0600 0 0 c 5 1";
+  for d in bin proc sys tmp root etc; do echo "dir /$d 0755 0 0"; done
+  echo "file /init /build/initramfs/init 0755 0 0"
+  echo "file /bin/busybox /build/initramfs/bin/busybox 0755 0 0"; } > /tmp/cpio.list
+(cd bin && ls | grep -v "^busybox$" | while read -r b; do
+    echo "slink /bin/$b /bin/busybox 0777 0 0"; done) >> /tmp/cpio.list
+echo "== initramfs: cpio via kernel gen_init_cpio =="
+cd /build/linux-6.12.110
+make usr/gen_init_cpio > /dev/null 2>&1
+usr/gen_init_cpio /tmp/cpio.list > /build/initramfs.cpio
+gzip -9 < /build/initramfs.cpio > /build/initramfs.cpio.gz
+ls -la /build/bzImage /build/initramfs.cpio.gz
+echo "== kernel + initramfs built =="
+'
+
+echo "== running kernel+initramfs build inside the chroot =="
+if ! clay_run "$driver" | tee "$log"; then
+    echo "FAIL: kernel build driver failed — see $log" >&2
+    exit 1
+fi
+
+# --- host-side verification ---------------------------------------------------
+for f in bzImage initramfs.cpio.gz; do
+    [[ -s "$native_dir/$f" ]] || { echo "FAIL: $f missing in $native_dir" >&2; exit 1; }
+done
+out=$(file "$native_dir/bzImage")
+printf '%s\n' "$out"
+printf '%s\n' "$out" | grep -q 'Linux kernel x86 boot executable bzImage' \
+    || { echo "FAIL: bzImage format unexpected" >&2; exit 1; }
+echo "PASS: kernel + initramfs built inside the chroot; boot test: scripts/run-qemu.sh"
