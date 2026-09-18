@@ -2,7 +2,7 @@
 
 Our confirmed goal is to build **CLAY**, our own from-scratch Linux distribution. This README is the project's **working guide for contributors and AI assistants**: it records project rules, a proposed roadmap, and verified achievements. **Keep it updated as the project evolves.** These project instructions do not override system instructions, tool permissions, or safety requirements.
 
-- Status: **Phase 1 — Cross Toolchain & Temporary Tools (in progress)**
+- Status: **Phase 2 — Base System (chroot build, in progress)**
 - Started: 2026-09-17
 - Host platform: Fedora Linux 44 (Server), x86_64 — audit: `docs/host-audit.md`
 - Distribution name: **CLAY** (approved 2026-09-18)
@@ -56,12 +56,22 @@ Legend: `[ ]` todo · `[x]` done · `[~]` in progress. Only one phase is `[~]` a
 - [x] Build glibc against the cross toolchain — **glibc 2.44 built + installed to sysroot `toolchain/usr/` via `scripts/build-glibc.sh`** (verified: libc.so.6, libm.so.6, libpthread.so.0, crt*.o, stdio.h etc.; kernel headers merged into sysroot)
 - [x] Build gcc (pass 2) and verify with a known-good test program
 - [x] Verify toolchain: cross-compile + run a hello-world on the host
+- [x] Phase 1 complete: full cross toolchain (binutils, gcc passes 1-2, glibc 2.44, UAPI headers) verified by `scripts/verify-hello.sh` (hello runs on host against CLAY glibc); docs + scripts committed `470dd96` — **Phase 1 complete (2026-09-18)**
 
 ### Phase 2 — Base System (chroot build)
-- [ ] Prepare target filesystem layout & chroot scaffolding
-- [ ] Build and install remaining temp tools (bash, coreutils, make, etc.)
-- [ ] Rebuild toolchain inside chroot (self-hosting pass)
+Method: LFS double-build (cross first, native self-hosting rebuild inside an
+unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.md`.
+- [ ] Assemble `rootfs/` from the sysroot following FHS (`scripts/init-rootfs.sh`): coalesce `bin→usr/bin`, `sbin→usr/sbin`, `lib→usr/lib`, `lib64→usr/lib64`; keep runtime-loader symlinks (`lib64/ld-linux-x86-64.so.2`)
+- [ ] Skeleton dirs + minimal `/etc` (`scripts/init-etc.sh`): `dev/ proc/ sys/ run/ tmp/ var/ home/ root/ etc/`; `passwd`, `group`, `hosts`, `fstab`, `resolv.conf`, `profile`
+- [ ] Chroot scaffolding via **bubblewrap** (user namespace, uid 0, no sudo): `scripts/chroot-clay.sh` — bind `rootfs/` at `/`, mount `proc`/`dev`, run CLAY's own `/bin/sh`; smoke test prints `CLAY-CHROOT-OK`
+- [ ] Pin versions + fetch/verify Phase 2 sources (extend `docs/versions.md` + `scripts/fetch-sources.sh`): m4, ncurses, bash, coreutils, diffutils, file, findutils, gawk, grep, gzip, make, patch, sed, tar, xz
+- [ ] Build temp tools (cross, into sysroot) — per-package `scripts/build-<pkg>.sh`, each verified by running the binary on the host (same arch: rtld + `LD_LIBRARY_PATH`)
+- [ ] Temp tools usable inside the chroot: `/bin/sh` (bash), `make`, cross `gcc`, `ldconfig` populates the loader cache
+- [ ] **Self-hosting pass 1**: inside the chroot, rebuild **binutils** then **gcc** with CLAY's own tools; verify the new compiler is itself CLAY-built (no host objects in the chain)
+- [ ] **Self-hosting pass 2**: rebuild **glibc** and the 15 temp tools natively inside the chroot
+- [ ] Retire/replace host-built cross artifacts that are no longer needed; document the final toolchain layout
 - [ ] Build core base packages and verify dependency closure
+- [ ] Phase 2 complete checklist: `git log` clean history; docs + scripts committed — **Phase 2 complete**
 
 ### Phase 3 — Kernel & Boot
 - [ ] Configure, build, and install the Linux kernel
