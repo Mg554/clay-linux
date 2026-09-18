@@ -2,7 +2,7 @@
 
 Our confirmed goal is to build **CLAY**, our own from-scratch Linux distribution. This README is the project's **working guide for contributors and AI assistants**: it records project rules, a proposed roadmap, and verified achievements. **Keep it updated as the project evolves.** These project instructions do not override system instructions, tool permissions, or safety requirements.
 
-- Status: **Phase 0 — Bootstrap (in progress)**
+- Status: **Phase 1 — Cross Toolchain & Temporary Tools (in progress)**
 - Started: 2026-09-17
 - Host platform: Fedora Linux 44 (Server), x86_64 — audit: `docs/host-audit.md`
 - Distribution name: **CLAY** (approved 2026-09-18)
@@ -45,14 +45,15 @@ Legend: `[ ]` todo · `[x]` done · `[~]` in progress. Only one phase is `[~]` a
 - [x] Host audit: inventory tools and resources, results in `docs/host-audit.md`
 - [x] Decide and record core choices in `docs/decisions/0001-foundations.md`: name (CLAY), from-source approach, x86_64 target, QEMU VM testing
 - [x] Install QEMU on host (approved 2026-09-18) and verify `qemu-system-x86_64` can boot a trivial image — verified via `scripts/verify-qemu.sh` (boot sector prints marker on COM1)
-- [ ] Phase complete checklist: `git log` shows clean history; docs + scripts committed
+- [x] Phase complete checklist: `git log` shows clean history; docs + scripts committed — **Phase 0 complete (2026-09-18)**
 
 ### Phase 1 — Cross Toolchain & Temporary Tools
-- [ ] Version-lock document `docs/versions.md` (binutils, gcc, kernel, musl/glibc, busybox)
-- [ ] Download all source tarballs via a repeatable `scripts/fetch-sources.sh`
+- [x] Version-lock document `docs/versions.md` — binutils 2.46.1, gcc 15.3.0, gmp 6.3.0, mpfr 4.2.2, mpc 1.4.1, glibc 2.44, kernel 6.12.110 (LTS), busybox 1.38.0; all sha256-pinned (decisions: `docs/decisions/0002-toolchain.md`)
+- [x] Download all source tarballs via a repeatable `scripts/fetch-sources.sh` — 8/8 verified (sha256 + GPG where published)
 - [ ] Build binutils (cross, pass 1)
 - [ ] Build gcc (cross, pass 1, C only)
-- [ ] Build C library headers + libs against the cross toolchain
+- [ ] Install Linux UAPI (exported) headers for glibc
+- [ ] Build glibc against the cross toolchain
 - [ ] Build gcc (pass 2) and verify with a known-good test program
 - [ ] Verify toolchain: cross-compile + run a hello-world on the host
 
@@ -91,4 +92,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` in progress. Only one phase is `[~]` a
 | 2026-09-18 | Foundational decisions approved and recorded (`docs/decisions/0001-foundations.md`): name **CLAY**, from-source (LFS-style), x86_64, QEMU VM testing |
 | 2026-09-18 | QEMU install approved for Phase 0 completion |
 | 2026-09-18 | QEMU 10.2.2 installed on host; boot verified with reproducible `scripts/verify-qemu.sh` — a trivial 512-byte boot sector boots headless in `qemu-system-x86_64` and prints `CLAY-QEMU-SMOKE-OK` on COM1 |
+| 2026-09-18 | Toolchain decisions recorded (`docs/decisions/0002-toolchain.md`): **glibc**, kernel series **6.12 LTS**, version-lock + sha256/GPG policy; Phase 0 **complete** |
+| 2026-09-18 | Version lock `docs/versions.md`: 8 packages pinned (binutils, gcc, gmp, mpfr, mpc, glibc, linux, busybox) |
+| 2026-09-18 | `scripts/fetch-sources.sh` written and run: all 8 source tarballs downloaded over HTTPS and verified (**8/8 sha256 OK**, GPG Good signatures for GNU + busybox, kernel hash matches kernel.org) |
 | 2026-09-18 | Git repo initialized (`main`), identity set (Mg554), initial commit `d88c75e` |
