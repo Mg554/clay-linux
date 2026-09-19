@@ -255,3 +255,18 @@ silently failing behind `|| true` — the loader cache was never populated
 Fix: init-rootfs.sh now adds `usr/lib/ld-linux-x86-64.so.2 ->
 ../lib64/ld-linux-x86-64.so.2` and verifies the `/lib/...` path resolves.
 The native glibc rebuild (pass 2) will use rtlddir=/lib64 and drop the need.
+## 2026-09-19 — init-rootfs imported the CROSS gcc's libexec over the native one
+
+After rebuilding the pass-2-native gcc with
+`--with-native-system-header-dir=/usr/include`, the chroot STILL showed an
+empty cc1 include search list (all dirs "nonexistent", prefixed with
+/home/clay/testproject/toolchain). Root cause: that cc1 was the CROSS pass-2
+gcc's cc1 (--with-sysroot=<host toolchain> baked in), copied over the native
+one by init-rootfs.sh's `for d in bin sbin libexec share` loop: the sysroot
+has BOTH libexec layouts — toolchain/libexec/ (cross gcc, --prefix=$toolchain)
+and toolchain/usr/libexec/ (pass-2-native gcc, --prefix=/usr + DESTDIR). The
+libexec import ran AFTER the usr/ copy and shadowed it. The cross libexec is
+host-side state and is never valid inside the rootfs. Fix: libexec removed
+from the import list; init-rootfs now only ships the native /usr/libexec.
+Verification: chroot `gcc -E -v` shows /usr/lib64/gcc/…/include + /usr/include,
+and compile+run works inside the chroot.

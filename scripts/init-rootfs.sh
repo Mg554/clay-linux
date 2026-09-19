@@ -36,7 +36,12 @@ mkdir -p "$rootfs/etc" "$rootfs/var" "$rootfs/home" "$rootfs/root" \
 
 # /usr and its sub-trees (real content)
 cp -a "$sysroot/usr/." "$rootfs/usr/"
-for d in bin sbin libexec share; do
+# NOTE: toolchain/libexec (top level) holds the CROSS gcc's private cc1/cc1plus
+# with --with-sysroot=<host toolchain> baked in; importing it over
+# /usr/libexec would shadow the pass-2-native gcc's own cc1 (whose baked paths
+# are /usr-prefixed and chroot-valid). The cross libexec is host-side state —
+# never import it. (bin/sbin/share stay: cross-prefixed drivers are harmless.)
+for d in bin sbin share; do
     [[ -e "$sysroot/$d" ]] && cp -a "$sysroot/$d/." "$rootfs/usr/$d/"
 done
 
