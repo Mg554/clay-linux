@@ -270,3 +270,16 @@ host-side state and is never valid inside the rootfs. Fix: libexec removed
 from the import list; init-rootfs now only ships the native /usr/libexec.
 Verification: chroot `gcc -E -v` shows /usr/lib64/gcc/…/include + /usr/include,
 and compile+run works inside the chroot.
+## 2026-09-19 — pass-1 native builds must NOT use cross-style --host=$tgt
+
+GMP's native configure died with "could not determine
+x86_64-clay-linux-gnu-ar interface": with --host=$tgt, libtool looks up
+$tgt-ar and finds the pass-1 CROSS binutils binaries imported from
+toolchain/bin into rootfs/usr/bin — those are HOST-linked (built with the
+host gcc) and unusable as build tools inside the chroot. Fix: drop
+--host/--build everywhere in chroot-pass1-native.sh (true native configure,
+LFS chroot style). Plain tool lookups then hit the CLAY-built tools: the
+pass-2 cross binutils' plain as/ld/ar (target-bound, chroot-valid) and, once
+built, the native binutils. Order changed to binutils → GMP/MPFR/MPC → gcc
+(everything after binutils wants its native ar/ld). Same fix applied to the
+--rebuild-check driver.

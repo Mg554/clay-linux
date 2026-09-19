@@ -63,6 +63,12 @@ mkdir -p "$native_dir"
 : > "$log"
 
 # --- step 1-3: the native build driver (runs entirely inside the chroot) ----
+# NO --host/--build anywhere: inside the chroot these are TRUE native builds.
+# Cross-style --host=$tgt configure would make libtool look up $tgt-ar etc. and
+# find the HOST-LINKED pass-1 cross binaries imported from toolchain/bin
+# ("could not determine x86_64-clay-linux-gnu-ar interface"). Plain configure
+# (LFS chroot style) finds the CLAY-built plain tools: the pass-2-native gcc
+# and the pass-2 cross binutils' plain as/ld/ar (target-bound, chroot-valid).
 driver='
 set -e
 export PATH=/usr/bin:/bin
@@ -70,63 +76,53 @@ export LC_ALL=C
 # uid 0 here is a single-mapped userns root: tar cannot chown to the tarball
 # owner uid (EINVAL), and as "root" it would otherwise try. Never chown.
 export TAR_OPTIONS=--no-same-owner
-tgt=x86_64-clay-linux-gnu
 jobs=${CLAY_JOBS:-$(getconf _NPROCESSORS_ONLN)}; jobs=${jobs:-1}
-if command -v gcc >/dev/null 2>&1; then
-    cc=gcc
-elif command -v '"$tgt"'-gcc >/dev/null 2>&1; then
-    cc='"$tgt"'-gcc
-else
-    echo "FATAL: no compiler inside chroot" >&2; exit 1
-fi
-echo "using compiler: $cc ($("$cc" --version | head -1))"
-export CC="$cc"
+echo "using compiler: $(gcc --version | head -1)"
+export CC=gcc
 
-echo "== step 1: native GMP 6.3.0 =="
-cd /build
-rm -rf gmp-6.3.0 && tar -xf /sources/gmp-6.3.0.tar.xz
-cd gmp-6.3.0 && mkdir -p build && cd build
-CFLAGS="-std=gnu17 -O2" ../configure --prefix=/usr --libdir=/usr/lib \
-    --host="$tgt" --build="$tgt" --disable-static --enable-shared
-make -j "$jobs" && make install
-
-echo "== step 1: native MPFR 4.2.2 =="
-cd /build
-rm -rf mpfr-4.2.2 && tar -xf /sources/mpfr-4.2.2.tar.xz
-cd mpfr-4.2.2 && mkdir -p build && cd build
-CFLAGS="-std=gnu17 -O2" ../configure --prefix=/usr --libdir=/usr/lib \
-    --host="$tgt" --build="$tgt" --disable-static --enable-shared \
-    --with-gmp=/usr
-make -j "$jobs" && make install
-
-echo "== step 1: native MPC 1.4.1 =="
-cd /build
-rm -rf mpc-1.4.1 && tar -xf /sources/mpc-1.4.1.tar.xz
-cd mpc-1.4.1 && mkdir -p build && cd build
-CFLAGS="-std=gnu17 -O2" ../configure --prefix=/usr --libdir=/usr/lib \
-    --host="$tgt" --build="$tgt" --disable-static --enable-shared \
-    --with-gmp=/usr --with-mpfr=/usr
-make -j "$jobs" && make install
-
-ls /usr/lib/libgmp.so* /usr/lib/libmpfr.so* /usr/lib/libmpc.so* >/dev/null \
-    || { echo "FATAL: numeric libs missing" >&2; exit 1; }
-
-echo "== step 2: native binutils 2.46.1 =="
+echo "== step 1: native binutils 2.46.1 (first: everything else needs its ar/ld) =="
 cd /build
 rm -rf binutils-2.46.1 && tar -xf /sources/binutils-2.46.1.tar.xz
 cd binutils-2.46.1 && mkdir -p build && cd build
 ../configure --prefix=/usr --libdir=/usr/lib64 \
-    --host="$tgt" --build="$tgt" \
     --disable-nls --disable-werror \
     --enable-64-bit-bfd --enable-default-hash-style=gnu --enable-gprofng=no
 make -j "$jobs" && make install
+hash -r
+as --version | head -1; ld --version | head -1
+
+echo "== step 2: native GMP 6.3.0 =="
+cd /build
+rm -rf gmp-6.3.0 && tar -xf /sources/gmp-6.3.0.tar.xz
+cd gmp-6.3.0 && mkdir -p build && cd build
+CFLAGS="-std=gnu17 -O2" ../configure --prefix=/usr --libdir=/usr/lib \
+    --disable-static --enable-shared
+make -j "$jobs" && make install
+
+echo "== step 2: native MPFR 4.2.2 =="
+cd /build
+rm -rf mpfr-4.2.2 && tar -xf /sources/mpfr-4.2.2.tar.xz
+cd mpfr-4.2.2 && mkdir -p build && cd build
+CFLAGS="-std=gnu17 -O2" ../configure --prefix=/usr --libdir=/usr/lib \
+    --disable-static --enable-shared --with-gmp=/usr
+make -j "$jobs" && make install
+
+echo "== step 2: native MPC 1.4.1 =="
+cd /build
+rm -rf mpc-1.4.1 && tar -xf /sources/mpc-1.4.1.tar.xz
+cd mpc-1.4.1 && mkdir -p build && cd build
+CFLAGS="-std=gnu17 -O2" ../configure --prefix=/usr --libdir=/usr/lib \
+    --disable-static --enable-shared --with-gmp=/usr --with-mpfr=/usr
+make -j "$jobs" && make install
+
+ls /usr/lib/libgmp.so* /usr/lib/libmpfr.so* /usr/lib/libmpc.so* >/dev/null \
+    || { echo "FATAL: numeric libs missing" >&2; exit 1; }
 
 echo "== step 3: native gcc 15.3.0 =="
 cd /build
 rm -rf gcc-15.3.0 && tar -xf /sources/gcc-15.3.0.tar.xz
 cd gcc-15.3.0 && mkdir -p build && cd build
 ../configure --prefix=/usr --libdir=/usr/lib64 \
-    --host="$tgt" --build="$tgt" \
     --disable-nls --disable-multilib \
     --enable-languages=c,c++ --disable-bootstrap --disable-libsanitizer \
     --without-zstd \
@@ -195,15 +191,16 @@ if [[ "${1:-}" == --rebuild-check ]]; then
         cd gcc-15.3.0-recheck/gcc-15.3.0
         rm -rf build2 && mkdir -p build2 && cd build2
         ../configure --prefix=/usr --libdir=/usr/lib64 \
-            --host="$tgt" --build="$tgt" \
             --disable-nls --disable-multilib \
             --enable-languages=c,c++ --disable-bootstrap --disable-libsanitizer \
             --without-zstd \
             --enable-default-pie --enable-default-ssp \
             --with-gmp=/usr --with-mpfr=/usr --with-mpc=/usr
         make -j "$jobs"
-        # cc1 installs under libexec, not lib/gcc (see toolchain-notes)
-        cmp "/usr/libexec/gcc/$tgt/15.3.0/cc1" ./gcc/cc1 \
+        # cc1 installs under libexec/gcc/<triplet> — the triplet differs
+        # between native configures, so locate it instead of hard-coding
+        installed=$(find /usr/libexec/gcc -name cc1 2>/dev/null | head -1)
+        cmp "$installed" ./gcc/cc1 \
             && echo "CC1-IDENTICAL" || echo "CC1-DIFFERS"
     ') || true
     printf '%s\n' "$out"
