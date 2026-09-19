@@ -157,7 +157,7 @@ coreutils|9.7|coreutils-9.7.tar.xz|--enable-install-program=hostname
 diffutils|3.11|diffutils-3.11.tar.xz|
 file|5.46|file-5.46.tar.gz|
 findutils|4.10.0|findutils-4.10.0.tar.xz|--localstatedir=/var/lib/locate
-gawk|5.4.1|gawk-5.4.1.tar.xz|--without-mpfr
+gawk|5.3.2|gawk-5.3.2.tar.xz|--without-mpfr
 grep|3.12|grep-3.12.tar.xz|
 gzip|1.14|gzip-1.14.tar.xz|
 make|4.4.1|make-4.4.1.tar.gz|--without-guile

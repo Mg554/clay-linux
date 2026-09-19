@@ -41,7 +41,7 @@ PKGS=(
   "diffutils|3.11|diffutils-3.11.tar.xz|"
   "file|5.46|file-5.46.tar.gz|"
   "findutils|4.10.0|findutils-4.10.0.tar.xz|--localstatedir=/var/lib/locate"
-  "gawk|5.4.1|gawk-5.4.1.tar.xz|--without-mpfr"
+  "gawk|5.3.2|gawk-5.3.2.tar.xz|--without-mpfr"
   "grep|3.12|grep-3.12.tar.xz|"
   "gzip|1.14|gzip-1.14.tar.xz|"
   "make|4.4.1|make-4.4.1.tar.gz|--without-guile"
@@ -80,7 +80,7 @@ EOF
     diffutils) out=$(run_clay "$prefix/usr/bin/diff" --version 2>&1);            [[ "$out" == *"diff (GNU diffutils) 3.11"* ]] || rc=1;;
     file)      out=$(run_clay "$prefix/usr/bin/file" --version 2>&1);            [[ "$out" == *"file-5.46"* ]] || rc=1;;
     findutils) out=$(run_clay "$prefix/usr/bin/find" --version 2>&1);            [[ "$out" == *"find (GNU findutils) 4.10.0"* ]] || rc=1;;
-    gawk)      out=$(run_clay "$prefix/usr/bin/gawk" --version 2>&1);            [[ "$out" == *"GNU Awk 5.4.1"* ]] || rc=1;;
+    gawk)      out=$(run_clay "$prefix/usr/bin/gawk" --version 2>&1);            [[ "$out" == *"GNU Awk 5.3.2"* ]] || rc=1;;
     grep)      out=$(run_clay "$prefix/usr/bin/grep" --version 2>&1);            [[ "$out" == *"grep (GNU grep) 3.12"* ]] || rc=1;;
     gzip)      out=$(run_clay "$prefix/usr/bin/gzip" --version 2>&1);            [[ "$out" == *"gzip 1.14"* ]] || rc=1;;
     make)      out=$(run_clay "$prefix/usr/bin/make" --version 2>&1);            [[ "$out" == *"GNU Make 4.4.1"* ]] || rc=1;;

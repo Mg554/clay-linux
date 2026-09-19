@@ -283,3 +283,15 @@ pass-2 cross binutils' plain as/ld/ar (target-bound, chroot-valid) and, once
 built, the native binutils. Order changed to binutils → GMP/MPFR/MPC → gcc
 (everything after binutils wants its native ar/ld). Same fix applied to the
 --rebuild-check driver.
+## 2026-09-19 — gawk 5.4.1 mis-compiles gcc's option tables (downgraded to 5.3.2)
+
+chroot-native gcc build died in `make all-gcc`: options.cc (GENERATED) threw
+`#error 0Wunused-variable does not have a Var() flag` and ~dozens like it.
+options.cc differs from the same generator run on the host — traced upstream
+to `optionlist`, produced by gcc's `opt-gather.awk`: gawk 5.4.1 output DROPS
+the `###Driver` section marker and injects a stray `0` line (verified by
+running opt-gather.awk over the same .opt files with host gawk 5.3.2 vs CLAY
+gawk 5.4.1 — different sha256, host output correct). Downstream
+optc-gen.awk then mismatches Var flags and emits the #error cascade.
+Fix: pin gawk 5.3.2 (the version proven correct by both host gcc builds);
+re-fetched, GPG Good (Arnold Robbins), re-cross-built into the sysroot.

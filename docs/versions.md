@@ -31,7 +31,7 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 | diffutils | 3.11 | diffutils-3.11.tar.xz | a73ef05fe37dd585f7d87068e4a0639760419f810138bd75c61ddaa1f9e2131e | https://ftp.gnu.org/gnu/diffutils/diffutils-3.11.tar.xz |
 | file | 5.46 | file-5.46.tar.gz | c9cc77c7c560c543135edc555af609d5619dbef011997e988ce40a3d75d86088 | https://astron.com/pub/file/file-5.46.tar.gz |
 | findutils | 4.10.0 | findutils-4.10.0.tar.xz | 1387e0b67ff247d2abde998f90dfbf70c1491391a59ddfecb8ae698789f0a4f5 | https://ftp.gnu.org/gnu/findutils/findutils-4.10.0.tar.xz |
-| gawk | 5.4.1 | gawk-5.4.1.tar.xz | 07f6f7342b7febe4313fc2c2542ad93d64fe20ad8717200109f105a826f5fd37 | https://ftp.gnu.org/gnu/gawk/gawk-5.4.1.tar.xz |
+| gawk | 5.3.2 | gawk-5.3.2.tar.xz | f8c3486509de705192138b00ef2c00bbbdd0e84c30d5c07d23fc73a9dc4cc9cc | https://ftp.gnu.org/gnu/gawk/gawk-5.3.2.tar.xz |
 | grep | 3.12 | grep-3.12.tar.xz | 2649b27c0e90e632eadcd757be06c6e9a4f48d941de51e7c0f83ff76408a07b9 | https://ftp.gnu.org/gnu/grep/grep-3.12.tar.xz |
 | gzip | 1.14 | gzip-1.14.tar.xz | 01a7b881bd220bfdf615f97b8718f80bdfd3f6add385b993dcf6efd14e8c0ac6 | https://ftp.gnu.org/gnu/gzip/gzip-1.14.tar.xz |
 | make | 4.4.1 | make-4.4.1.tar.gz | dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3 | https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz |
@@ -64,7 +64,6 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
   releases); verified by SHA-256 against the pinned hash only.
 
 ## Additions for self-hosting passes 2+3 (pinned 2026-09-19)
-
 New pins, and why each is needed:
 
 - **python 3.12.12** — glibc ≥ 2.28 requires python3 at build time; the native
@@ -92,6 +91,17 @@ Integrity of the new pins:
   Merey (maintainer; key imported from keyserver.ubuntu.com).
 - zlib 1.3.1: release assets on the official madler/zlib GitHub publish
   **no signature** — SHA-256 pinned from the official HTTPS asset only.
+
+## Downgrade: gawk 5.4.1 → 5.3.2 (2026-09-19, see toolchain-notes.md)
+
+gawk 5.4.1 mis-compiles gcc 15.3.0's option tables: `opt-gather.awk` output
+differs from gawk 5.3.2 (drops the `###Driver` marker, injects a stray `0`
+line), which corrupts `optionlist` and makes `options.cc` emit a cascade of
+`#error … does not have a Var() flag` — the chroot-native gcc build died in
+`make all-gcc`. Host gawk 5.3.2 (Fedora) generates correct output, proven by
+both host gcc builds. gawk 5.3.2: detached `.sig` verified — **Good
+signature** from Arnold Robbins (maintainer; key imported from
+keyserver.ubuntu.com).
 
 ## Host build prerequisites (Phase 1)
 
