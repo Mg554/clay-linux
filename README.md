@@ -117,3 +117,4 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 | 2026-09-19 | **Pass-1 native self-hosting**: binutils + gcc rebuilt inside the chroot with CLAY tools (`x86_64-pc-linux-gnu`, target-bound cc1, `NATIVE-HELLO-OK`); fixed bootstrap `limits.h` (bare glimits, `--with-build-sysroot`) |
 | 2026-09-19 | **Pass-2 native self-hosting**: glibc 2.44 + 15 tools + python/bison/flex/bc/zlib/elfutils/bzip2/pkgconf/perl rebuilt natively (C/C++ compile+run OK); source pins grown to **32/32 verified** |
 | 2026-09-20 | **Kernel + boot**: linux 6.12.110 + static busybox initramfs built in-chroot, **booted in QEMU to a working shell** (`CLAY-BOOT-SHELL-OK`) |
+| 2026-09-20 | **Moved to SSD**: project tree rsynced to `/mnt/WD/testproject` (441 GB), verified bit-identical (file list + hashes) with a fresh QEMU boot from the new location; old tree removed, session moved |
