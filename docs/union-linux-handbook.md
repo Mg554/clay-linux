@@ -37,18 +37,39 @@ ordinary user. `/dev/kvm` is optional — QEMU falls back to pure emulation
 
 ## 3. Building from zero (in order)
 
+**One command for the whole 19-step chain** (this is the release gate):
+
 ```bash
 git clone <you> testproject && cd testproject
-bash scripts/fetch-sources.sh      # downloads + sha256-verifies every pin
-bash scripts/init-rootfs.sh        # rootfs skeleton, loader, merged-usr links
-bash scripts/init-etc.sh           # /etc + NSS smoke (bwrap)
-bash scripts/verify-hello.sh       # Phase 1 proof: cross-compiled hello runs on CLAY glibc
-bash scripts/chroot-pass1-native.sh  # native binutils/gmp/gcc in chroot
-bash scripts/chroot-pass2-native.sh  # python/libs/kernel-tools/glibc/15 tools
-bash scripts/chroot-base-packages.sh # util-linux, e2fsprogs, procps, iproute2, vim
-bash scripts/chroot-build-kernel.sh  # kernel + busybox initramfs (longest single build)
-bash scripts/chroot-pkg-all.sh       # 31 runtime packages -> packages/*.clay
-bash scripts/mkunion.sh              # verified install -> build/phase2-native/clay.img
+bash scripts/build-all.sh 2>&1 | tee build-all.log   # hours; see step list below
+```
+
+A `--steps` flag prints the ordered plan (also below). A failed run resumes
+from the last good step: `RESUME_FROM=12 bash scripts/build-all.sh` skips
+steps 1–11 (their artifacts must already exist). The correct, complete,
+dependency-ordered chain — Phase 1 cross, Phase 2 bootstrap, self-hosting,
+then kernel/packages/installer:
+
+```bash
+bash scripts/fetch-sources.sh           # 1  downloads + sha256-verifies every pin
+bash scripts/build-binutils-pass1.sh    # 2  cross assembler/linker
+bash scripts/build-gmp-mpfr-mpc.sh      # 3  exact-math libs for gcc
+bash scripts/build-gcc-pass1.sh         # 4  throwaway cross C compiler
+bash scripts/build-linux-headers.sh     # 5  kernel UAPI headers
+bash scripts/build-glibc.sh             # 6  CLAY's libc, into the sysroot
+bash scripts/build-gcc-pass2.sh         # 7  real cross compiler
+bash scripts/verify-hello.sh            # 8  proof: CLAY binary runs on CLAY glibc
+bash scripts/build-temp-tools.sh all    # 9  15 temp tools (cross, into sysroot)
+bash scripts/build-binutils-pass2.sh    # 10 target-bound as/ld (runs in chroot)
+bash scripts/build-gcc-pass2-native.sh  # 11 chroot bootstrap compiler
+bash scripts/verify-chroot-tools.sh     # 12 settle rootfs + in-chroot tool probe
+bash scripts/chroot-pass1-native.sh     # 13 CLAY builds CLAY (native binutils/gcc)
+bash scripts/chroot-pass2-native.sh     # 14 native python/libs/glibc/tools/perl
+bash scripts/chroot-base-packages.sh    # 15 util-linux, e2fsprogs, procps, iproute2, vim
+bash scripts/chroot-build-kernel.sh     # 16 kernel + busybox initramfs (longest single build)
+bash scripts/chroot-pkg-all.sh          # 17 31 runtime packages -> packages/*.clay
+bash scripts/mkunion.sh                 # 18 verified install -> build/phase2-native/clay.img
+bash scripts/verify-all.sh              # 19 every per-phase verifier + both QEMU boots
 ```
 
 Every script is re-runnable; each verifies its own output before claiming
