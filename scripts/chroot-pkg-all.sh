@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+# Phase 4: rebuild the runtime set natively with DESTDIR staging and pack
+# each stage into a .clay package (decision 0004).
+#
+# Usage: bash scripts/chroot-pkg-all.sh [pkg ...]   # empty = all packages
+# Pilot example: bash scripts/chroot-pkg-all.sh gzip
+#
+# Flow per package (all inside the chroot; sources ro, scratch rw):
+#   1. fresh extract + native build with the SAME flags as the live builds
+#      (pass-1/native, pass-2, base-packages drivers — no flag drift)
+#   2. make install into /build/pkg-stage/<name> (DESTDIR, live tree untouched)
+#   3. append "realname|ver|deps" to /build/pkg-stage/built.list
+# Then, on the HOST: scripts/mkpkg.sh packs each stage listed there, and
+# scripts/pkg-closure.sh verifies every depends is satisfied by the set.
+# Manifest names are canonical (util-linux, procps-ng); the versions.md row
+# names (utillinux, procps — parser allows [a-z0-9]+ only) are mapped here.
+#
+# Prereq: pass-2 + base packages live (native toolchain, ncurses, .pc files).
+set -eu
+set -o pipefail
+export LC_ALL=C
+project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+rootfs="$project_root/rootfs"
+sources="$project_root/sources"
+native_dir="$project_root/build/phase2-native"
+pkg_dir="$project_root/packages"
+log="$native_dir/pkg-all.log"
+
+jobs=${CLAY_JOBS:-$(getconf _NPROCESSORS_ONLN)}; jobs=${jobs:-1}
+binds="--ro-bind $sources /sources --bind $native_dir /build"
+export CLAY_PKGS="$*"
+
+clay_run() {
+    local out rc=0
+    out=$(CLAY_BWRAP_BINDS="$binds" \
+        bash "$project_root/scripts/chroot-clay.sh" /bin/sh -c "$1" 2>&1) || rc=$?
+    printf '%s\n' "$out"
+    return "$rc"
+}
+
+echo "== pre-flight: native toolchain =="
+out=$(clay_run 'export PATH=/usr/bin:/bin; gcc -dumpmachine')
+printf '%s\n' "$out"
+printf '%s\n' "$out" | grep -q 'x86_64-pc-linux-gnu' \
+    || { echo "FAIL: native toolchain missing" >&2; exit 1; }
+
+mkdir -p "$native_dir" "$pkg_dir"
+: > "$log"
+rm -rf "$native_dir/pkg-stage"
+mkdir -p "$native_dir/pkg-stage"
+
+driver='
+set -e
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export LC_ALL=C
+export TAR_OPTIONS=--no-same-owner
+jobs=${CLAY_JOBS:-$(getconf _NPROCESSORS_ONLN)}; jobs=${jobs:-1}
+export CFLAGS="-std=gnu17 -O2"
+export CC_FOR_BUILD=gcc CFLAGS_FOR_BUILD="-std=gnu17 -O2"
+export FORCE_UNSAFE_CONFIGURE=1
+STAGE=/build/pkg-stage
+BUILT=$STAGE/built.list
+: > "$BUILT"
+
+want() {
+    case " ${CLAY_PKGS:-} " in
+        "  ") return 0 ;;
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+unpack() {
+    case "$1" in
+        *.tar.bz2) rm -rf "${1%.tar.*}" && bzip2 -dc "/sources/$1" | tar -x ;;
+        *) rm -rf "${1%.tar.*}" && tar -xf "/sources/$1" ;;
+    esac
+}
+
+# auto <name> <ver> <tarball> <deps> <extra configure args...>
+# Out-of-tree autotools with our standard prefix/libdir.
+auto() {
+    local name=$1 ver=$2 tarball=$3 deps=$4; shift 4
+    want "$name" || return 0
+    echo "== pkg: $name $ver =="
+    local stage=$STAGE/$name
+    rm -rf "$stage"
+    cd /build
+    unpack "$tarball"
+    cd "${tarball%.tar.*}" && mkdir -p build && cd build
+    ../configure --prefix=/usr --libdir=/usr/lib64 $* \
+        > configure.log 2>&1
+    make -j "$jobs" > make.log 2>&1
+    make install DESTDIR="$stage" > install.log 2>&1
+    printf "%s|%s|%s\n" "$name" "$ver" "$deps" >> "$BUILT"
+}
+
+# --- toolchain (native pass-1 flags) ---------------------------------------
+if want binutils; then
+echo "== pkg: binutils 2.46.1 =="
+cd /build
+unpack binutils-2.46.1.tar.xz
+cd binutils-2.46.1 && mkdir -p build && cd build
+sed -i "s|#include <string.h>|#include <string.h>\\\\n#include <limits.h>\\\\n#include <unistd.h>|" ../ld/ldmain.c
+../configure --prefix=/usr --libdir=/usr/lib64 \
+    --disable-nls --disable-werror \
+    --enable-64-bit-bfd --enable-default-hash-style=gnu --enable-gprofng=no \
+    > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+make install DESTDIR="$STAGE/binutils" > install.log 2>&1
+printf "binutils|2.46.1|glibc\n" >> "$BUILT"
+fi
+
+if want gcc; then
+echo "== pkg: gcc 15.3.0 =="
+cd /build
+unpack gcc-15.3.0.tar.xz
+cd gcc-15.3.0 && mkdir -p build && cd build
+../configure --prefix=/usr --libdir=/usr/lib64 \
+    --disable-nls --disable-multilib \
+    --enable-languages=c,c++ --disable-bootstrap --disable-libsanitizer \
+    --without-zstd \
+    --enable-default-pie --enable-default-ssp \
+    --with-gmp=/usr --with-mpfr=/usr --with-mpc=/usr \
+    > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+make install DESTDIR="$STAGE/gcc" > install.log 2>&1
+/sbin/ldconfig
+printf "gcc|15.3.0|glibc\n" >> "$BUILT"
+fi
+
+if want glibc; then
+echo "== pkg: glibc 2.44 =="
+cd /build
+unpack glibc-2.44.tar.xz
+cd glibc-2.44 && mkdir -p build && cd build
+unset CFLAGS
+ac_cv_path_PERL=no ../configure --prefix=/usr --libdir=/usr/lib64 \
+    --enable-kernel=6.12 --enable-bind-now --enable-stack-protector=strong \
+    --disable-nls --disable-werror \
+    libc_cv_slibdir=/usr/lib64 libc_cv_rtlddir=/lib64 \
+    > configure.log 2>&1
+export CFLAGS="-std=gnu17 -O2"
+make -j "$jobs" > make.log 2>&1
+make install install_root="$STAGE/glibc" > install.log 2>&1
+printf "glibc|2.44|\n" >> "$BUILT"
+fi
+
+# --- interpreters ------------------------------------------------------------
+if want python; then
+echo "== pkg: python 3.12.12 =="
+cd /build
+unpack Python-3.12.12.tar.xz
+cd Python-3.12.12 && mkdir -p build && cd build
+../configure --prefix=/usr --without-ensurepip > configure.log 2>&1
+echo "*disabled*" > Modules/Setup.local
+echo "_curses _curses_panel" >> Modules/Setup.local
+make -j "$jobs" > make.log 2>&1
+make install DESTDIR="$STAGE/python" > install.log 2>&1
+printf "python|3.12.12|glibc,zlib,bzip2,xz\n" >> "$BUILT"
+fi
+
+if want perl; then
+echo "== pkg: perl 5.44.0 =="
+cd /build
+unpack perl-5.44.0.tar.gz
+cd perl-5.44.0
+sh Configure -des -Dprefix=/usr \
+    -Dcc=gcc \
+    -Dvendorprefix=/usr \
+    -Dprivlib=/usr/lib/perl5/5.44/core_perl \
+    -Darchlib=/usr/lib/perl5/5.44/core_perl \
+    -Dsitelib=/usr/lib/perl5/site_perl \
+    -Dsitearch=/usr/lib/perl5/site_perl \
+    -Dvendorlib=/usr/lib/perl5/vendor_perl \
+    -Dvendorarch=/usr/lib/perl5/vendor_perl \
+    -Dman1dir=/usr/share/man/man1 \
+    -Dman3dir=/usr/share/man/man3 \
+    -Duseshrplib -Dusethreads > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+make install DESTDIR="$STAGE/perl" > install.log 2>&1
+printf "perl|5.44.0|glibc\n" >> "$BUILT"
+fi
+
+# --- compression / metadata libs (in-tree or special builds) ------------------
+if want zlib; then
+echo "== pkg: zlib 1.3.1 =="
+cd /build
+unpack zlib-1.3.1.tar.xz
+cd zlib-1.3.1
+CFLAGS="-O2" ./configure --prefix=/usr --libdir=/usr/lib64 \
+    > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+make install DESTDIR="$STAGE/zlib" > install.log 2>&1
+printf "zlib|1.3.1|glibc\n" >> "$BUILT"
+fi
+
+if want bzip2; then
+echo "== pkg: bzip2 1.0.8 =="
+cd /build
+unpack bzip2-1.0.8.tar.gz
+cd bzip2-1.0.8
+make -f Makefile-libbz2_so CC=gcc "CFLAGS=-fpic -fPIC -Wall -O2 -g -D_FILE_OFFSET_BITS=64 -std=gnu17" > make-so.log 2>&1
+make clean > /dev/null 2>&1
+make CC=gcc "CFLAGS=-std=gnu17 -O2 -D_FILE_OFFSET_BITS=64" > make.log 2>&1
+rm -rf "$STAGE/bzip2"
+make install PREFIX="$STAGE/bzip2/usr" > install.log 2>&1
+mkdir -p "$STAGE/bzip2/usr/lib64"
+cp -v libbz2.so.1.0.8 "$STAGE/bzip2/usr/lib64/" > /dev/null
+ln -sf libbz2.so.1.0.8 "$STAGE/bzip2/usr/lib64/libbz2.so"
+ln -sf libbz2.so.1.0.8 "$STAGE/bzip2/usr/lib64/libbz2.so.1"
+printf "bzip2|1.0.8|glibc\n" >> "$BUILT"
+fi
+
+if want pkgconf; then
+echo "== pkg: pkgconf 2.3.0 =="
+cd /build
+unpack pkgconf-2.3.0.tar.xz
+cd pkgconf-2.3.0 && mkdir -p build && cd build
+../configure --prefix=/usr --libdir=/usr/lib64 --disable-static \
+    > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+make install DESTDIR="$STAGE/pkgconf" > install.log 2>&1
+ln -sf pkgconf "$STAGE/pkgconf/usr/bin/pkg-config"
+printf "pkgconf|2.3.0|glibc\n" >> "$BUILT"
+fi
+
+if want elfutils; then
+echo "== pkg: elfutils 0.196 =="
+cd /build
+unpack elfutils-0.196.tar.bz2
+cd elfutils-0.196 && mkdir -p build && cd build
+../configure --prefix=/usr --libdir=/usr/lib64 --disable-nls \
+    --disable-debuginfod --disable-libdebuginfod > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+make install DESTDIR="$STAGE/elfutils" > install.log 2>&1
+printf "elfutils|0.196|glibc,zlib,bzip2,xz\n" >> "$BUILT"
+fi
+
+# --- 15 temp tools (pass-2 step-6 flags) --------------------------------------
+auto m4 1.4.19 m4-1.4.19.tar.xz glibc --disable-nls
+auto ncurses 6.5 ncurses-6.5.tar.gz glibc --with-shared --without-normal --without-debug --without-ada --disable-stripping --disable-widec --enable-pc-files
+auto bash 5.3 bash-5.3.tar.gz glibc,ncurses --disable-nls --without-bash-malloc
+auto coreutils 9.7 coreutils-9.7.tar.xz glibc --enable-install-program=hostname
+auto diffutils 3.11 diffutils-3.11.tar.xz glibc
+auto file 5.46 file-5.46.tar.gz glibc,zlib
+auto findutils 4.10.0 findutils-4.10.0.tar.xz glibc --localstatedir=/var/lib/locate
+auto gawk 5.3.2 gawk-5.3.2.tar.xz glibc --without-mpfr
+auto grep 3.12 grep-3.12.tar.xz glibc
+auto gzip 1.14 gzip-1.14.tar.xz glibc
+auto make 4.4.1 make-4.4.1.tar.gz glibc --without-guile
+auto patch 2.7.6 patch-2.7.6.tar.xz glibc
+auto sed 4.9 sed-4.9.tar.xz glibc
+auto tar 1.35 tar-1.35.tar.xz glibc
+auto xz 5.6.4 xz-5.6.4.tar.xz glibc --disable-static
+
+if want bash; then echo "== pkg: bash sh link =="; ln -sf bash "$STAGE/bash/usr/bin/sh"; fi
+
+# --- base set (base-packages flags) -------------------------------------------
+auto util-linux 2.42.3 util-linux-2.42.3.tar.xz glibc --disable-nls --disable-chfn-chsh --disable-login --disable-nologin --disable-su --disable-setpriv --disable-runuser --disable-pylibmount --disable-static --without-python --without-systemd --without-systemdsystemunitdir --without-ncursesw --without-ncurses --disable-makeinstall-chown --disable-makeinstall-setuid --disable-makeinstall-tty-setgid
+auto e2fsprogs 1.47.4 e2fsprogs-1.47.4.tar.xz glibc,util-linux --sysconfdir=/etc --enable-elf-shlibs --disable-libblkid --disable-libuuid --disable-uuidd --disable-fsck
+
+if want procps-ng; then
+echo "== pkg: procps-ng 4.0.7 =="
+cd /build
+unpack procps-ng-4.0.7.tar.xz
+cd procps-ng-4.0.7 && mkdir -p build && cd build
+../configure --prefix=/usr --libdir=/usr/lib64 --disable-nls \
+    --disable-static --disable-kill > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+# LINGUAS=: translated mans need absent po4a (live-build lesson preserved).
+make install LINGUAS= DESTDIR="$STAGE/procps-ng" > install.log 2>&1
+printf "procps-ng|4.0.7|glibc,ncurses\n" >> "$BUILT"
+fi
+
+if want vim; then
+echo "== pkg: vim 9.2.1122 =="
+cd /build
+unpack vim-9.2.1122.tar.gz
+cd vim-9.2.1122/src
+./configure --prefix=/usr --with-features=huge --enable-multibyte \
+    --without-x --disable-gui --disable-nls > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+rm -rf "$STAGE/vim"
+make install DESTDIR="$STAGE/vim" > install.log 2>&1
+ln -sf vim "$STAGE/vim/usr/bin/vi"
+printf "vim|9.2.1122|glibc,ncurses\n" >> "$BUILT"
+fi
+
+if want iproute2; then
+echo "== pkg: iproute2 7.2.0 =="
+cd /build
+unpack iproute2-7.2.0.tar.xz
+cd iproute2-7.2.0
+make -j "$jobs" > make.log 2>&1
+rm -rf "$STAGE/iproute2"
+make install SBINDIR=/usr/sbin DESTDIR="$STAGE/iproute2" > install.log 2>&1
+printf "iproute2|7.2.0|glibc\n" >> "$BUILT"
+fi
+
+if want kernel; then
+echo "== pkg: kernel 6.12.110 =="
+rm -rf "$STAGE/kernel"
+mkdir -p "$STAGE/kernel/boot"
+cp -f /build/bzImage "$STAGE/kernel/boot/vmlinuz-6.12.110"
+printf "kernel|6.12.110|\n" >> "$BUILT"
+fi
+
+if want busybox; then
+echo "== pkg: busybox 1.38.0 =="
+cd /build
+unpack busybox-1.38.0.tar.bz2
+cd busybox-1.38.0
+make defconfig > configure.log 2>&1
+sed -i "s/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/" .config
+sed -i "s/^CONFIG_TC=y/# CONFIG_TC is not set/" .config
+yes "" | make oldconfig > /dev/null 2>&1
+make -j "$jobs" > make.log 2>&1
+rm -rf "$STAGE/busybox"
+mkdir -p "$STAGE/busybox/bin"
+cp -f busybox "$STAGE/busybox/bin/"
+( cd "$STAGE/busybox" && ./bin/busybox --install -s ./bin )
+# --install points every link at /proc/self/exe (the absolute stage path) —
+# useless once packed. All links sit beside the binary: repoint to busybox.
+( cd "$STAGE/busybox/bin" && for l in *; do
+    [ -L "$l" ] || continue
+    ln -sfn busybox "$l"
+done )
+[ -e "$STAGE/busybox/bin/sh" ] \
+    || { echo "FATAL: busybox applet farm missing sh" >&2; exit 1; }
+printf "busybox|1.38.0|\n" >> "$BUILT"
+fi
+
+echo "== stages built =="
+cat "$BUILT"
+'
+
+echo "== running packaging driver inside the chroot =="
+if ! clay_run "$driver" | tee "$log"; then
+    echo "FAIL: packaging driver failed — see $log" >&2
+    exit 1
+fi
+
+echo "== packing stages on the host =="
+while IFS='|' read -r name ver deps; do
+    [ -n "$name" ] || continue
+    bash "$project_root/scripts/mkpkg.sh" \
+        "$native_dir/pkg-stage/$name" "$name" "$ver" "$deps" \
+        "$pkg_dir/$name-$ver-x86_64.clay"
+done < "$native_dir/pkg-stage/built.list"
+
+echo "== dependency closure over the set =="
+bash "$project_root/scripts/pkg-closure.sh" "$pkg_dir"
+echo "PASS: packaging complete."

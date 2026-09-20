@@ -2,7 +2,7 @@
 
 Our confirmed goal is to build **CLAY**, our own from-scratch Linux distribution. This README is the project's **working guide for contributors and AI assistants**: it records project rules, a proposed roadmap, and verified achievements. **Keep it updated as the project evolves.** These project instructions do not override system instructions, tool permissions, or safety requirements.
 
-- Status: **Phase 2 complete; Phase 4 packaging next (kernel boot already verified)**
+- Status: **Phase 4 complete: .clay packaging (31 pkgs), mkunion installer, installed disk boots in QEMU**
 - Started: 2026-09-17
 - Host platform: Fedora Linux 44 (Server), x86_64 — audit: `docs/host-audit.md`
 - Distribution name: **CLAY** (approved 2026-09-18)
@@ -80,10 +80,10 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 - [x] Verify kernel boots clean: document QEMU command in `scripts/run-qemu.sh` — automated boot test (120 s marker check) + `--interactive` console mode; KVM/`tcg` accelerator auto-select
 
 ### Phase 4 — Package Management & Installer
-- [ ] Choose + implement minimal package format (tar-based, manifest, checksums)
-- [ ] Write package build scripts for all base packages
-- [ ] Create `mkunion.sh` installer producing a bootable disk image
-- [ ] Boot the installed image (not the chroot) in QEMU
+- [x] Choose + implement minimal package format (tar-based, manifest, checksums) — `.clay` (decision 0004): xz tar with `./.clay/manifest` (name/version/arch/deps + per-file sha256/mode, symlink-aware), deterministic (`--sort=name`, root-owned), self-verifying roundtrip (`scripts/mkpkg.sh`)
+- [x] Write package build scripts for all base packages — `scripts/chroot-pkg-all.sh`: 31 runtime packages rebuilt natively with DESTDIR staging (live tree untouched), same flags as live builds; `scripts/pkg-closure.sh` proves every `depends` satisfied
+- [x] Create `mkunion.sh` installer producing a bootable disk image — topo-order install with per-file hash verify, merged-usr fold (no-clobber precedence), FHS skeleton, `/etc` from live tree, `mke2fs -d` via CLAY mke2fs (2.8 GB `clay.img`, whole-disk ext4, no bootloader yet)
+- [x] Boot the installed image (not the chroot) in QEMU — `run-qemu.sh --installed`: initramfs mounts `/dev/vda` + `switch_root`; serial shows `CLAY-INSTALLED-ROOT-OK` and an `sh-5.3#` prompt from the disk image
 
 ### Phase 5 — Polish & Release
 - [ ] Networking inside the booted distro

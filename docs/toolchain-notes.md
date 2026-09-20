@@ -339,6 +339,32 @@ its compiler to `cc`; the chroot ships `gcc` with no `cc` alias, and `-e`
 answered the fatal "try gcc anyway?" prompt with its default `n`. Fix:
 `-Dcc=gcc` in the Configure flags. (Checked: kernel and busybox both default
 to `gcc` explicitly, so no global `cc` symlink is needed yet.)
+## 2026-09-20 — installed boot: busybox links, merged-usr, quoting geology
+
+First installed-image boot failed three times, three lessons:
+1. `switch_root: can't execute /bin/sh`: `busybox --install` points every
+   applet link at `/proc/self/exe` (the absolute stage path) — dead once
+   packed. Fixed in the pack driver by repointing the whole farm to relative
+   `busybox` (all links sit beside the binary).
+2. Same boot, missing merged-usr: staged payloads land in top `bin/ sbin/
+   lib64/` (busybox farm, util-linux sbindir, glibc rtlddir loader) but the
+   system is merged-usr. `mkunion.sh` now folds them into `usr/*` with
+   no-clobber (`cp -rn`, quiet — unlike `tar -k`, which exits nonzero on
+   every skip) so real tools beat same-named applets (bash `sh`, coreutils
+   `test`, util-linux `ipcrm`…), then links the dirs. Precedence rule
+   recorded: existing `usr/` files win, matching the live rootfs.
+3. Self-deleted `--install` line: a rewrite of the initramfs block dropped
+   the applet-farm command; the cpio loop over an empty dir fails silently
+   (empty loop, exit 0) and the kernel panics on missing `/bin/sh`. Now
+   guarded by an explicit `[ -e bin/sh ] || FATAL` right after install.
+4. The deep one: `/init` shipped with `$(uname -r)` EXPANDED (host kernel
+   baked in) despite a `<<'EOF'` heredoc. Root cause: the heredoc sits
+   inside the single-quoted `driver='…'` string, so its quotes terminate
+   the OUTER string and arrive stripped — the variable holds `<<EOF`
+   (verified by dumping `$driver` through hexdump). Rule: inside
+   driver strings, single-quote characters are FORBIDDEN (use `\"`,
+   backticks, or unquoted heredoc + `\$`). Fix here: `<<EOF` + `\$(…)`.
+Boot verdict: `CLAY-INSTALLED-ROOT-OK` + `sh-5.3#` from the disk image.
 ## 2026-09-20 — pkgconf searches ONE libdir; consolidate stray .pc files
 
 e2fsprogs linked with no `-lblkid -luuid` despite direct `-l` probes passing:

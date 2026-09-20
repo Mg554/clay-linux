@@ -20,7 +20,10 @@
 # Prereqs inside the chroot: pass-1 native gcc/binutils, pass-2 native glibc
 # + temp tools, and bison/flex/bc/elfutils from chroot-pass2-native.sh.
 #
-# Run from any directory: bash scripts/chroot-build-kernel.sh
+# Run from any directory: bash scripts/chroot-build-kernel.sh [--initramfs-only]
+# --initramfs-only skips the kernel rebuild (reuses /build/bzImage) and
+# regenerates busybox + initramfs only — for iterating on /init.
+if [[ "${1:-}" == --initramfs-only ]]; then skip_kernel=1; else skip_kernel=0; fi
 set -eu
 set -o pipefail
 export LC_ALL=C
@@ -48,7 +51,9 @@ export PATH=/usr/bin:/bin
 export LC_ALL=C
 export TAR_OPTIONS=--no-same-owner
 jobs=${CLAY_JOBS:-$(getconf _NPROCESSORS_ONLN)}; jobs=${jobs:-1}
+SKIP_KERNEL='"$skip_kernel"'
 
+if [ "$SKIP_KERNEL" -eq 0 ]; then
 echo "== kernel: unpack linux-6.12.110 =="
 cd /build
 rm -rf linux-6.12.110 && tar -xf /sources/linux-6.12.110.tar.xz
@@ -82,6 +87,7 @@ make -j "$jobs" > make.log 2>&1
 # headers_install is NOT needed for booting; the bzImage is the deliverable
 cp -f arch/x86/boot/bzImage /build/bzImage
 echo "kernel: $(file /build/bzImage)"
+fi
 
 echo "== busybox 1.38.0: static build for the initramfs =="
 cd /build
@@ -100,15 +106,36 @@ make -j "$jobs" > make.log 2>&1
 echo "== initramfs: /init + busybox tree =="
 rm -rf /build/initramfs && mkdir -p /build/initramfs/{bin,dev,proc,sys,tmp,root,etc}
 cp -f /build/busybox-1.38.0/busybox /build/initramfs/bin/
+# Symlink farm: every applet name -> busybox (exit status is useless here —
+# --install returns 0 even when links fail — so the cpio step verifying
+# applet presence is the real gate; bin/sh must exist or /init cannot exec).
 /build/initramfs/bin/busybox --install -s /build/initramfs/bin
-cat > /build/initramfs/init <<'EOF'
+[ -e /build/initramfs/bin/sh ] \
+    || { echo "FATAL: busybox applet install produced no sh" >&2; exit 1; }
+# NOTE on quoting geology: this heredoc lives inside the single-quoted
+# driver='...' string, so a quoted delimiter (<<'EOF') would TERMINATE the
+# outer string and arrive unquoted (we shipped expanded $() output for weeks
+# before noticing). Unquoted <<EOF + escaped \$ is the correct combination:
+# outer passes backslash-$ through literally, inner renders literal $.
+cat > /build/initramfs/init <<EOF
 #!/bin/sh
 export PATH=/bin
 mount -t proc     none /proc
 mount -t sysfs    none /sys
 mount -t devtmpfs none /dev 2>/dev/null || true
 hostname clay
-echo "CLAY BOOT: $(uname -r) — $(uname -m)"
+echo "CLAY BOOT: \$(uname -r) — \$(uname -m)"
+# Installed-system path (mkunion.sh disk on virtio-blk): mount the real
+# root and move into it. switch_root re-parents /proc /sys /dev itself.
+# Without a disk (plain -kernel/-initrd boot test) fall through to the shell.
+if [ -e /dev/vda ]; then
+    mkdir -p /newroot
+    if mount -t ext4 /dev/vda /newroot; then
+        echo CLAY-ROOT-MOUNT-OK
+        exec switch_root /newroot /bin/sh -c "echo CLAY-INSTALLED-ROOT-OK; exec /bin/sh"
+    fi
+    echo CLAY-ROOT-MOUNT-FAIL
+fi
 echo "CLAY-BOOT-SHELL-OK"
 exec /bin/sh
 EOF
@@ -117,7 +144,7 @@ cd /build/initramfs
 # cpio spec: device nodes (console) via gen_init_cpio — no privileges needed,
 # which busybox cpio cannot do. Ship the busybox binary + every applet symlink.
 { echo "dir /dev 0755 0 0"; echo "nod /dev/console 0600 0 0 c 5 1";
-  for d in bin proc sys tmp root etc; do echo "dir /$d 0755 0 0"; done
+  for d in bin proc sys tmp root etc newroot; do echo "dir /$d 0755 0 0"; done
   echo "file /init /build/initramfs/init 0755 0 0"
   echo "file /bin/busybox /build/initramfs/bin/busybox 0755 0 0"; } > /tmp/cpio.list
 (cd bin && ls | grep -v "^busybox$" | while read -r b; do
