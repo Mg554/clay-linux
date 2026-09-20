@@ -13,7 +13,7 @@
 # Input : sources/glibc-2.44.tar.xz
 #         cross gcc  pass 1: toolchain/bin/x86_64-clay-linux-gnu-gcc
 #         cross as/ld pass 1: toolchain/bin/x86_64-clay-linux-gnu-{as,ld}
-#         kernel UAPI headers: toolchain/include/linux/version.h
+#         kernel UAPI headers: toolchain/usr/include/linux/version.h
 #
 # Run from any directory: bash scripts/build-glibc.sh
 set -eu
@@ -33,7 +33,7 @@ for f in \
     "$prefix/bin/$tgt-gcc" \
     "$prefix/bin/$tgt-as" \
     "$prefix/bin/$tgt-ld" \
-    "$prefix/include/linux/version.h"
+    "$prefix/usr/include/linux/version.h"
 do
     if [[ ! -e "$f" ]]; then
         printf 'ERROR: missing prerequisite %s\n' "$f" >&2
@@ -59,7 +59,8 @@ mkdir -p build && cd build
 # --prefix=/usr : installed via install_root=$PREFIX below to create a sysroot.
 # --libdir=/usr/lib64 : x86_64 standard.
 # --enable-kernel=6.12 : the minimum kernel ABI version CLAY will support.
-# --with-headers : where to find the Linux UAPI headers (toolchain/include/).
+# --with-headers : where to find the Linux UAPI headers
+#   (toolchain/usr/include/, the merged-usr sysroot layout).
 # libc_cv_forced_unwind/libc_cv_c_cleanup : must be set for cross builds
 #   (configure can't run a test binary to probe these; set them by hand).
 ../configure \
@@ -72,7 +73,7 @@ mkdir -p build && cd build
     --enable-stack-protector=strong \
     --disable-nls \
     --disable-werror \
-    --with-headers="$prefix/include" \
+    --with-headers="$prefix/usr/include" \
     libc_cv_forced_unwind=yes \
     libc_cv_c_cleanup=yes \
     libc_cv_slibdir=/usr/lib64 \
@@ -88,23 +89,9 @@ make -j"$jobs"
 # configured --prefix=/usr is baked into the Makefiles already.
 make install install_root="$prefix"
 
-# --- merge kernel headers into sysroot --------------------------------------
-# glibc headers go to $PREFIX/usr/include/; kernel UAPI headers are still in
-# $PREFIX/include/ from build-linux-headers.sh.  The cross gcc pass 2 uses
-# --with-sysroot=$PREFIX, so it looks for everything under $PREFIX/usr/include.
-# Symlink the kernel header subdirectories into the sysroot (glibc doesn't
-# provide asm/ or linux/ — those are kernel-owned).
-for subdir in asm asm-generic drm linux misc mtd rdma regulator scsi sound video xen; do
-    if [[ -d "$prefix/include/$subdir" && ! -e "$prefix/usr/include/$subdir" ]]; then
-        # -r (relative): absolute links rot on the next project move.
-        ln -sfnr "$prefix/include/$subdir" "$prefix/usr/include/$subdir"
-    fi
-done
-# version.h is a single file, not a directory — copy it, but only when the
-# linux/ dir wasn't symlinked above (cp of a file onto itself would fail).
-if [[ ! -L "$prefix/usr/include/linux" && -f "$prefix/include/linux/version.h" ]]; then
-    cp -f "$prefix/include/linux/version.h" "$prefix/usr/include/linux/version.h"
-fi
+# --- kernel headers already in place ------------------------------------------
+# build-linux-headers.sh installs the UAPI headers straight into
+# $PREFIX/usr/include (merged-usr sysroot layout), so nothing to merge here.
 
 # --- verification -----------------------------------------------------------
 ok=1
