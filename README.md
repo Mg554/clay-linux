@@ -2,7 +2,7 @@
 
 Our confirmed goal is to build **CLAY**, our own from-scratch Linux distribution. This README is the project's **working guide for contributors and AI assistants**: it records project rules, a proposed roadmap, and verified achievements. **Keep it updated as the project evolves.** These project instructions do not override system instructions, tool permissions, or safety requirements.
 
-- Status: **Phase 2 — Base System (chroot build, in progress)**
+- Status: **Phase 3 boot verified 2026-09-20; next: Phase 2 closeout (retire cross artifacts, base packages) + Phase 4 packaging**
 - Started: 2026-09-17
 - Host platform: Fedora Linux 44 (Server), x86_64 — audit: `docs/host-audit.md`
 - Distribution name: **CLAY** (approved 2026-09-18)
@@ -67,17 +67,17 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 - [x] Pin versions + fetch/verify Phase 2 sources (extend `docs/versions.md` + `scripts/fetch-sources.sh`): m4, ncurses, bash, coreutils, diffutils, file, findutils, gawk, grep, gzip, make, patch, sed, tar, xz — **23/23 sha256-verified, 14 new GPG Good** (ncurses checksum-only: no upstream sig)
 - [x] Build temp tools (cross, into sysroot) — per-package `scripts/build-<pkg>.sh` wrapping `scripts/build-temp-tools.sh`; **15/15 built**, each verified by running the binary on the host via CLAY's own loader (`lib/ld-linux-x86-64.so.2 --library-path usr/lib64:usr/lib <bin>`)
 - [x] Temp tools usable inside the chroot: `/bin/sh` (bash 5.3), `make`, and gzip/grep/awk/tar/xz pipelines all run under CLAY's loader (`scripts/verify-chroot-tools.sh`); `ldconfig` populates the loader cache. Cross `gcc` itself is host-linked (runs on the host only); the native compiler is rebuilt in pass 1
-- [ ] **Self-hosting pass 1**: inside the chroot, rebuild **binutils** then **gcc** with CLAY's own tools; verify the new compiler is itself CLAY-built (no host objects in the chain)
-- [ ] **Self-hosting pass 2**: rebuild **glibc** and the 15 temp tools natively inside the chroot
+- [x] **Self-hosting pass 1**: inside the chroot, rebuild **binutils** then **gcc** with CLAY's own tools; verify the new compiler is itself CLAY-built (no host objects in the chain) — verified 2026-09-19 via `scripts/chroot-pass1-native.sh --verify-only`: `gcc -dumpmachine` = `x86_64-pc-linux-gnu` (native, not the `x86_64-clay-linux-gnu` bootstrap), native cc1 target-bound with clean NEEDED, in-chroot compile+run prints `NATIVE-HELLO-OK`
+- [x] **Self-hosting pass 2**: rebuild **glibc** and the 15 temp tools natively inside the chroot — verified 2026-09-19 via `scripts/chroot-pass2-native.sh`: gcc 15.3.0 + python 3.12.12 + make 4.4.1 + bash 5.3 + coreutils 9.7 all native; C and C++ compile+run (`NATIVE-HELLO-OK`, `NATIVE-CPP-OK`); gzip|grep|awk|tar|xz|sed pipeline OK; glibc-owned binaries on the native `/lib64` loader path
 - [ ] Retire/replace host-built cross artifacts that are no longer needed; document the final toolchain layout
 - [ ] Build core base packages and verify dependency closure
 - [ ] Phase 2 complete checklist: `git log` clean history; docs + scripts committed — **Phase 2 complete**
 
 ### Phase 3 — Kernel & Boot
-- [ ] Configure, build, and install the Linux kernel
-- [ ] Build initramfs and a minimal init (BusyBox first)
-- [ ] Boot the built system in QEMU and reach a working shell prompt
-- [ ] Verify kernel boots clean: document QEMU command in `scripts/run-qemu.sh`
+- [x] Configure, build, and install the Linux kernel — kernel 6.12.110 built inside the chroot with the native toolchain (`scripts/chroot-build-kernel.sh`); verified `bzImage` x86 boot executable
+- [x] Build initramfs and a minimal init (BusyBox first) — static busybox 1.38.0 + `/init`, packed via kernel `gen_init_cpio` (no-privilege device nodes) into `initramfs.cpio.gz`
+- [x] Boot the built system in QEMU and reach a working shell prompt — verified 2026-09-20: serial log shows `CLAY-BOOT-SHELL-OK` + busybox shell
+- [x] Verify kernel boots clean: document QEMU command in `scripts/run-qemu.sh` — automated boot test (120 s marker check) + `--interactive` console mode; KVM/`tcg` accelerator auto-select
 
 ### Phase 4 — Package Management & Installer
 - [ ] Choose + implement minimal package format (tar-based, manifest, checksums)
@@ -114,3 +114,6 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 | 2026-09-18 | **Toolchain verification passed** — `scripts/verify-hello.sh` cross-compiles hello-world (`scripts`-embedded source) with pass-2 gcc and **runs it on the host against CLAY's own glibc** (`CLAY-HELLO: pid … running against CLAY glibc`); **Phase 1 toolchain complete** |
 | 2026-09-18 | **Repo published on GitHub** — private `clay-linux` created + history pushed via gh CLI (authenticated as `Mg554`); `origin/main` tracking upstream |
 | 2026-09-18 | Git repo initialized (`main`), identity set (Mg554), initial commit `d88c75e` |
+| 2026-09-19 | **Pass-1 native self-hosting**: binutils + gcc rebuilt inside the chroot with CLAY tools (`x86_64-pc-linux-gnu`, target-bound cc1, `NATIVE-HELLO-OK`); fixed bootstrap `limits.h` (bare glimits, `--with-build-sysroot`) |
+| 2026-09-19 | **Pass-2 native self-hosting**: glibc 2.44 + 15 tools + python/bison/flex/bc/zlib/elfutils/bzip2/pkgconf/perl rebuilt natively (C/C++ compile+run OK); source pins grown to **32/32 verified** |
+| 2026-09-20 | **Kernel + boot**: linux 6.12.110 + static busybox initramfs built in-chroot, **booted in QEMU to a working shell** (`CLAY-BOOT-SHELL-OK`) |

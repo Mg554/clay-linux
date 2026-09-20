@@ -7,8 +7,15 @@
 # outside the chroot; the images it consumes live under build/phase2-native).
 #
 # Kernel config: defconfig minus debug/BTF, minus loadable modules (everything
-# needed at boot built-in), plus QEMU boot essentials (virtio, 8250 serial
-# console, initramfs support). See the scripts/config lines below.
+# needed at boot built-in), minus the signed-regdb/keyring pair. That pair
+# needs host openssl (extract-cert) and is pointless here (no wireless
+# hardware, MODULES=n) — but neither --disable sticks on its own: the regdb
+# symbol is invisible (prompt gated on CERTIFICATION_ONUS, itself gated on
+# EXPERT) so olddefconfig forces its default y, and an explicitly y keyring
+# is kept. The proven combination (verified host-side against olddefconfig)
+# is EXPERT + CERTIFICATION_ONUS visible first, then disable both.
+# Plus QEMU boot essentials (virtio, 8250 serial console, initramfs support).
+# See the scripts/config lines below.
 #
 # Prereqs inside the chroot: pass-1 native gcc/binutils, pass-2 native glibc
 # + temp tools, and bison/flex/bc/elfutils from chroot-pass2-native.sh.
@@ -53,6 +60,10 @@ make defconfig > configure.log 2>&1
     --disable MODULES \
     --disable DEBUG_INFO_BTF \
     --disable DEBUG_INFO_NONE \
+    --enable EXPERT \
+    --enable CFG80211_CERTIFICATION_ONUS \
+    --disable CFG80211_REQUIRE_SIGNED_REGDB \
+    --disable SYSTEM_TRUSTED_KEYRING \
     --enable VIRTIO \
     --enable VIRTIO_PCI \
     --enable VIRTIO_BLK \
@@ -74,11 +85,14 @@ echo "kernel: $(file /build/bzImage)"
 
 echo "== busybox 1.38.0: static build for the initramfs =="
 cd /build
-rm -rf busybox-1.38.0 && tar -xf /sources/busybox-1.38.0.tar.bz2
+rm -rf busybox-1.38.0 && bzip2 -dc /sources/busybox-1.38.0.tar.bz2 | tar -x
 cd busybox-1.38.0
 make defconfig > configure.log 2>&1
 # static link against CLAY glibc (libc.a is installed in /usr/lib64)
 sed -i "s/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/" .config
+# tc applet uses CBQ UAPI (TCA_CBQ_*) removed from new kernels (6.12 headers
+# lack it) — traffic control is not needed for an initramfs boot shell.
+sed -i "s/^CONFIG_TC=y/# CONFIG_TC is not set/" .config
 yes "" | make oldconfig > /dev/null 2>&1
 make -j "$jobs" > make.log 2>&1
 ./busybox echo "busybox ok"
@@ -87,7 +101,7 @@ echo "== initramfs: /init + busybox tree =="
 rm -rf /build/initramfs && mkdir -p /build/initramfs/{bin,dev,proc,sys,tmp,root,etc}
 cp -f /build/busybox-1.38.0/busybox /build/initramfs/bin/
 /build/initramfs/bin/busybox --install -s /build/initramfs/bin
-cat > /build/initramfs/init <<EOF
+cat > /build/initramfs/init <<'EOF'
 #!/bin/sh
 export PATH=/bin
 mount -t proc     none /proc
@@ -129,6 +143,8 @@ for f in bzImage initramfs.cpio.gz; do
 done
 out=$(file "$native_dir/bzImage")
 printf '%s\n' "$out"
-printf '%s\n' "$out" | grep -q 'Linux kernel x86 boot executable bzImage' \
+# NOTE: match loosely — file(1) prints "boot executable, bzImage" (comma) on
+# some versions, "boot executable bzImage" on others.
+printf '%s\n' "$out" | grep -q 'Linux kernel x86 boot executable' \
     || { echo "FAIL: bzImage format unexpected" >&2; exit 1; }
 echo "PASS: kernel + initramfs built inside the chroot; boot test: scripts/run-qemu.sh"

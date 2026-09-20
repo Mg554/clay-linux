@@ -11,7 +11,7 @@
 # /build (rw) — see CLAY_BWRAP_BINDS):
 #   1. native GMP/MPFR/MPC  -> /usr/include + /usr/lib (shared; gcc looks in
 #      $with_gmp/{include,lib}, so libdir is /usr/lib for these three)
-#   2. native binutils       -> /usr/bin as/ld/ar/…, --host=$tgt --build=$tgt
+#   2. native binutils       -> /usr/bin as/ld/ar/… (plain native configure)
 #   3. native gcc (C)        -> /usr/bin/gcc, /usr/lib/gcc/…
 #   4. ldconfig, then verify INSIDE the chroot:
 #        a. compile+run hello with the native toolchain
@@ -29,6 +29,9 @@
 # toolchain a second time and compare" — build determinism check).
 #
 # Run from any directory: bash scripts/chroot-pass1-native.sh [--rebuild-check]
+#   bash scripts/chroot-pass1-native.sh --verify-only — skip refresh+rebuild,
+#   run step 4 only (the native toolchain must already be installed; step 0
+#   would overwrite it with cross binaries, so it is skipped too).
 set -eu
 set -o pipefail
 export LC_ALL=C
@@ -53,6 +56,10 @@ clay_run() {
     return "$rc"
 }
 
+verify_only=0
+if [[ "${1:-}" == --verify-only ]]; then verify_only=1; fi
+
+if (( ! verify_only )); then
 # --- step 0: refresh rootfs from the sysroot (imports pass-2 toolchain) -----
 echo "== step 0: refresh rootfs from sysroot =="
 bash "$project_root/scripts/init-rootfs.sh" >/dev/null
@@ -61,6 +68,7 @@ clay_run '/sbin/ldconfig >/dev/null 2>&1' >/dev/null || true
 
 mkdir -p "$native_dir"
 : > "$log"
+fi
 
 # --- step 1-3: the native build driver (runs entirely inside the chroot) ----
 # NO --host/--build anywhere: inside the chroot these are TRUE native builds.
@@ -84,10 +92,15 @@ echo "== step 1: native binutils 2.46.1 (first: everything else needs its ar/ld)
 cd /build
 rm -rf binutils-2.46.1 && tar -xf /sources/binutils-2.46.1.tar.xz
 cd binutils-2.46.1 && mkdir -p build && cd build
+# binutils 2.46.1 ld/ldmain.c uses PATH_MAX/readlink without including
+# <limits.h>/<unistd.h> (transitive includes from older glibc hid this; CLAY
+# glibc 2.44 does not provide them -> hard error in set_program_name).
+sed -i "s|#include <string.h>|#include <string.h>\\n#include <limits.h>\\n#include <unistd.h>|" ../ld/ldmain.c
 ../configure --prefix=/usr --libdir=/usr/lib64 \
     --disable-nls --disable-werror \
     --enable-64-bit-bfd --enable-default-hash-style=gnu --enable-gprofng=no
-make -j "$jobs" && make install
+make -j "$jobs"
+make install
 hash -r
 as --version | head -1; ld --version | head -1
 
@@ -97,7 +110,8 @@ rm -rf gmp-6.3.0 && tar -xf /sources/gmp-6.3.0.tar.xz
 cd gmp-6.3.0 && mkdir -p build && cd build
 CFLAGS="-std=gnu17 -O2" ../configure --prefix=/usr --libdir=/usr/lib \
     --disable-static --enable-shared
-make -j "$jobs" && make install
+make -j "$jobs"
+make install
 
 echo "== step 2: native MPFR 4.2.2 =="
 cd /build
@@ -105,7 +119,8 @@ rm -rf mpfr-4.2.2 && tar -xf /sources/mpfr-4.2.2.tar.xz
 cd mpfr-4.2.2 && mkdir -p build && cd build
 CFLAGS="-std=gnu17 -O2" ../configure --prefix=/usr --libdir=/usr/lib \
     --disable-static --enable-shared --with-gmp=/usr
-make -j "$jobs" && make install
+make -j "$jobs"
+make install
 
 echo "== step 2: native MPC 1.4.1 =="
 cd /build
@@ -113,7 +128,12 @@ rm -rf mpc-1.4.1 && tar -xf /sources/mpc-1.4.1.tar.xz
 cd mpc-1.4.1 && mkdir -p build && cd build
 CFLAGS="-std=gnu17 -O2" ../configure --prefix=/usr --libdir=/usr/lib \
     --disable-static --enable-shared --with-gmp=/usr --with-mpfr=/usr
-make -j "$jobs" && make install
+make -j "$jobs"
+make install
+# /usr/lib is NOT in the loader compiled-in default path (only the cache,
+# via /etc/ld.so.conf): refresh it now, or the gcc build-time self-test dies
+# with "cc1: error while loading shared libraries: libmpc.so.3".
+/sbin/ldconfig
 
 ls /usr/lib/libgmp.so* /usr/lib/libmpfr.so* /usr/lib/libmpc.so* >/dev/null \
     || { echo "FATAL: numeric libs missing" >&2; exit 1; }
@@ -122,30 +142,49 @@ echo "== step 3: native gcc 15.3.0 =="
 cd /build
 rm -rf gcc-15.3.0 && tar -xf /sources/gcc-15.3.0.tar.xz
 cd gcc-15.3.0 && mkdir -p build && cd build
+# NOTE: make and make install are separate statements everywhere in this
+# driver. `make X && make install` under `set -e` does NOT abort when the
+# first make fails (failed commands in &&-lists are exempt), so a broken
+# build would silently march on and print a false success.
 ../configure --prefix=/usr --libdir=/usr/lib64 \
     --disable-nls --disable-multilib \
     --enable-languages=c,c++ --disable-bootstrap --disable-libsanitizer \
     --without-zstd \
     --enable-default-pie --enable-default-ssp \
     --with-gmp=/usr --with-mpfr=/usr --with-mpc=/usr
-make -j "$jobs" && make install
+make -j "$jobs"
+make install
 
 echo "== native toolchain built =="
 '
 
+if (( ! verify_only )); then
 echo "== running native build driver inside the chroot (this takes a while) =="
 if ! clay_run "$driver" | tee "$log"; then
     echo "FAIL: native build driver failed — see $log" >&2
     exit 1
 fi
+else
+echo "== verify-only: skipped refresh + rebuild, running step 4 =="
+fi
 
 # --- step 4: ldconfig + verification -----------------------------------------
 echo "== step 4: refresh loader cache and verify =="
 clay_run '/sbin/ldconfig' >/dev/null
-echo "-- target-bound + no-host-objects checks --"
-cc1=$(find "$rootfs/usr/libexec/gcc" "$rootfs/usr/lib/gcc" -name cc1 2>/dev/null | head -1)
+echo "-- inside-chroot: compiler must be native-triplet, not the bootstrap --"
+machine=$(clay_run 'export PATH=/usr/bin:/bin; gcc -dumpmachine')
+echo "dumpmachine: $machine"
+if [[ "$machine" == x86_64-clay-linux-gnu ]]; then
+    echo "FAIL: /usr/bin/gcc is still the bootstrap cross compiler (pass-1 native gcc never installed)" >&2
+    exit 1
+fi
+echo "-- target-bound + no-host-objects checks (native cc1 under $machine) --"
+# (|| true: with pipefail, find exits non-zero when one of the two dirs is
+# absent; the empty result is handled by the explicit FAIL below instead of
+# tripping set -e silently.)
+cc1=$(find "$rootfs/usr/libexec/gcc/$machine" "$rootfs/usr/lib/gcc/$machine" -name cc1 2>/dev/null | head -1 || true)
 if [[ -z "$cc1" ]]; then
-    echo "FAIL: native cc1 not found under $rootfs/usr/lib/gcc" >&2
+    echo "FAIL: native cc1 not found for triplet $machine" >&2
     exit 1
 fi
 echo "cc1: $cc1"
@@ -160,7 +199,7 @@ echo "-- inside-chroot end-to-end: compile + run with the native toolchain --"
 out=$(clay_run '
     set -e
     export PATH=/usr/bin:/bin
-    printf "int main(void){ puts(\"NATIVE-HELLO-OK\"); return 0; }\n" > /root/hello.c
+    printf "#include <stdio.h>\nint main(void){ puts(\"NATIVE-HELLO-OK\"); return 0; }\n" > /root/hello.c
     /usr/bin/gcc /root/hello.c -o /root/hello
     /root/hello
 ')
@@ -168,9 +207,9 @@ printf '%s\n' "$out"
 printf '%s\n' "$out" | grep -q 'NATIVE-HELLO-OK' \
     || { echo "FAIL: native hello did not run" >&2; exit 1; }
 
-echo "-- inside-chroot: cc1 must be the NATIVE build (rebuild determinism in --rebuild-check) --"
+echo "-- inside-chroot: native compiler version --"
 ver=$(clay_run '/usr/bin/gcc --version | head -1')
-echo "$ver"
+echo "$ver ($machine)"
 
 echo "PASS: pass 1 native — binutils + gcc are CLAY-built, no host objects in the chain."
 

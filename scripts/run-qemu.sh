@@ -21,8 +21,11 @@ initrd="$native_dir/initramfs.cpio.gz"
 
 qemu=$(command -v qemu-system-x86_64) || { echo 'ERROR: qemu-system-x86_64 not found' >&2; exit 1; }
 
-# -accel kvm:tcg — use KVM when available, silently fall back to emulation.
-common=(-m 512 -accel kvm:tcg -no-reboot
+# Accelerator: KVM when the host offers it, else pure emulation. (QEMU takes
+# one -accel per flag; there is no kvm:tcg fallback syntax.)
+accel=tcg
+[[ -c /dev/kvm ]] && accel=kvm
+common=(-m 512 -accel "$accel" -no-reboot
         -kernel "$bzimage" -initrd "$initrd"
         -append 'console=ttyS0 panic=-1')
 

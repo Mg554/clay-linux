@@ -45,6 +45,9 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 | bc | 1.08.1 | bc-1.08.1.tar.xz | 515430115b3334c636317503460a0950dff79940aa3259ce2c1aa67c2881d023 | https://ftp.gnu.org/gnu/bc/bc-1.08.1.tar.xz |
 | zlib | 1.3.1 | zlib-1.3.1.tar.xz | 38ef96b8dfe510d42707d9c781877914792541133e1870841463bfa73f883e32 | https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.xz |
 | elfutils | 0.196 | elfutils-0.196.tar.bz2 | fd5cc6b77ad6773cac93cb3f415f9318ac3b3455eecf801f6b4a742c4f6c7209 | https://sourceware.org/elfutils/ftp/0.196/elfutils-0.196.tar.bz2 |
+| bzip2 | 1.0.8 | bzip2-1.0.8.tar.gz | ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269 | https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz |
+| pkgconf | 2.3.0 | pkgconf-2.3.0.tar.xz | 3a9080ac51d03615e7c1910a0a2a8df08424892b5f13b0628a204d3fcce0ea8b | https://distfiles.dereferenced.org/pkgconf/pkgconf-2.3.0.tar.xz |
+| perl | 5.44.0 | perl-5.44.0.tar.gz | 3b855066b92491cb40e86affb1ca57d1a388aa43e51b91c7806a32c2f65f96c3 | https://cpan.metacpan.org/authors/id/L/LE/LEONT/perl-5.44.0.tar.gz |
 
 ## Integrity notes (as verified 2026-09-18)
 
@@ -89,6 +92,20 @@ Integrity of the new pins:
   official HTTPS download only (same policy as ncurses).
 - elfutils 0.196: detached `.sig` verified — **Good signature** from Aaron
   Merey (maintainer; key imported from keyserver.ubuntu.com).
+- bzip2 1.0.8: detached `.tar.gz.sig` verified — **Good signature** from Mark
+  Wielaard (maintainer; key imported from keyserver.ubuntu.com). Needed
+  natively in the chroot: nothing there unpacks `.tar.bz2` (elfutils,
+  busybox) — the CLAY tar wants `lbzip2`, which was never in scope.
+- pkgconf 2.3.0: upstream publishes **no signature** (no `.asc` on the
+  distfiles host) — SHA-256 pinned from the official HTTPS asset only (same
+  policy as flex/python/zlib). Needed natively: elfutils configure hard-fails
+  without a pkg-config binary, even with debuginfod disabled.
+- perl 5.44.0: CPAN publishes **no GPG signature** for the tarball — SHA-256
+  pinned from the official HTTPS asset, cross-checked against the metacpan
+  API record for the release (same version, URL, and hash). Needed natively:
+  the kernel build runs perl host scripts (`lib/build_OID_registry` etc.);
+  amputating the consumers (KEYS/X.509 stack) would gut NFS/SMB/fscrypt, so
+  perl joins the chroot as step 3d instead.
 - zlib 1.3.1: release assets on the official madler/zlib GitHub publish
   **no signature** — SHA-256 pinned from the official HTTPS asset only.
 

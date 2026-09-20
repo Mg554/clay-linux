@@ -284,7 +284,6 @@ built, the native binutils. Order changed to binutils → GMP/MPFR/MPC → gcc
 (everything after binutils wants its native ar/ld). Same fix applied to the
 --rebuild-check driver.
 ## 2026-09-19 — gawk 5.4.1 mis-compiles gcc's option tables (downgraded to 5.3.2)
-
 chroot-native gcc build died in `make all-gcc`: options.cc (GENERATED) threw
 `#error 0Wunused-variable does not have a Var() flag` and ~dozens like it.
 options.cc differs from the same generator run on the host — traced upstream
@@ -295,3 +294,215 @@ gawk 5.4.1 — different sha256, host output correct). Downstream
 optc-gen.awk then mismatches Var flags and emits the #error cascade.
 Fix: pin gawk 5.3.2 (the version proven correct by both host gcc builds);
 re-fetched, GPG Good (Arnold Robbins), re-cross-built into the sysroot.
+## 2026-09-19 — native binutils 2.46.1: ldmain.c missing <limits.h> (<unistd.h>)
+
+First chroot-native binutils build died in `ld/ldmain.c` (`set_program_name`):
+`error: 'PATH_MAX' undeclared`. `ldmain.c` uses `PATH_MAX`/`readlink` without
+including `<limits.h>`/`<unistd.h>` — older glibc headers provided them
+transitively (the host cross-build passed), CLAY glibc 2.44 does not.
+Fix: `chroot-pass1-native.sh` step 1 seds both includes in after
+`#include <string.h>` before configuring (fresh extract each run, so the
+patch applies cleanly).
+## 2026-09-19 — native gcc self-test: libmpc.so.3 not found (stale ld.so.cache)
+
+First chroot-native gcc build compiled fine but died running its own cc1 in
+`s-selftest-c/c++`: `error while loading shared libraries: libmpc.so.3`.
+GMP/MPFR/MPC install to `/usr/lib`, which is NOT in the loader compiled-in
+default path — it resolves only via the cache (`/etc/ld.so.conf` lists it),
+and the cache dated from before the install (step 0). Fix: `/sbin/ldconfig`
+right after the numeric-libs install in `chroot-pass1-native.sh` (and after
+zlib/elfutils in `chroot-pass2-native.sh` for the same reason).
+## 2026-09-19 — bootstrap gcc installed a BARE glimits.h (no #include_next)
+
+The native-binutils `PATH_MAX` failure survived the `<limits.h>` sed patch:
+the preprocessed TU only ever saw gcc's own freestanding `limits.h`.
+Root cause one level deeper: the pass-2-native bootstrap compiler
+(`build-gcc-pass2-native.sh`, `--host=$tgt` cross, no `--with-sysroot`)
+installed `include/limits.h` as RAW `glimits.h` — no `limitx.h` wrapper, no
+`limity.h` `#include_next` tail. gcc generates the chaining wrapper only when
+`LIMITS_H_TEST` (`[ -f $(BUILD_SYSTEM_HEADER_DIR)/limits.h ]`) passes, and
+for this configuration that dir defaults to `$tooldir/sys-include`, which
+does not exist (proven in `build/gcc-pass2-native.log`: the `else` branch
+`cat glimits.h > tmp-xlimits.h` ran). Every TU built inside the chroot then
+got ISO-only limits and NEVER saw glibc's `limits.h` (`PATH_MAX`, …).
+Fix: `--with-build-sysroot=$PREFIX` (build-time only; runtime paths
+unchanged — `/` is the sysroot in the chroot), so the test finds the glibc
+`limits.h` and the chaining header is installed. Regression gate added to
+the script: installed `limits.h` must contain `#include_next <limits.h>`.
+Bonus: target libs now also build against CLAY headers instead of missing
+dirs. The `ldmain.c` sed in `chroot-pass1-native.sh` stays as belt-and-braces
+for the genuine upstream missing-include fragility.
+## 2026-09-19 — perl Configure defaults to `cc`, chroot has only `gcc`
+
+Step 3c died in Configure: `cc: command not found … aborting`. Perl defaults
+its compiler to `cc`; the chroot ships `gcc` with no `cc` alias, and `-e`
+answered the fatal "try gcc anyway?" prompt with its default `n`. Fix:
+`-Dcc=gcc` in the Configure flags. (Checked: kernel and busybox both default
+to `gcc` explicitly, so no global `cc` symlink is needed yet.)
+## 2026-09-19 — glibc PERL=no must be a CACHE override, not env
+
+Follow-up: moving perl after glibc was NOT sufficient — an earlier run had
+already installed perl into the live rootfs, so glibc configure still found
+`PERL=/usr/bin/perl` and ran the test. Worse, naive `PERL=no ../configure`
+does nothing: autoconf honors `$PERL` only when it looks like a path
+(`[\\/]*`), otherwise it falls through to the PATH search. The working
+spelling is the cache override `ac_cv_path_PERL=no` (verified: `config.make`
+shows `PERL = no`). This is a supported upstream configuration, not a lie:
+every PERL-guarded build use is a test-suite memcheck helper (catgets/
+dirent/elf/iconvdata/intl are all `tests-special`; we do not run the suite),
+and the installed payload is identical. Deterministic on fresh and stale
+trees alike.
+## 2026-09-19 — glibc install self-test fails on 3 libs upstream never ships
+
+`make install` (native, live rootfs) died at the end in
+`test-installation.pl`: `ld: cannot find -lnsl -lnss_dns -lunwind`. Root
+causes, all by design: nss modules are dlopen-only (no linker names),
+`libnsl.so` is deliberately not installed (`install-lib-ldscripts` pretends
+it away in nis/Makefile), and libunwind is external LLVM. The test runs only
+when `prefix=/usr` + no `install_root` + `PERL != no` — which is exactly why
+the phase-1 cross install (install_root) skipped it silently. Fix is ORDER,
+not fakery: perl moved to step 5b, AFTER glibc, so glibc configures with
+`PERL=no` and upstream skips its own test — the same condition LFS trips
+over naturally. (Forcing `ac_cv_prog_PERL=no` with perl present would have
+been lying to configure; absence is honest.) The install itself was always
+complete and coherent — files land before the test runs.
+## 2026-09-19 — busybox tc applet vs removed kernel CBQ UAPI
+
+Static busybox build died in `networking/tc.c`: `TCA_CBQ_MAX` etc.
+undeclared — the CBQ scheduler UAPI was removed from new kernel headers
+(6.12) while busybox 1.38.0 still references it. Fix: disable the `tc`
+applet (`CONFIG_TC` off) in the defconfig tweak — traffic control is not
+needed for an initramfs boot shell. (Notably, the kernel itself built clean
+before this: bzImage 6.12.110 verified as a proper x86 boot executable.)
+## 2026-09-19 — kernel needs perl (OID registry generator); building it natively
+
+With the keyring gone, the kernel died at `GEN lib/oid_registry_data.c`:
+`perl: command not found` (`lib/build_OID_registry` is a perl host script;
+`OID_REGISTRY` stays via the KEYS/X.509 stack). Two paths: amputate the
+consumers, or build perl. Amputation was rejected — `KEYS` is selected by
+NVMe, NFS, SMB, fscrypt, Ceph, rxrpc (real filesystems, not boot trivia).
+So **perl 5.44.0** joins as pass-2 step 3c (LFS-style `Configure`, shrplib+
+threads), pinned checksum-only via metacpan API cross-check. Remaining host
+tool gap for kbuild is now, as far as known: none (python/bison/flex/bc/
+pkgconf/elfutils/perl all native; BTF/pahole and openssl deliberately out).
+## 2026-09-19 — kernel extract-cert needs openssl headers (fixed at the selector)
+
+Native kernel build died at `HOSTCC certs/extract-cert`: `openssl/bio.h`
+missing. That host tool parses the module-signing trusted keyring
+(`SYSTEM_TRUSTED_KEYRING=y` in defconfig) — pointless with `MODULES=n`, so
+the first attempt disabled the keyring directly. It did NOT stick:
+`olddefconfig` re-enabled it, because a `select`ed symbol cannot be turned
+off while its selector holds. Chain traced through Kconfig: defconfig
+wireless → `CFG80211_REQUIRE_SIGNED_REGDB` (hidden `default y`) selects
+`SYSTEM_DATA_VERIFICATION` → selects `SYSTEM_TRUSTED_KEYRING`. Fix: `--disable
+CFG80211_REQUIRE_SIGNED_REGDB` (nothing selects it; no wireless hardware or
+signed regdb needed for QEMU boot). Lesson: when `--disable X` will not
+stick, trace the `select` chain and disable the top selector. No openssl pin
+needed.
+
+CORRECTION, same evening: the story above is incomplete. Host-side testing
+against `olddefconfig` showed (a) disabling the regdb symbol alone leaves
+`SYSTEM_TRUSTED_KEYRING=y` in place — an explicitly-set visible `=y` is kept
+even with no selectors left; and (b) the regdb disable itself is ignored
+because the symbol is INVISIBLE (prompt gated on `CFG80211_CERTIFICATION_ONUS`
+← `EXPERT`), and olddefconfig forces invisible defaults. The combination
+that verifies clean (no keyring, no regdb, no data-verification): enable
+`EXPERT` + `CFG80211_CERTIFICATION_ONUS` first (makes the prompt visible),
+then disable both symbols. That exact set is now in the driver. Full lesson:
+`--disable` fails silently in three distinct ways — live `select` holder,
+invisible-symbol default forcing, and stale explicit `=y` — check all three.
+## 2026-09-19 — gnulib refuses configure as root (coreutils)
+
+`configure: error: you should not run configure as root (set
+FORCE_UNSAFE_CONFIGURE=1 …)`. Inside bwrap we are uid 0 (single-mapped
+userns); the cross builds never hit this (they run as non-root clay).
+Fix: `export FORCE_UNSAFE_CONFIGURE=1` in the pass-2 driver (harmless for
+packages without the check). m4 passed only because its configure never
+reached a privileged probe; coreutils `mknod` test tripped it.
+## 2026-09-19 — native python _bz2 vs static-only libbz2.a (non-PIC)
+
+With step-3b bzip2 installed, python configure enabled `_bz2` — then the
+shared-module link died: `relocation R_X86_64_PC32 … recomile with -fPIC`
+against `/usr/lib/libbz2.a`. The plain bzip2 Makefile builds a non-PIC static
+lib only. Fix (LFS sequence in step 3b): `make -f Makefile-libbz2_so` first,
+`make clean`, then the normal static build + `PREFIX=/usr` install, shipping
+`libbz2.so.1.0.8` (+ `.so`/`.so.1` links) into `/usr/lib` manually with an
+`ldconfig` after. Self-inflicted ordering interaction: an earlier pass-2 run
+had already installed static-only libbz2 into the live rootfs, so a later
+python rebuild picked it up. Resolution: bzip2 moved to step 0, AHEAD of
+python — python configure enables `_bz2` whenever libbz2 exists, so the
+shared lib must already be installed when python configures.
+## 2026-09-19 — native elfutils: pkg-config binary required
+
+`configure: error: pkg-config not found` — elfutils demands the tool itself
+even with debuginfod/libdebuginfod disabled. Fix: pinned **pkgconf 2.3.0**
+(checksum-only: upstream publishes no signature) and build it natively as
+step 3c ahead of elfutils, symlinking `pkg-config -> pkgconf` (what
+configure probes for).
+## 2026-09-19 — chroot tar cannot unpack .tar.bz2 (no lbzip2/bzip2)
+
+Pass-2 elfutils died at unpack: `tar (child): lbzip2: Cannot exec`. The CLAY
+tar execs `lbzip2` for bzip2 archives (hard failure, no bzip2 fallback), and
+no bzip2-family tool was ever in scope — elfutils and busybox are the only
+`.tar.bz2` pins. Fix, all in `chroot-pass2-native.sh` (+ one line in the
+kernel script): pinned **bzip2 1.0.8** (sourceware, GPG Good — Mark Wielaard;
+see `versions.md`), new step 3b builds/installs it natively (plain Makefile,
+`PREFIX=/usr`, roundtrip-verified) before elfutils, and `unpack()` routes
+`*.tar.bz2` through `bzip2 -dc … | tar -x` deterministically instead of
+relying on tar's decompressor choice. Kernel script busybox extract hardened
+the same way (runs after pass 2, so bzip2 exists by then).
+## 2026-09-19 — native bc: makeinfo missing for .info rebuild
+
+Pass-2 bc died in `doc/`: `makeinfo: command not found` (`bc.info`, `dc.info`
+targets). texinfo was never in the temp-tool scope (the host cross-build had
+host makeinfo, hiding this). bc 1.08.1 has no `--disable-doc` knob, but the
+tarball ships PREBUILT `.info` files — automake only rebuilds them when the
+`.texi` looks newer. Fix: `touch ../doc/bc.info ../doc/dc.info` after unpack
+so make treats them as current and installs them as-is. (Same latent trap as
+binutils man pages, which benignly ignored their Error 127 — bc does not.)
+Ordering trap found on retry: the touch must come AFTER `../configure`,
+because config.status regenerates `doc/texi-ver.incl` (a prerequisite of the
+`.info` targets) — an earlier touch is still out of date.
+## 2026-09-19 — native python: _curses fails against narrow temp ncurses
+
+Pass-2 step 1 died in `Modules/_cursesmodule.c`: wide symbols (`mvwget_wch`,
+`mvwins_wstr`, …) implicitly declared — a hard error under python's
+`-Werror=implicit-function-declaration`. The temp ncurses in `/usr` is NARROW
+(`--disable-widec`); its headers simply lack those prototypes (this is a
+missing-feature failure, not a C23 regression). python here is a glibc BUILD
+TOOL (stdlib only), so `_curses`/`_curses_panel` are disabled explicitly via
+`Modules/Setup.local` (`*disabled*`, the supported mechanism — no
+`--without-curses` flag exists). The wide-ncurses transition stays deferred:
+swapping the lib ABI mid-rebuild would endanger the running shell and tools
+linked against narrow `libncurses.so.6`. Subtlety found on the retry: with an
+out-of-tree build, `Setup.local` must be written into the BUILD dir
+(`build/Modules/Setup.local`) — makesetup reads it next to the generated
+`Setup.stdlib`, and the Makefile silently creates an EMPTY one there when it
+is missing, so a source-dir copy is ignored (`MODDISABLED_NAMES` stayed
+empty and the module rebuilt).
+## 2026-09-19 — pass-1 step-4 test snippet missing #include <stdio.h>
+
+The native toolchain was fully installed, yet the script died SILENTLY at the
+hello test: `puts` without a declaration is a hard error under the native gcc
+15 C23 default, and `out=$(clay_run …)` failing under `set -e` aborts without
+any FAIL line. Same fix applied to the pass-2 hello snippet. Lesson: every
+`$(…)` command substitution on a failing path needs an explicit `||`/FAIL
+handler nearby, or failures vanish without a trace.
+## 2026-09-19 — pipefail + multi-path find trips set -e silently
+
+`cc1=$(find A B -name cc1 … | head -1)` with `set -o pipefail`: when dir B
+does not exist, find exits non-zero (message hidden by 2>/dev/null) and the
+assignment aborts the script with NO error printed. Fix: `|| true` on the
+substitution so the empty result reaches the explicit `FAIL` check.
+## 2026-09-19 — `make && make install` under `set -e` hides build failures
+
+Both failures above went UNNOTICED by the driver: `make -j … && make install`
+as a statement does not trigger `set -e` when the first make fails (commands
+in `&&`-lists are exempt), so the driver marched on and printed a false
+`== native toolchain built ==` — binutils/ld and gcc never installed, yet the
+driver exited 0. Fix: `make` and `make install` are separate statements in
+both native drivers (`chroot-pass1-native.sh`, `chroot-pass2-native.sh`), plus
+a `gcc -dumpmachine` native-triplet check in pass-1 step 4 so a surviving
+bootstrap compiler can never report PASS. Same-class fix in pass 2: the
+temp-tools `echo … | while` pipe-subshell loop is now heredoc-fed so a
+mid-list failure aborts the driver.

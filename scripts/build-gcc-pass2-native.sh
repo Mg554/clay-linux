@@ -77,10 +77,21 @@ done
 CC="$prefix/bin/$tgt-gcc" \
 AR="$prefix/bin/$tgt-ar" RANLIB="$prefix/bin/$tgt-ranlib" \
 NM="$prefix/bin/$tgt-nm" STRIP="$prefix/bin/$tgt-strip" \
+# --with-build-sysroot=$PREFIX: BUILD-TIME ONLY knob (does not alter the
+# installed compiler's runtime paths: inside the chroot "/" is the sysroot).
+# Without it, BUILD_SYSTEM_HEADER_DIR defaults to $tooldir/sys-include, which
+# does not exist, so LIMITS_H_TEST fails and gcc installs a BARE glimits.h
+# (no limitx wrapper, no #include_next) as its limits.h. That shadow header
+# then hides the real glibc limits.h from every TU the bootstrap compiler
+# touches (PATH_MAX etc. undeclared — the native binutils build died on it).
+# With the build sysroot set, the test finds $PREFIX/usr/include/limits.h
+# (glibc, a prereq above) and the proper chaining limits.h is installed.
+# Bonus: target libs (libgcc/libstdc++) also find CLAY headers at build time.
 ../configure \
     --prefix=/usr --libdir=/usr/lib64 \
     --host="$tgt" --build="$host_build" --target="$tgt" \
     --with-native-system-header-dir=/usr/include \
+    --with-build-sysroot="$prefix" \
     --disable-nls \
     --disable-multilib \
     --enable-languages=c,c++ \
@@ -122,6 +133,15 @@ if [[ "$deps" == *zstd* ]] || echo "$deps" | grep -qE '/home/|/build/'; then
     printf 'FAIL: cc1 links a host-provided library (%s)\n' "$deps" >&2
     exit 1
 fi
+
+# The bootstrap compiler's limits.h must chain to the real glibc limits.h
+# (limitx wrapper + #include_next). A bare glimits.h shadows it and hides
+# PATH_MAX etc. from everything built inside the chroot (see toolchain-notes).
+if ! grep -q '#include_next <limits.h>' "$prefix/usr/lib64/gcc/$tgt/15.3.0/include/limits.h"; then
+    printf 'FAIL: bootstrap limits.h lacks #include_next (bare glimits.h installed)\n' >&2
+    exit 1
+fi
+printf 'bootstrap limits.h chains to system limits.h\n'
 
 # The runtime proof of THIS compiler happens inside the chroot
 # (chroot-pass1-native.sh step 4 compiles and runs hello with it): a
