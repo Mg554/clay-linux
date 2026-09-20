@@ -1,0 +1,137 @@
+# CLAY — Union Linux Handbook
+
+CLAY is a from-scratch x86_64 Linux distribution (LFS-style), built entirely
+from source in project-owned directories — no host packages installed, no
+root needed (bubblewrap user namespaces + QEMU do all the isolation). This
+handbook covers what exists today, how to build it, and **how to test
+everything that's been achieved**. The *why* behind every command lives in
+`docs/walkthroughs.md`; every failure ever hit lives in
+`docs/toolchain-notes.md`.
+
+---
+
+## 1. What exists (status)
+
+| Phase | Deliverable | Scripts |
+|---|---|---|
+| 0 | QEMU smoke, host audit, decisions | `verify-qemu.sh`, `host-audit.sh` |
+| 1 | Cross toolchain (binutils, gcc ×2, glibc 2.44, headers) | `build-*.sh`, `verify-hello.sh` |
+| 2 | Self-hosting chroot (native rebuild), 5 base packages | `chroot-pass1/2-native.sh`, `chroot-base-packages.sh`, `chroot-clay.sh` |
+| 3 | Kernel 6.12.110 + busybox initramfs, boots in QEMU | `chroot-build-kernel.sh`, `run-qemu.sh` |
+| 4 | 31-package `.clay` repo, installer (`clay.img`), installed-disk boot | `chroot-pkg-all.sh`, `pkg-closure.sh`, `mkpkg.sh`, `mkunion.sh` |
+| 5 | Networking in the booted system (DHCP + DNS) via `rc.boot` | `init-etc.sh`, `chroot-build-kernel.sh` |
+
+Layout: `sources/` (fetched tarballs, gitignored) · `toolchain/` (retired
+cross-toolchain archive) · `rootfs/` (the working system tree, gitignored) ·
+`build/phase2-native/` (kernel, initramfs, packages' stage dirs, `clay.img`) ·
+`packages/*.clay` (gitignored) · `docs/` (decisions, versions, notes, this
+handbook, walkthroughs).
+
+## 2. Requirements
+
+Fedora/any modern Linux, x86_64, ~10 GB disk headroom (built → ~4 GB), plus:
+`bwrap` (bubblewrap), `qemu-system-x86_64`, `curl`, `git`, and the host
+toolchain (`scripts/host-audit.sh` lists everything). All builds run as your
+ordinary user. `/dev/kvm` is optional — QEMU falls back to pure emulation
+(slower).
+
+## 3. Building from zero (in order)
+
+```bash
+git clone <you> testproject && cd testproject
+bash scripts/fetch-sources.sh      # downloads + sha256-verifies every pin
+bash scripts/init-rootfs.sh        # rootfs skeleton, loader, merged-usr links
+bash scripts/init-etc.sh           # /etc + NSS smoke (bwrap)
+bash scripts/verify-hello.sh       # Phase 1 proof: cross-compiled hello runs on CLAY glibc
+bash scripts/chroot-pass1-native.sh  # native binutils/gmp/gcc in chroot
+bash scripts/chroot-pass2-native.sh  # python/libs/kernel-tools/glibc/15 tools
+bash scripts/chroot-base-packages.sh # util-linux, e2fsprogs, procps, iproute2, vim
+bash scripts/chroot-build-kernel.sh  # kernel + busybox initramfs (longest single build)
+bash scripts/chroot-pkg-all.sh       # 31 runtime packages -> packages/*.clay
+bash scripts/mkunion.sh              # verified install -> build/phase2-native/clay.img
+```
+
+Every script is re-runnable; each verifies its own output before claiming
+success.
+
+## 4. Testing what's been achieved
+
+### 4.1 One-shot: everything at once
+
+```bash
+bash scripts/verify-all.sh
+```
+
+Runs every per-feature check in dependency order (≈ two QEMU boots, ~2-6 min
+total) and prints a PASS/FAIL table. Each FAIL names the exact build command
+that produces the missing piece.
+
+### 4.2 Feature-by-feature
+
+| Feature | Automated test | Expected |
+|---|---|---|
+| **P1** cross toolchain | `bash scripts/verify-hello.sh` | `PASS: full toolchain verified` |
+| **P2** chroot shell (uid 0 inside, no sudo) | `bash scripts/chroot-clay.sh --smoke` | `CHROOT-OK` |
+| **P2** native compiler | `bash scripts/chroot-clay.sh /usr/bin/gcc -dumpmachine` | `x86_64-clay-linux-gnu` |
+| **P2** base packages | `ls rootfs/usr/bin/vim rootfs/usr/sbin/mke2fs` | both exist |
+| **P3** kernel + initramfs boot | `bash scripts/run-qemu.sh` | `PASS: CLAY booted … (CLAY-BOOT-SHELL-OK)` |
+| **P4** package closure | `bash scripts/pkg-closure.sh` | `PASS: dependency closure holds over 31 packages` |
+| **P4** installer image | `bash scripts/mkunion.sh` | `PASS: disk image built` (per-file hashes verified) |
+| **P4** installed-disk boot | `bash scripts/run-qemu.sh --installed` | `PASS: … (CLAY-INSTALLED-ROOT-OK)` |
+| **P5** networking up | after the installed boot: `grep CLAY-NET-OK build/phase2-native/boot-serial.log` | `CLAY-NET-OK` |
+
+### 4.3 Interactive — poke the running system
+
+```bash
+bash scripts/run-qemu.sh --interactive --installed   # real console; Ctrl-A X quits
+```
+
+Inside the booted guest you can now check the network for real:
+
+```sh
+ip route                    # default via 10.0.2.2 (slirp gateway)
+cat /etc/resolv.conf        # nameserver 10.0.2.3 (DHCP lease handler wrote it)
+nslookup example.com        # live DNS round-trip through QEMU's forwarder
+ping -c1 10.0.2.2           # leaps? QEMU assigns 10.0.2.0/24, host answers gateway
+```
+
+Scripted variant (no human at the console): feed stdin to QEMU's serial line —
+see the probe block at the end of `docs/walkthroughs.md` Chapter 5).
+
+### 4.4 Reading the evidence instead of trusting it
+
+```bash
+file build/phase2-native/bzImage        # Linux kernel x86 boot executable … RO-rootFS
+file build/phase2-native/clay.img       # Linux rev 1.0 ext4 filesystem … CLAYROOT
+tar -tf packages/coreutils-*.clay | head      # one .clay package = payload + .clay/manifest
+tar -xOf packages/coreutils-*.clay .clay/manifest | head   # name/version/deps + per-file sha256
+```
+
+## 5. Daily workflow
+
+- **Enter the build chroot**: `bash scripts/chroot-clay.sh` (bash shell inside
+  the CLAY rootfs; `/sources` read-only, `/build` scratch).
+- **Rebuild one package**: `bash scripts/chroot-pkg-all.sh busybox` (any name
+  from `scripts/chroot-pkg-all.sh`'s list) re-stages, re-packs, re-checks
+  closure. Then `bash scripts/mkunion.sh` to fold it into the image.
+- **Edit `/etc` of the installed system**: change `scripts/init-etc.sh` (single
+  generator), then `bash scripts/init-etc.sh && bash scripts/mkunion.sh`.
+- **Iterate on the boot path**: `bash scripts/chroot-build-kernel.sh
+  --initramfs-only` re-packs busybox + `/init` without rebuilding the kernel.
+- **Logs**: kernel+initramfs → `build/phase2-native/` (`make.log`,
+  `configure.log`); package run → `build/phase2-native/pkg-all.log`; boot
+  console → `build/phase2-native/boot-serial.log`.
+
+## 6. Troubleshooting map
+
+- Wrong or unexplained `PASS` → the build log it printed from is the source
+  of truth, never the banner.
+- Any boot failure → read `build/phase2-native/boot-serial.log` end-first;
+  kernel panics name the exact missing piece (`Failed to execute /init`,
+  `switch_root: can't execute /bin/sh`, …).
+- Any configure/build failure → `docs/toolchain-notes.md` is a searchable
+  failure catalog (each entry: symptom → root cause → the rule that now
+  prevents it). Project-wide rules are the numbered "LAW" section of
+  `README.md`.
+- Feature design intent → `docs/decisions/` (each decision is binding until
+  superseded in writing).

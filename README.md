@@ -87,7 +87,8 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 
 ### Phase 5 — Polish & Release
 - [x] Networking inside the booted distro — `/etc/rc.boot` proto-init (brought up after `switch_root`): hostname, `lo`, DHCP via busybox `udhcpc` + lease handler writing `/etc/resolv.conf`; verified inside QEMU (virtio-net + slirp): `inet 10.0.2.15/8`, default route, and a live `nslookup example.com` A-record resolve
-- [ ] User documentation (`docs/union-linux-handbook.md`)
+- [x] User documentation (`docs/union-linux-handbook.md`) — what CLAY is, build-from-zero order, feature-by-feature test table, interactive QEMU recipes, daily workflow, troubleshooting map
+- [x] One-shot feature tester (`scripts/verify-all.sh`) — runs every per-phase verifier (cross toolchain, chroot smoke, native gcc, base pkgs, both QEMU boots, package closure, DHCP marker) → 11/11 PASS; each FAIL names its recovery command
 - [ ] Tag v0.1.0 release with reproducible build from clean checkout
 
 ---

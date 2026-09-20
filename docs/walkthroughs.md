@@ -5,8 +5,8 @@ the *reason* behind each one. Every section follows the same shape —
 **goal → concept → commands → why each flag → how to verify → how it breaks**.
 That order is deliberate (see "How to memorize" at the bottom).
 
-Status: Chapters 0–2 are complete (Phases 0–1). Chapters 3+ are stubs that
-get filled in as each phase consolidates. Raw command output for everything
+Status: Chapters 0–5 are complete (Phases 0–5). Chapter 6+ is a stub that
+gets filled in as the release consolidates. Raw command output for everything
 lives in `build/*.log`; design failures live in `docs/toolchain-notes.md`.
 
 Notation: `$PREFIX` = `toolchain/` (cross-toolchain home, gitignored),
@@ -443,15 +443,246 @@ gzip|grep|awk|tar|xz|sed pipeline, glibc-owned binaries on `/lib64`.
   converted to relative; creating scripts switched to `ln -sfnr`; every
   future move gets the scan.
 
-## Chapter 4 — Phase 3: Kernel & Boot — *to be written*
+## Chapter 4 — Phase 3: Kernel & Boot
 
-Planned contents: defconfig tuning for QEMU (virtio/serial/8250,
-no-modules, Kconfig `select`-chain tracing: regdb→keyring→extract-cert);
-perl/OID-registry host-tool gap; static busybox (+`tc`/CBQ incompatibility);
-`gen_init_cpio` initramfs without privileges; `/init` design; QEMU
-`-kernel/-initrd`, KVM vs tcg, serial-marker boot test.
+Goal: the smallest real kernel boot — our kernel + a RAM-root initramfs
+reaching a usable shell, in QEMU. Command flow: `defconfig → ./scripts/config
+→ olddefconfig → make → bzImage`, a static busybox, a ~20-line `/init`,
+`gen_init_cpio`, `qemu -kernel -initrd`.
 
-## Chapter 5+ — Packaging, installer, networking, release — *to be written*
+### 4.1 defconfig + `./scripts/config` (the TUI-less config editor)
+
+- `make defconfig`: sensible defaults for typical hardware — for a boot test
+  mostly wrong (modules, debug, wireless, EFI), so we trim.
+- `./scripts/config` is kbuild's scriptable knob turner: `--enable X` /
+  `--disable X` edit `.config` directly (no TUI, deterministic). Then
+  `make olddefconfig` resolves *dependencies* non-interactively — it keeps
+  your explicit choices and silently defaults the rest.
+- The built-in list, by reason:
+  - `--disable MODULES`: no module loader, no `/lib/modules`, no modprobe —
+    everything the boot needs is compiled INTO the kernel. Also amputates a
+    whole class of host-tool needs later (4.3).
+  - `--enable SERIAL_8250 + SERIAL_8250_CONSOLE`: console on ttyS0 — serial
+    bytes are capturable/greppable, VGA is not. This IS the testing strategy.
+  - `--enable DEVTMPFS (+_MOUNT)`: the kernel populates `/dev` itself
+    (console, ttys, block devices). Without it the initramfs must fabricate
+    every node by hand.
+  - `--enable BLK_DEV_INITRD + RD_GZIP`: initrd support + gzip decode so
+    `-initrd initramfs.cpio.gz` works.
+  - `--enable VIRTIO / VIRTIO_PCI / VIRTIO_BLK`: the virtual disk later
+    (`-drive …,if=virtio`). Phase 5's NIC needs `VIRTIO_NET` — already `=y`
+    in defconfig, which is why installing networking needed no rebuild.
+  - `--disable DEBUG_INFO_BTF` (no pahole host tool), `DEBUG_INFO_NONE` off
+    for size.
+
+Verify: `file arch/x86/boot/bzImage` → "Linux kernel x86 boot executable …
+RO-rootFS". Also grep the final `.config`: config edits can silently not land
+(see 4.2) — always confirm the flag you set is the flag you got.
+
+### 4.2 The select chain: why `--disable X` silently fails (keyring/regdb)
+
+Goal: no module signing, no trusted keyring, no openssl headers needed.
+First attempt `--disable SYSTEM_TRUSTED_KEYRING` failed TWICE, for two
+different Kconfig mechanics:
+
+- **`select` beats `--disable`.** When A `select`s B, B is force-on as long
+  as A is on — the user cannot turn it off. Trace: wireless →
+  `CFG80211_REQUIRE_SIGNED_REGDB` (hidden, default y) selects
+  `SYSTEM_DATA_VERIFICATION` which selects `SYSTEM_TRUSTED_KEYRING`.
+- **Invisible symbols ignore `.config`.** `CFG80211_REQUIRE_SIGNED_REGDB`'s
+  prompt is gated on `CFG80211_CERTIFICATION_ONUS` ← `EXPERT`; an invisible
+  symbol takes its default during olddefconfig no matter what `.config`
+  says. The working order (now in the driver): `--enable EXPERT` AND
+  `--enable CFG80211_CERTIFICATION_ONUS` FIRST (exposes the prompt), THEN
+  disable the regdb symbol and the keyring.
+
+Lesson: `--disable` fails silently three ways — a live `select` holder,
+invisible-symbol default forcing, or a stale explicit `=y` from a previous
+run. When a flag doesn't stick, check all three. (Fourth way, on the
+installer side: `--disable` in an OLD config keeps the old `=y` — see the
+correction in toolchain-notes.)
+
+### 4.3 The host tools kbuild assumes but we don't have
+
+- **perl** (OID registry): the KEY/X.509 path runs `lib/build_OID_registry`,
+  a perl *host* script — `GEN lib/oid_registry_data.c` failed with
+  `perl: command not found` even with no X.509 users. Amputating the
+  consumers was rejected: `KEYS` is selected by NVMe/NFS/SMB/fscrypt/Ceph/
+  rxrpc — real filesystems, not boot trivia. So perl 5.44.0 joined as pass-2
+  step 3c (LFS-style `Configure`). Amputate only when the consumer list is
+  actually empty.
+- **openssl headers** (`certs/extract-cert`): a HOSTCC tool that parses the
+  module-signing keyring — pointless once `MODULES=n`. The 4.2 fix removes
+  the thing the tool exists for; no openssl pin needed.
+
+The through-line: `MODULES=n` early keeps the host-tool list short. Fewer
+kernel features → fewer host tools → fewer "build on host leaks into chroot"
+failure classes (the zstd/cc1 leak pattern from 2.7).
+
+### 4.4 Static busybox + an initramfs without privileges
+
+- Defconfig busybox, `CONFIG_STATIC=y`: one static binary (linked against
+  CLAY's `libc.a`), all applets by symlink (`--install -s`). One file to ship.
+- Broken applet: `tc` (traffic control) references the CBQ UAPI
+  (`TCA_CBQ_*`) that kernel 6.12 headers removed while busybox 1.38.0 still
+  compiles. `CONFIG_TC` off — irrelevant for a boot shell. Lesson: kernel↔
+  userspace agree on UAPI in BOTH directions; a new kernel can break an old
+  userspace tool even when the tool is a "system utility".
+- cpio without root: creating device nodes needs mknod (privileged), but the
+  kernel's `usr/gen_init_cpio` builds a cpio from a TEXT spec — `dir`/`nod`/
+  `file`/`slink` lines — and the kernel itself fabricates the nodes at
+  unpack. `nod /dev/console 0600 0 0 c 5 1` in the spec = zero privileges.
+  (busybox `cpio -o` cannot express device nodes, which is why we use the
+  kernel tool.)
+- `/init` contract: the kernel unpacks the initramfs and execs `/init` as
+  PID 1 *iff* the root is a RAM fs. So `/init` must be self-sufficient:
+  mount proc/sysfs/devtmpfs, then do the job (marker + shell). The
+  single-quote trap for writing this file inside a driver string is 5.7 —
+  now a RULE, not a footgun.
+
+### 4.5 Booting: `run-qemu.sh`
+
+- `-kernel bzImage -initrd initramfs.cpio.gz`: QEMU loads both directly —
+  no bootloader, no disk, no partition table (a disk arrives in Phase 4;
+  the bootloader decision stays deferred). `-append 'console=ttyS0
+  panic=-1'` (`-1` = reboot forever in automated runs).
+- Accelerator: `-accel kvm` when `/dev/kvm` exists, else `-accel tcg`. One
+  flag only — QEMU has no `kvm:tcg` fallback syntax (a real trap we fixed).
+- Evidence: `-serial file:log` + `timeout 120` + grep the log for the marker
+  AND `Linux version 6.12`. Same script later grows `--installed`: adds the
+  disk and a NIC, expects root markers from the REAL root (5.5/5.6).
+
+Verify: `grep CLAY-BOOT-SHELL-OK build/phase2-native/boot-serial.log`.
+Breaks: no console flag → marker never appears (VGA); wrong accel syntax →
+QEMU refuses to start. The serial log is the primary debug move for the rest
+of the project.
+
+---
+
+## Chapter 5 — Phase 4+5: Packaging, installer, networking
+
+### 5.1 `.clay`: the package format (decision 0004)
+
+Goal: packages the installer can trust without trusting them. Tar-based (no
+new tooling), with a manifest that verifies every byte.
+
+- Layout: xz tar; payload at `./`, metadata at `./.clay/manifest`:
+  `name/version/arch/depends`, then `files:` — per entry
+  `<rel> <sha256|-> <mode>`; directories get `-`, symlinks `LINK:<target>`.
+- Determinism: `tar --sort=name --owner=0 --group=0`. Same input → same
+  bits, every time; no host ownership leaks into the archive.
+- Self-check: mkpkg.sh re-lists the tar it wrote and byte-compares the
+  manifest. Verification is really the INSTALLER's job (5.4 re-hashes every
+  file at unpack); self-check is hygiene.
+
+### 5.2 Staging packages without touching the live tree (`chroot-pkg-all.sh`)
+
+- DESTDIR everywhere: `make install DESTDIR=$STAGE` — binaries believe their
+  prefix `/usr` (all paths baked in), files land under `$STAGE/`; pack, then
+  discard the stage. The working chroot is never polluted, and "stage ==
+  live" holds because the pack driver mirrors the live builds' flags.
+- busybox farm trap: `busybox --install -s` points EVERY applet link at
+  `/proc/self/exe` (the absolute stage path) — correct in-build, dead once
+  packed. The packer repoints the whole farm to relative `busybox` (all
+  links sit beside the binary). And `--install` returns 0 even when every
+  link fails, so exit status is worthless — guard with `[ -e bin/sh ] ||
+  FATAL` (that silent failure later became a kernel panic, 5.5).
+- The stage legitimately contains files that must live OUTSIDE merged-usr
+  (glibc's loader at `/lib64`, util-linux `sbin`) — reconciled at install
+  time in 5.4.
+
+### 5.3 Closure (`pkg-closure.sh`)
+
+Every manifest `depends:` must resolve within the set, or the installer's
+topological sort cannot exist. Also cross-checks manifest entry counts
+against tar payload counts. Seconds to run; run after every package change.
+
+### 5.4 Installed root from packages (`mkunion.sh`)
+
+Goal: `packages/*.clay` → `clay.img`, a bootable ext4 disk, with no root and
+no mount.
+
+1. **Topological order**: unpack dependencies-first. Tiny set → a repeated
+   pass over the remaining list; cycle detection names offenders.
+2. **Verify at install**: every file's sha256 is re-checked as it lands; a
+   mismatch aborts. Installing = re-verifying; packages are hostile until
+   proven otherwise.
+3. **merged-usr fold**: staged payloads land in top-level `bin/ sbin/
+   lib64/` but the system IS merged-usr. Fold into `usr/*` with `cp -rn`
+   (no-clobber: existing `usr/` files win), then symlink the dirs.
+   Precedence law: real tools beat same-named applets (bash `sh` > busybox
+   `sh`, coreutils `test` > applet) — matching the live rootfs. (`tar -kp`
+   rejected: it exits nonzero on every skip; `cp -rn` skips quietly.)
+4. **mkfs without privileges**: `mke2fs -d <stage>` builds the filesystem
+   AROUND an existing tree in one pass — no mount, no loop, no root.
+   Whole-disk ext4, no partition table yet (partitioning + bootloader = the
+   deferred GRUB step).
+5. `/etc` is copied from the live rootfs generator (`init-etc.sh`) — one
+   source of truth, not a second hand-maintained copy.
+
+### 5.5 Installed boot: switch_root + rc.boot (and a panic-debug session)
+
+- `/init` learns to detect the real disk: `mount -t ext4 /dev/vda
+  /newroot`, then `switch_root /newroot /etc/rc.boot`. `switch_root`
+  transfers the already-mounted `/proc /sys /dev` onto the new root and
+  execs a fresh PID 1 there — the initramfs tree is abandoned.
+- `/etc/rc.boot`, the installed system's proto-init (no init daemon yet):
+  hostname → loopback up → NIC up → DHCP (bounded) → `CLAY-NET-OK` verdict →
+  `exec /bin/sh`. This is the seam a real init plugs into later.
+- Three failed boots taught the debug sequence — read ARTIFACTS, never hope:
+  1. `Kernel panic: No working init found` → `gzip -dc initramfs.cpio.gz |
+     cpio -t` showed `/init` WAS present → so its interpreter was missing.
+  2. `switch_root: can't execute /bin/sh` → `bin/sh` absent because the
+     applet farm was gone (5.2), and the cpio loop over an EMPTY dir ran
+     with exit 0 (empty loops are silent). The guard from 5.2 exists
+     because of this.
+  3. Next layer: link targets were the absolute stage paths. Every failure
+     was one broken link in the chain kernel → /init → /bin/sh → busybox;
+     `cpio -t` + `readlink` expose each one.
+
+### 5.6 Networking inside the booted system
+
+- `-netdev user` = slirp, QEMU's built-in NAT: guest 10.0.2.15, gateway
+  10.0.2.2, DNS forwarder 10.0.2.3, DHCP served by QEMU itself — no host
+  privileges, no tun/tap, no root. Same isolation story as bwrap.
+- udhcpc (busybox) receives a lease; `/etc/udhcpc/default.script` applies
+  address + route (`ifconfig`/`ip`) and writes `resolv.conf` from the
+  lease's DNS servers. Bounded client (`-q -t 5 -T 1`) so a dead NIC never
+  hangs boot.
+- Proof: `ip route`, `cat /etc/resolv.conf`, `nslookup example.com` — a live
+  DNS round-trip through slirp's forwarder. Log marker: `CLAY-NET-OK`.
+  Scripted probing: feed QEMU's stdin via `-serial mon:stdio` with sleeps —
+  commands typed into the pipe reach the guest shell, output returns on
+  stdout.
+
+### 5.7 Quote geology: single quotes inside `driver='…'` strings are FORBIDDEN
+
+The most expensive silent bug in the project. `/init` is written by a
+heredoc INSIDE `chroot-build-kernel.sh`'s single-quoted driver string. A
+`<<'EOF'` delimiter there contains `'` → it TERMINATES the outer string →
+the driver ends up holding `<<EOF` (unquoted) → `$(uname -r)` in the file is
+EXPANDED at build time. `/init` shipped with the HOST kernel version baked
+in (7.2.4-200.fc44) for weeks unnoticed; an artifact dump of `$driver` plus
+hexdump proved it. Rule: inside driver strings, single-quote characters are
+forbidden — use `\"`/backticks, or an unquoted heredoc with escaped `\$`.
+`bash -n` does NOT catch this class: it parses the file, not the generated
+string. Audit your driver strings the same way this entry was found: extract
+`$driver` to a file and inspect it as data.
+
+### 5.8 Testing everything (`verify-all.sh`)
+
+The whole achieved surface is testable with one command: it shells out to
+every per-feature verifier (verify-hello, chroot smoke, package closure,
+both QEMU boots), greps the boot markers, and prints a PASS/FAIL table with
+recovery commands per FAIL. The manuals: `docs/union-linux-handbook.md`
+(how to test/use) + this file (why each piece exists).
+
+---
+
+## Chapter 6+ — Release — *to be written*
+
+Planned: real init, bootloader (GRUB) + partitioning, package signing,
+installed-system user workflows, handbook growth.
 
 ---
 
@@ -473,6 +704,18 @@ perl/OID-registry host-tool gap; static busybox (+`tc`/CBQ incompatibility);
   inside, ordinary user outside); our build jail.
 - **defconfig / olddefconfig**: kernel default config / non-interactive
   dependency resolution of `.config`.
+- **Kconfig `select`**: A selects B — B is force-enabled while A is on; the
+  classic reason a `--disable` does not stick (see 4.2).
+- **DESTDIR**: `make install DESTDIR=$dir` installs to `$dir` while the
+  binary still believes its prefix (`/usr`); the packaging/staging trick.
+- **switch_root**: replace the root filesystem and exec a fresh PID 1 on it;
+  transfers the mounted `/proc /sys /dev` (5.5).
+- **slirp / user-mode networking**: QEMU's built-in NAT (10.0.2.0/24;
+  .15 guest / .2 gateway / .3 DNS forwarder); no host privileges.
+- **DHCP lease**: address + route + DNS temporarily assigned by a DHCP
+  server; `udhcpc` hands it to a handler script (`default.script`).
+- **merged-usr**: `bin sbin lib lib64 → usr/*` symlink layout; one true tree
+  under `/usr`.
 - **initramfs / cpio**: RAM-resident early root filesystem; `gen_init_cpio`
   builds the archive, listing device nodes textually (no root needed).
 
