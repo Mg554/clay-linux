@@ -365,6 +365,25 @@ First installed-image boot failed three times, three lessons:
    driver strings, single-quote characters are FORBIDDEN (use `\"`,
    backticks, or unquoted heredoc + `\$`). Fix here: `<<EOF` + `\$(…)`.
 Boot verdict: `CLAY-INSTALLED-ROOT-OK` + `sh-5.3#` from the disk image.
+## 2026-09-20 — installed networking: rc.boot proto-init + udhcpc
+
+Roadmap Phase 5 networking. Everything needed was already in the image —
+kernel `VIRTIO_NET=y` (x86_64 defconfig keeps it built-in even with MODULES
+off), busybox `udhcpc/ifconfig/ip/ping/nslookup` applets survived the
+merged-usr fold (no real-tool collisions), iproute2 `ip` present. So: no
+kernel/busybox rebuild, only `/etc` + boot path.
+- `init-etc.sh` now also generates `/etc/hostname`, `/etc/udhcpc/default.script`
+  (lease handler: ifconfig address, `ip route add default`, resolv.conf from
+  `$dns`) and `/etc/rc.boot` — a proto-init that runs as PID 1 after
+  `switch_root`: `CLAY-INSTALLED-ROOT-OK`, hostname, lo+eth0 up, bounded
+  `udhcpc -q -t 5 -T 1` (dead NIC must not hang boot), prints
+  `CLAY-NET-OK`/`CLAY-NET-FAIL` on the lease, then `exec /bin/sh`.
+- initramfs `/init` now hands off to `/etc/rc.boot` when present (fallback:
+  bare shell via switch_root, old images keep working).
+- `run-qemu.sh --installed` gained `-netdev user -device virtio-net-pci`.
+- Verified live in QEMU: `inet 10.0.2.15/8` via DHCP, default via 10.0.2.2,
+  resolv.conf = 10.0.2.3, and `nslookup example.com` returned real A records
+  through slirp's DNS forwarder. Plain initramfs boot unchanged (PASS).
 ## 2026-09-20 — pkgconf searches ONE libdir; consolidate stray .pc files
 
 e2fsprogs linked with no `-lblkid -luuid` despite direct `-l` probes passing:

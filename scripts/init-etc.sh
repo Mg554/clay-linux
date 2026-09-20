@@ -85,11 +85,72 @@ export LANG=C
 umask 022
 EOF
 
+cat > "$rootfs/etc/hostname" <<'EOF'
+clay
+EOF
+
+# udhcpc lease handler (busybox): configures the interface + resolv.conf from
+# the DHCP lease. Called by udhcpc with: deconfig|bound|renew|nak.
+mkdir -p "$rootfs/etc/udhcpc"
+cat > "$rootfs/etc/udhcpc/default.script" <<'EOF'
+#!/bin/sh
+# udhcpc lease handler — arguments: deconfig|bound|renew|nak
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+[ -n "${1:-}" ] || { echo "udhcpc: must be called from udhcpc" >&2; exit 1; }
+IFACE=${interface:-eth0}
+case "$1" in
+  deconfig)
+    ip addr flush dev "$IFACE" 2>/dev/null || true
+    ;;
+  renew|bound)
+    ifconfig "$IFACE" "$ip" netmask "$mask" broadcast "$broadcast" up
+    [ -n "${router:-}" ] \
+        && ip route add default via "$router" dev "$IFACE" 2>/dev/null || true
+    if [ -n "${dns:-}" ]; then
+        : > /etc/resolv.conf
+        for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf; done
+    fi
+    ;;
+esac
+exit 0
+EOF
+chmod +x "$rootfs/etc/udhcpc/default.script"
+
+# rc.boot — proto-init for the INSTALLED system (Phase 4/5; no init daemon
+# yet). Runs as PID 1 after switch_root from the initramfs: identity, network
+# bring-up (lo + DHCP), then the console shell. This is where a real init
+# will eventually take over.
+cat > "$rootfs/etc/rc.boot" <<'EOF'
+#!/bin/sh
+# rc.boot — minimal boot logic for the installed CLAY system.
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+echo CLAY-INSTALLED-ROOT-OK
+hostname "$(cat /etc/hostname 2>/dev/null || echo clay)"
+
+ip link set lo up
+ip link set eth0 up
+
+# DHCP (QEMU user net serves 10.0.2.0/24). Bounded retries so a dead NIC
+# never hangs boot; the lease handler writes /etc/resolv.conf.
+udhcpc -i eth0 -s /etc/udhcpc/default.script -q -t 5 -T 1 \
+    >/dev/null 2>&1 || true
+
+if ip -4 addr show eth0 | grep -q 'inet '; then
+    ip -4 addr show eth0 | grep 'inet '
+    echo CLAY-NET-OK
+else
+    echo CLAY-NET-FAIL
+fi
+exec /bin/sh
+EOF
+chmod +x "$rootfs/etc/rc.boot"
+
 # --- verification ------------------------------------------------------------
 ok=1
 fail() { printf 'FAIL %s\n' "$1" >&2; ok=0; }
 
-for f in passwd group nsswitch.conf hosts fstab resolv.conf ld.so.conf profile; do
+for f in passwd group nsswitch.conf hosts fstab resolv.conf ld.so.conf profile \
+         hostname rc.boot udhcpc/default.script; do
     [[ -f "$rootfs/etc/$f" ]] || fail "missing /etc/$f"
 done
 

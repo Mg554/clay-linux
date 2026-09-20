@@ -132,6 +132,12 @@ if [ -e /dev/vda ]; then
     mkdir -p /newroot
     if mount -t ext4 /dev/vda /newroot; then
         echo CLAY-ROOT-MOUNT-OK
+        # Real-installed path: rc.boot (proto-init, from init-etc.sh) brings up
+        # identity + network on the real root, prints its own markers, then
+        # execs the console shell. Fall back to a bare shell for old images.
+        if [ -x /newroot/etc/rc.boot ]; then
+            exec switch_root /newroot /etc/rc.boot
+        fi
         exec switch_root /newroot /bin/sh -c "echo CLAY-INSTALLED-ROOT-OK; exec /bin/sh"
     fi
     echo CLAY-ROOT-MOUNT-FAIL

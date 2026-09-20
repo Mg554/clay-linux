@@ -86,7 +86,7 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 - [x] Boot the installed image (not the chroot) in QEMU — `run-qemu.sh --installed`: initramfs mounts `/dev/vda` + `switch_root`; serial shows `CLAY-INSTALLED-ROOT-OK` and an `sh-5.3#` prompt from the disk image
 
 ### Phase 5 — Polish & Release
-- [ ] Networking inside the booted distro
+- [x] Networking inside the booted distro — `/etc/rc.boot` proto-init (brought up after `switch_root`): hostname, `lo`, DHCP via busybox `udhcpc` + lease handler writing `/etc/resolv.conf`; verified inside QEMU (virtio-net + slirp): `inet 10.0.2.15/8`, default route, and a live `nslookup example.com` A-record resolve
 - [ ] User documentation (`docs/union-linux-handbook.md`)
 - [ ] Tag v0.1.0 release with reproducible build from clean checkout
 

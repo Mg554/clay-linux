@@ -37,7 +37,8 @@ extra=()
 marker='CLAY-BOOT-SHELL-OK'
 if (( installed )); then
     [[ -s "$disk" ]] || { echo "ERROR: $disk missing (run scripts/mkunion.sh)" >&2; exit 1; }
-    extra=(-drive "format=raw,file=$disk,if=virtio")
+    extra=(-drive "format=raw,file=$disk,if=virtio"
+           -netdev user,id=net0 -device virtio-net-pci,netdev=net0)
     marker='CLAY-INSTALLED-ROOT-OK'
 fi
 
