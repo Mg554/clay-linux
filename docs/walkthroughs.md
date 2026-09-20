@@ -296,15 +296,152 @@ one broken link in that chain — and every fix was finding *which* link.
 
 ---
 
-## Chapter 3 — Phase 2: Base System (chroot self-hosting) — *to be written*
+## Chapter 3 — Phase 2: Base System (chroot self-hosting)
 
-Planned contents: merged-usr rootfs layout + loader symlinks; bubblewrap
-userns chroot mechanics; pass-2-native bootstrap compiler
-(`--host=$tgt`, `--with-native-system-header-dir`, `--with-build-sysroot`
-and the bare-glimits.h incident); pure-native pass 1 (binutils→GMP→gcc,
-ldconfig cache timing, `set -e`/`&&` masking); pass 2 (glibc live-replace,
-15 tools, C23 policy, `FORCE_UNSAFE_CONFIGURE`, bzip2/pkgconf/perl additions,
-`PERL=no` cache override); retiring the cross sysroot.
+Goal: a system built BY itself. `toolchain/` (host-built) seeds `rootfs/`,
+then everything is rebuilt natively inside, and the seeding is retired.
+
+### 3.1 Rootfs layout + loader (`scripts/init-rootfs.sh`, `init-etc.sh`)
+
+Concept: merged-usr — `bin→usr/bin`, `sbin→usr/sbin`, `lib→usr/lib`,
+`lib64→usr/lib64` are symlinks, one true tree under `/usr`. The LOADER is
+the exception that proves the layout: glibc was configured
+`rtlddir=/lib`, so its own binaries request INTERP `/lib/ld-linux…`
+while gcc-linked binaries request `/lib64/…`. Both must resolve, so the
+rootfs serves the loader at both paths (one real file, symlinks).
+`/etc` is minimal but load-bearing: `passwd/group` (NSS needs them),
+`ld.so.conf` (lists `/usr/lib64` AND `/usr/lib` — the cache-only path that
+burned us twice), `resolv.conf`, `fstab`, `profile`. Later extended with
+system groups (`tty` gid 5 to match fstab, etc.) when install hooks
+demanded them.
+
+Verify: a CLAY binary runs with INTERP→loader→libc all inside rootfs;
+`getpwnam("root")` works via CLAY NSS. Breaks: importing cross gcc
+`libexec` over the native one (shadows cc1 with a cross cc1 whose baked
+sysroot does not exist in-chroot → empty include search list).
+
+### 3.2 The chroot (`scripts/chroot-clay.sh`)
+
+`bwrap --unshare-user --uid 0 --gid 0 --bind rootfs/ / --proc /proc
+--dev /dev` — uid 0 inside, ordinary user outside, no sudo. Two permanent
+consequences of the single-mapped userns: (1) tar cannot chown
+(`TAR_OPTIONS=--no-same-owner` everywhere); (2) any chown/chgrp/setuid at
+install time fails EINVAL — disable such operations, do not fight them.
+`/sources` is bound read-only, a scratch dir read-write at `/build`.
+
+### 3.3 Bootstrap compiler (pass-2 binutils + pass-2-native gcc)
+
+Problem: the chroot has tools but no compiler that RUNS inside it (cross
+gcc is host-linked). So build target-bound binutils (plain names `as/ld`
+in `usr/bin` — that is what a native gcc driver looks up) and a gcc with
+`--host=$tgt --build=<host>`: compiled BY the cross gcc, RUNNING in the
+chroot. Three flags carry the whole trick:
+`--with-native-system-header-dir=/usr/include` (cross gcc omits
+/usr/include by design; without it cc1 has no include path),
+`--enable-languages=c,c++` (cc1 IS C++; C-only builds it but never
+installs libstdc++), `--without-zstd` (the zstd probe uses host g++ and
+leaks host libzstd into cc1). Plus `--with-build-sysroot=$PREFIX`
+(build-time only): without it gcc installs a BARE glimits.h (no
+`#include_next`), which shadows glibc's limits.h and hides `PATH_MAX` from
+everything — diagnosed by tracing `gcc -E -H` to a single freestanding
+header. Regression gate: installed `limits.h` must contain `#include_next`.
+
+Verify: `readelf` INTERP+NEEDED on cc1 (target loader, no host libs),
+`libstdc++.so.6` present. (A target-bound compiler cannot smoke-run on the
+host — the kernel would give it the host loader. Static checks here;
+runtime proof happens in-chroot in pass 1.)
+
+### 3.4 Pass 1: binutils → GMP/MPFR/MPC → gcc, purely native
+
+`--host/--build` must NOT appear: cross-style `--host=$tgt` makes libtool
+look up `$tgt-ar` and find the HOST-LINKED cross binaries (fatal "cannot
+determine ar interface"). Plain native configure finds the CLAY tools.
+Order is binutils first (everything else needs its ar/ld), then the
+numeric libs (`--libdir=/usr/lib`, matching `--with-gmp=/usr`), then gcc.
+
+Failures, each now a rule:
+- `ldmain.c` missing `<limits.h>`: new-binutils code relying on transitive
+  includes older glibc provided. Sed them in (belt-and-braces; the real fix
+  was the bootstrap limits.h above).
+- `cc1: libmpc.so.3 not found` at gcc's self-test: `/usr/lib` is
+  cache-only — `/sbin/ldconfig` after installing the numeric libs.
+- `make X && make install` under `set -e` never aborts (commands in
+  `&&`-lists are exempt): separate statements everywhere, or broken builds
+  print false success.
+- Step-4 hello missing `#include <stdio.h>`: hard error under C23, killing
+  the script silently inside `$(…)` — every substitution needs a visible
+  FAIL path.
+- `find … | head -1` picking the BOOTSTRAP cc1 alphabetically: locate cc1
+  under the `gcc -dumpmachine` triplet (`x86_64-pc-linux-gnu` ≠ bootstrap
+  `x86_64-clay-linux-gnu`) and assert the triplet first.
+
+Verify: dumpmachine is native, native cc1 target-bound with clean NEEDED,
+in-chroot compile+run prints `NATIVE-HELLO-OK`.
+
+### 3.5 Pass 2: python → libs → kernel tools → glibc → 15 tools
+
+Sequence logic: python first (glibc needs it), zlib (libelf needs it),
+bison/flex/bc (kernel needs them; cheap failures early), bzip2+pkgconf
+(unpack + configure plumbing), elfutils, then glibc live-replace (new
+processes pick up the new libc; the running shell keeps its old mapping),
+then the 15 tools, then perl (see below).
+
+- `CFLAGS="-std=gnu17 -O2"` globally (+`CC_FOR_BUILD`): the cross-build
+  C23 policy, because m4/bash/bison/flex/bc predate C23. glibc builds
+  flag-free (modern source, LFS-style).
+- python `_curses`: narrow ncurses lacks wide symbols → disable
+  `_curses/_curses_panel` via `Modules/Setup.local` — which must live in
+  the BUILD dir (makesetup reads it next to generated `Setup.stdlib`; the
+  Makefile silently creates an empty one there otherwise).
+- python `_bz2` vs static-only libbz2: shared modules need PIC shared
+  libbz2 (LFS `Makefile-libbz2_so` sequence). Ordering law: bzip2 moved to
+  step 0 — python enables `_bz2` whenever libbz2 exists, so the shared lib
+  must precede python's configure (a stale static-only install from an
+  earlier run poisoned two retries).
+- bc docs: no makeinfo in chroot and no `--disable-doc` knob — but the
+  tarball ships prebuilt `.info`: touch them AFTER configure (config.status
+  regenerates `texi-ver.incl`, a prerequisite, so an earlier touch is stale).
+- elfutils: `--libdir=/usr/lib64` (default scatters to /usr/lib); needs
+  `pkg-config` binary unconditionally → pkgconf pinned and built first.
+- pkgconf search path: 2.3.0 searches ONE `<libdir>/pkgconfig` (the
+  `--with-pkg-config-path` knob does not exist — verified zero hits, flags
+  only warn). So `--libdir=/usr/lib64` + consolidate stray
+  `/usr/lib/pkgconfig/*.pc` into the searched dir (metadata location is
+  independent of lib paths inside).
+- glibc live install: `test-installation.pl` links `-lnsl -lnss_dns
+  -lunwind`, whose linker names upstream never installs (dlopen-only
+  modules, withheld compat script, external LLVM). The test runs only when
+  `prefix=/usr` + no `install_root` + `PERL != no` (why phase 1 skipped
+  it). Fix: `ac_cv_path_PERL=no` (bare `PERL=no` env is ignored — autoconf
+  honors `$PERL` only when path-like). All PERL-guarded build uses are
+  test-suite helpers; payload identical.
+- `FORCE_UNSAFE_CONFIGURE=1`: gnulib refuses configure-as-root; we are
+  always uid 0 in the userns.
+- Temp-tools loop fed by heredoc, not pipe (pipe loops run in a subshell
+  where failures do not abort the driver).
+
+Verify: native versions across the stack, C AND C++ compile+run,
+gzip|grep|awk|tar|xz|sed pipeline, glibc-owned binaries on `/lib64`.
+
+### 3.6 Closeout: audit, layout, base packages
+
+- Contamination audit: every ELF in rootfs checked (loader path + no host
+  paths) — 896 clean including base tools. Procedure over trust.
+- `docs/toolchain-layout.md`: `rootfs/` (the system) vs `toolchain/`
+  (retired bootstrap archive, kept for from-zero reproducibility).
+- Base set (`scripts/chroot-base-packages.sh`, pins →37): util-linux
+  (cfdisk needs wide curses — starve the detector with
+  `--without-ncursesw --without-ncurses`, fdisk/sfdisk unaffected; install
+  chown/setuid hooks disabled for the userns; note there IS no
+  `--disable-cfdisk`), e2fsprogs (against system uuid/blkid),
+  procps (curses found only via pkg-config → ncurses `--enable-pc-files`;
+  translated mans need po4a → `make install LINGUAS=`), iproute2 (plain
+  Makefile, `SBINDIR=/usr/sbin`), vim (huge, no X). Driver PATH must cover
+  sbin (`mke2fs`, `ip` live there).
+- Move casualty class: rsync preserves absolute symlinks faithfully —
+  including faithfully-broken ones (15 stale `/home/clay` links). All
+  converted to relative; creating scripts switched to `ln -sfnr`; every
+  future move gets the scan.
 
 ## Chapter 4 — Phase 3: Kernel & Boot — *to be written*
 

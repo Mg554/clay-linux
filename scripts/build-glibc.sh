@@ -96,7 +96,8 @@ make install install_root="$prefix"
 # provide asm/ or linux/ — those are kernel-owned).
 for subdir in asm asm-generic drm linux misc mtd rdma regulator scsi sound video xen; do
     if [[ -d "$prefix/include/$subdir" && ! -e "$prefix/usr/include/$subdir" ]]; then
-        ln -sfn "$prefix/include/$subdir" "$prefix/usr/include/$subdir"
+        # -r (relative): absolute links rot on the next project move.
+        ln -sfnr "$prefix/include/$subdir" "$prefix/usr/include/$subdir"
     fi
 done
 # version.h is a single file, not a directory — copy it, but only when the

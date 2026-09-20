@@ -339,6 +339,81 @@ its compiler to `cc`; the chroot ships `gcc` with no `cc` alias, and `-e`
 answered the fatal "try gcc anyway?" prompt with its default `n`. Fix:
 `-Dcc=gcc` in the Configure flags. (Checked: kernel and busybox both default
 to `gcc` explicitly, so no global `cc` symlink is needed yet.)
+## 2026-09-20 — pkgconf searches ONE libdir; consolidate stray .pc files
+
+e2fsprogs linked with no `-lblkid -luuid` despite direct `-l` probes passing:
+`uuid/blkid.pc` were invisible because pkgconf 2.3.0 searches only
+`<its-libdir>/pkgconfig` (+datadir) — no multi-dir support, and the
+`--with-pkg-config-path` knob I first reached for does not exist in 2.3.0
+(zero hits in configure.ac; unrecognized flags only warn). Two-part fix:
+(1) pkgconf configured `--libdir=/usr/lib64` (matches the tree convention),
+rebuilt live; (2) producers that drop `.pc` files in `/usr/lib/pkgconfig`
+(pass-1 numeric libs, python, elfutils) are consolidated into
+`/usr/lib64/pkgconfig` — file location is independent of the lib paths
+inside the metadata. A consolidation step at the end of the pass-2 driver
+keeps full rebuilds convergent. Verified: `pkg-config --libs uuid blkid`
+and the gmp/python/libelf set all resolve.
+## 2026-09-20 — install-time chown/setuid impossible in single-mapped userns
+
+`make install` died at `chgrp tty /usr/bin/wall` — not "invalid group" this
+time (the group now exists) but `Invalid argument`: bwrap maps only uid/gid
+0, so any id change is EINVAL. Fix uses util-linux's own gates:
+`--disable-makeinstall-chown --disable-makeinstall-setuid
+--disable-makeinstall-tty-setgid`. Correct for two independent reasons: the
+operations are *impossible* here, and *meaningless* yet on a single-user
+rootfs (wall/write work for root without setgid; bits can be set later on a
+real multi-user install). Lesson: distinguish missing-prerequisite failures
+from impossible-operation failures — the first wants the prereq, the second
+wants the operation disabled.
+## 2026-09-20 — project move broke 15 absolute symlinks (now relative)
+
+After rsyncing to `/mnt/WD/testproject`, `init-etc.sh` failed linking its
+smoke test: `ld: cannot find Scrt1.o`. Root cause: 15 symlinks with absolute
+targets under the old prefix — 4 crt seeds (`toolchain/$tgt/lib/`, from both
+gcc-pass2 scripts) and 11 kernel-header merges (`toolchain/usr/include/`,
+from build-glibc.sh) — all dangling at `/home/clay/…`. Fix: re-pointed as
+relative links (`../../usr/lib64/…`, `../../include/…`; verified each
+resolves, full-tree scan for absolute project links now clean) and switched
+all three scripts to `ln -sfnr` so rebuilds never reintroduce absolute ones.
+Lesson: `rsync -a` preserves links faithfully — including faithfully-broken
+ones. Any future move needs this scan.
+## 2026-09-20 — procps install wants po4a-generated mans; empty LINGUAS
+
+`make install` died wanting `po-man/sv/free.1` etc.: translated mans generate
+via po4a (absent; `--disable-nls` does not empty that loop). Fix: `make
+install LINGUAS=` — `po-man/Makefile` declares `LINGUAS ?= …`, i.e. the
+override point exists for exactly this; English mans install normally and
+ungeneratable translations are skipped rather than faked. (Building po4a —
+a perl-module tree — for docs would invert the dependency pyramid.)
+## 2026-09-20 — procps translated mans need po4a (first attempt: --disable-nls)
+
+First failure mode: `make install` wanted `po-man/*/free.1`, generated via
+po4a (absent). First attempt `--disable-nls` (consistent with the tree) did
+NOT clear it — the man-translation loop is independent of message catalogs.
+Real fix is the previous entry (empty LINGUAS).
+## 2026-09-20 — procps finds curses only via pkg-config; enable ncurses pc-files
+
+procps configure died: `ncurses support missing/incomplete` — it probes
+curses EXCLUSIVELY through `pkg-config` (`ncursesw`, then `ncurses`), and our
+ncurses installed no `.pc` files at all (needs `--enable-pc-files`, off with
+our flag set). Fix: rebuild ncurses natively with `--enable-pc-files`
+appended — metadata only, zero ABI change (same narrow libs, existing
+binaries untouched), and the flag is now pinned in the pass-2 driver. Fourth
+instance of the narrow-ncurses fallout, each hitting a different consumer
+mechanism (missing symbols, missing metadata). The wide transition stays
+deferred: it would rename the libs out from under bash/readline-linked
+binaries and cascade.
+## 2026-09-20 — util-linux cfdisk needs wide curses; starve the detector
+
+Native util-linux died in `disk-utils/cfdisk.c`: `get_wch` undeclared — same
+narrow-ncurses root cause as python `_curses` (wide symbols missing from the
+temp narrow ncurses). There is deliberately no `--disable-cfdisk`: the
+`UL_BUILD_INIT([cfdisk])` macro reads `$enable_cfdisk`, but no
+`AC_ARG_ENABLE` ever defines it (verified: zero hits in generated
+`configure`). Fix: `--without-ncursesw --without-ncurses` — with no curses
+detected, cfdisk's `UL_REQUIRES_HAVE` fails and only cfdisk is skipped;
+`fdisk`/`sfdisk` (the scriptable tools the installer needs) do not use
+curses. (Broad `--disable-fdisks` would have killed those too.)
 ## 2026-09-19 — glibc PERL=no must be a CACHE override, not env
 
 Follow-up: moving perl after glibc was NOT sufficient — an earlier run had

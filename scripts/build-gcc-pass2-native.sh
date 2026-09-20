@@ -56,7 +56,8 @@ mkdir -p build && cd build
 # Scrt1.o too: --enable-default-pie makes every executable link a PIE link.
 mkdir -p "$prefix/$tgt/lib"
 for f in crt1.o crti.o crtn.o Scrt1.o; do
-    ln -sfn "$prefix/usr/lib64/$f" "$prefix/$tgt/lib/$f"
+    # -r (relative): absolute links rot on the next project move.
+    ln -sfnr "$prefix/usr/lib64/$f" "$prefix/$tgt/lib/$f"
 done
 
 # --host=$tgt --build=<host>: target-bound (runs inside the chroot). The C

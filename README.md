@@ -2,7 +2,7 @@
 
 Our confirmed goal is to build **CLAY**, our own from-scratch Linux distribution. This README is the project's **working guide for contributors and AI assistants**: it records project rules, a proposed roadmap, and verified achievements. **Keep it updated as the project evolves.** These project instructions do not override system instructions, tool permissions, or safety requirements.
 
-- Status: **Phase 3 boot verified 2026-09-20; next: Phase 2 closeout (retire cross artifacts, base packages) + Phase 4 packaging**
+- Status: **Phase 2 complete; Phase 4 packaging next (kernel boot already verified)**
 - Started: 2026-09-17
 - Host platform: Fedora Linux 44 (Server), x86_64 — audit: `docs/host-audit.md`
 - Distribution name: **CLAY** (approved 2026-09-18)
@@ -69,9 +69,9 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 - [x] Temp tools usable inside the chroot: `/bin/sh` (bash 5.3), `make`, and gzip/grep/awk/tar/xz pipelines all run under CLAY's loader (`scripts/verify-chroot-tools.sh`); `ldconfig` populates the loader cache. Cross `gcc` itself is host-linked (runs on the host only); the native compiler is rebuilt in pass 1
 - [x] **Self-hosting pass 1**: inside the chroot, rebuild **binutils** then **gcc** with CLAY's own tools; verify the new compiler is itself CLAY-built (no host objects in the chain) — verified 2026-09-19 via `scripts/chroot-pass1-native.sh --verify-only`: `gcc -dumpmachine` = `x86_64-pc-linux-gnu` (native, not the `x86_64-clay-linux-gnu` bootstrap), native cc1 target-bound with clean NEEDED, in-chroot compile+run prints `NATIVE-HELLO-OK`
 - [x] **Self-hosting pass 2**: rebuild **glibc** and the 15 temp tools natively inside the chroot — verified 2026-09-19 via `scripts/chroot-pass2-native.sh`: gcc 15.3.0 + python 3.12.12 + make 4.4.1 + bash 5.3 + coreutils 9.7 all native; C and C++ compile+run (`NATIVE-HELLO-OK`, `NATIVE-CPP-OK`); gzip|grep|awk|tar|xz|sed pipeline OK; glibc-owned binaries on the native `/lib64` loader path
-- [ ] Retire/replace host-built cross artifacts that are no longer needed; document the final toolchain layout
-- [ ] Build core base packages and verify dependency closure
-- [ ] Phase 2 complete checklist: `git log` clean history; docs + scripts committed — **Phase 2 complete**
+- [x] Retire/replace host-built cross artifacts that are no longer needed; document the final toolchain layout — `docs/toolchain-layout.md`: `rootfs/` (4.4 GB, fully native, 896-ELF audit clean) vs `toolchain/` (retired bootstrap archive, kept for from-zero reproducibility); never import `toolchain/libexec` (shadows native cc1)
+- [x] Build core base packages and verify dependency closure — `scripts/chroot-base-packages.sh`: util-linux 2.42.3, e2fsprogs 1.47.4, procps-ng 4.0.7, iproute2 7.2.0, vim 9.2.1122, all native with version-gated verification (pins extended to 37/37 in `docs/versions.md`)
+- [x] Phase 2 complete checklist: `git log` clean history; docs + scripts committed — **Phase 2 complete**
 
 ### Phase 3 — Kernel & Boot
 - [x] Configure, build, and install the Linux kernel — kernel 6.12.110 built inside the chroot with the native toolchain (`scripts/chroot-build-kernel.sh`); verified `bzImage` x86 boot executable
@@ -118,3 +118,4 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 | 2026-09-19 | **Pass-2 native self-hosting**: glibc 2.44 + 15 tools + python/bison/flex/bc/zlib/elfutils/bzip2/pkgconf/perl rebuilt natively (C/C++ compile+run OK); source pins grown to **32/32 verified** |
 | 2026-09-20 | **Kernel + boot**: linux 6.12.110 + static busybox initramfs built in-chroot, **booted in QEMU to a working shell** (`CLAY-BOOT-SHELL-OK`) |
 | 2026-09-20 | **Moved to SSD**: project tree rsynced to `/mnt/WD/testproject` (441 GB), verified bit-identical (file list + hashes) with a fresh QEMU boot from the new location; old tree removed, session moved |
+| 2026-09-20 | **Phase 2 closeout**: 896-ELF contamination audit clean; `docs/toolchain-layout.md`; minimal base set native (util-linux, e2fsprogs, procps-ng, iproute2, vim; pins 37/37); **Phase 2 complete** |

@@ -48,6 +48,11 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 | bzip2 | 1.0.8 | bzip2-1.0.8.tar.gz | ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269 | https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz |
 | pkgconf | 2.3.0 | pkgconf-2.3.0.tar.xz | 3a9080ac51d03615e7c1910a0a2a8df08424892b5f13b0628a204d3fcce0ea8b | https://distfiles.dereferenced.org/pkgconf/pkgconf-2.3.0.tar.xz |
 | perl | 5.44.0 | perl-5.44.0.tar.gz | 3b855066b92491cb40e86affb1ca57d1a388aa43e51b91c7806a32c2f65f96c3 | https://cpan.metacpan.org/authors/id/L/LE/LEONT/perl-5.44.0.tar.gz |
+| utillinux | 2.42.3 | util-linux-2.42.3.tar.xz | 66ac7c0e725278eb2b039e3104f2c91119341d941b41bac7a285c695f940bd57 | https://cdn.kernel.org/pub/linux/utils/util-linux/v2.42/util-linux-2.42.3.tar.xz |
+| iproute2 | 7.2.0 | iproute2-7.2.0.tar.xz | 4c2fa124c2cf0afd7ca34d1eeacba6ba048a56f6374e2aab93dafbdbd4eea9c0 | https://cdn.kernel.org/pub/linux/utils/net/iproute2/iproute2-7.2.0.tar.xz |
+| e2fsprogs | 1.47.4 | e2fsprogs-1.47.4.tar.xz | fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b | https://cdn.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.xz |
+| procps | 4.0.7 | procps-ng-4.0.7.tar.xz | 9d2021f47a4501c667862c9942a92d1953694b21d11bcd1702e83eb594e3d67d | https://sourceforge.net/projects/procps-ng/files/Production/procps-ng-4.0.7.tar.xz/download |
+| vim | 9.2.1122 | vim-9.2.1122.tar.gz | 58f681aaa4e78db76952239979d9b13f78de236f61b27a9b4da490fbdf7a70ea | https://github.com/vim/vim/archive/v9.2.1122.tar.gz |
 
 ## Integrity notes (as verified 2026-09-18)
 
@@ -119,6 +124,19 @@ line), which corrupts `optionlist` and makes `options.cc` emit a cascade of
 both host gcc builds. gawk 5.3.2: detached `.sig` verified — **Good
 signature** from Arnold Robbins (maintainer; key imported from
 keyserver.ubuntu.com).
+
+## Base packages (pinned 2026-09-20, Phase 2 closeout)
+
+- **util-linux 2.42.3, iproute2 7.2.0, e2fsprogs 1.47.4** — SHA-256 verified
+  against kernel.org `sha256sums.asc` lists, each **Good signature** from the
+  kernel.org checksum autosigner (key imported from keyserver.ubuntu.com).
+- **procps-ng 4.0.7** (row name `procps`) — sourceforge publishes **no
+  signature** — SHA-256 pinned from the official HTTPS asset only.
+- **vim 9.2.1122** — GitHub tag tarball, **no signature** — SHA-256 pinned
+  from the official HTTPS asset only. Caveat: vim tags are rolling patch
+  markers (`v9.2.NNNN`), not static releases; the pin freezes this exact tag,
+  and re-fetching later must still hash-match or fail loudly. Row name `vim`
+  (the fetch parser only accepts `[a-z0-9]+`; same reason for `utillinux`).
 
 ## Host build prerequisites (Phase 1)
 

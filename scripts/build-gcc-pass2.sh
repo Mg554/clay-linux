@@ -66,7 +66,9 @@ mkdir -p build && cd build
 # executable link is a PIE link and needs the PIE startup object.
 mkdir -p "$prefix/$tgt/lib"
 for f in crt1.o crti.o crtn.o Scrt1.o; do
-    ln -sfn "$prefix/usr/lib64/$f" "$prefix/$tgt/lib/$f"
+    # -r (relative): absolute links would rot on the next project move —
+    # this exact failure broke the tree once (old /home/clay prefix).
+    ln -sfnr "$prefix/usr/lib64/$f" "$prefix/$tgt/lib/$f"
 done
 
 # --- configure ---------------------------------------------------------------

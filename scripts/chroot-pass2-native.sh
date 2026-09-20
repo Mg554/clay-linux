@@ -196,13 +196,20 @@ echo "== step 3b: pkgconf 2.3.0 =="
 cd /build
 unpack pkgconf-2.3.0.tar.xz
 cd pkgconf-2.3.0 && mkdir -p build && cd build
-../configure --prefix=/usr --disable-static > configure.log 2>&1
+# Our .pc files live in /usr/lib64/pkgconfig (libdir convention), but pkgconf
+# searches only <its-libdir>/pkgconfig + <datadir>/pkgconfig — a single
+# libdir, no multi-dir support (there is no --with-pkg-config-path knob in
+# 2.3.0). So libdir MUST be /usr/lib64 here. Stragglers that install .pc
+# files to /usr/lib (pass-1 numeric libs, python, elfutils) are consolidated
+# into /usr/lib64/pkgconfig at the end of this driver (step 6 epilogue).
+../configure --prefix=/usr --libdir=/usr/lib64 --disable-static \
+    > configure.log 2>&1
 make -j "$jobs" > make.log 2>&1
 make install > install.log 2>&1
 ln -sf pkgconf /usr/bin/pkg-config
-# libpkgconf.so lands in /usr/lib (cache-only path): refresh before running it.
 /sbin/ldconfig
 pkg-config --version
+pkg-config --variable pc_path pkg-config
 
 # --- step 4: elfutils (libelf for kernel objtool) ----------------------------
 echo "== step 4: elfutils 0.196 =="
@@ -300,7 +307,7 @@ while IFS="|" read -r pkg ver file extra; do
     echo "   installed $pkg $ver"
 done <<EOF
 m4|1.4.19|m4-1.4.19.tar.xz|--disable-nls
-ncurses|6.5|ncurses-6.5.tar.gz|--with-shared --without-normal --without-debug --without-ada --disable-stripping --disable-widec
+ncurses|6.5|ncurses-6.5.tar.gz|--with-shared --without-normal --without-debug --without-ada --disable-stripping --disable-widec --enable-pc-files
 bash|5.3|bash-5.3.tar.gz|--disable-nls --without-bash-malloc
 coreutils|9.7|coreutils-9.7.tar.xz|--enable-install-program=hostname
 diffutils|3.11|diffutils-3.11.tar.xz|
@@ -315,6 +322,15 @@ sed|4.9|sed-4.9.tar.xz|
 tar|1.35|tar-1.35.tar.xz|
 xz|5.6.4|xz-5.6.4.tar.xz|--disable-static
 EOF
+
+# .pc consolidation: producers that install metadata to /usr/lib/pkgconfig
+# (pass-1 numeric libs, python, elfutils) live outside the single pkgconf
+# search dir (<libdir>/pkgconfig = /usr/lib64/pkgconfig). Move the files —
+# .pc location is independent of the lib paths written inside them.
+if [ -d /usr/lib/pkgconfig ]; then
+    mv /usr/lib/pkgconfig/*.pc /usr/lib64/pkgconfig/ 2>/dev/null || true
+    rmdir /usr/lib/pkgconfig 2>/dev/null || true
+fi
 
 echo "== native tools rebuilt =="
 '

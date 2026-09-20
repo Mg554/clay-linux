@@ -20,6 +20,24 @@ EOF
 
 cat > "$rootfs/etc/group" <<'EOF'
 root:x:0:
+bin:x:1:
+daemon:x:2:
+sys:x:3:
+adm:x:4:
+tty:x:5:
+disk:x:6:
+lp:x:7:
+mem:x:8:
+kmem:x:9:
+wheel:x:10:
+cdrom:x:11:
+dialout:x:18:
+video:x:39:
+audio:x:63:
+usb:x:43:
+utmp:x:22:
+users:x:100:
+nogroup:x:65534:
 EOF
 
 cat > "$rootfs/etc/nsswitch.conf" <<'EOF'
