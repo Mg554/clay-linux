@@ -34,7 +34,7 @@ steps=(
   "build-glibc.sh"
   "build-gcc-pass2.sh"
   "verify-hello.sh"
-  "build-temp-tools.sh all"          # 15 temp tools, cross, into the sysroot
+  "build-temp-tools.sh|all"        # 15 temp tools, cross, into the sysroot
   "build-binutils-pass2.sh"          # target-bound as/ld (runs in chroot)
   "build-gcc-pass2-native.sh"        # chroot bootstrap compiler
   "verify-chroot-tools.sh"           # settle rootfs from sysroot + in-chroot probe
@@ -49,7 +49,9 @@ steps=(
 
 if [[ "${1:-}" == "--steps" ]]; then
     n=0
-    for s in "${steps[@]}"; do printf '%2d  %s\n' $(( ++n )) "$s"; done
+    for s in "${steps[@]}"; do
+        if [[ "$s" == *"|"* ]]; then printf '%2d  %s %s\n' $(( ++n )) "${s%%|*}" "${s#*|}"; else printf '%2d  %s\n' $(( ++n )) "$s"; fi
+    done
     exit 0
 fi
 
@@ -58,9 +60,18 @@ for i in "${!steps[@]}"; do
     n=$(( i + 1 ))
     (( n >= resume_from )) || continue
     cmd=${steps[$i]}
-    echo "==> step $n/$(( ${#steps[@]} )): $cmd"
+    # steps may carry arguments ("build-temp-tools.sh all"); split script|args
+    if [[ "$cmd" == *"|"* ]]; then
+        script=${cmd%%|*}
+        args=${cmd#*|}
+    else
+        script=$cmd
+        args=""
+    fi
+    echo "==> step $n/$(( ${#steps[@]} )): $script $args"
     t0=$(date +%s)
-    bash "$project_root/scripts/$cmd"
+    # shellcheck disable=SC2086  # args deliberately word-split (fixed flags only)
+    bash "$project_root/scripts/$script" $args
     t1=$(date +%s)
     echo "==> step $n done ($(( t1 - t0 ))s)"
 done
