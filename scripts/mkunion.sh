@@ -117,8 +117,8 @@ done < "$tmp/order.txt"
 # fstab/resolv/ld.so.conf/profile + hostname/rc.boot/udhcpc for boot+net).
 mkdir -p "$stage/etc"
 for f in passwd group nsswitch.conf hosts fstab resolv.conf ld.so.conf profile \
-         hostname rc.boot; do
-    cp -f "$project_root/rootfs/etc/$f" "$stage/etc/$f"
+         hostname rc.boot mtab; do
+    cp -Pf "$project_root/rootfs/etc/$f" "$stage/etc/$f"
 done
 mkdir -p "$stage/etc/udhcpc"
 cp -f "$project_root/rootfs/etc/udhcpc/default.script" "$stage/etc/udhcpc/default.script"
