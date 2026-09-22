@@ -142,6 +142,19 @@ done
 # --- FHS skeleton dirs (mount points / homes; empty, like live rootfs) ---------
 mkdir -p "$stage"/{dev,proc,sys,tmp,root,mnt,home,opt,run,var}
 
+# --- man-db index (mandoc) -----------------------------------------------------
+# Apropos/whatis read mandoc.db from each man dir; the db must be built over the
+# FINAL union tree (per-package dbs would embed build-time paths). makewhatis is
+# a symlink to mandoc; run it inside the chroot against the staged /usr/share/man.
+if [ -x "$stage/usr/sbin/makewhatis" ] && [ -d "$stage/usr/share/man" ]; then
+    echo "== building mandoc.db over union man tree =="
+    if ! clay_run 'cd /build && ./inst-stage/usr/sbin/makewhatis ./inst-stage/usr/share/man > makewhatis.log 2>&1'; then
+        echo "FAIL mkunion: makewhatis indexing failed" >&2
+        cat "$native_dir/makewhatis.log" >&2
+        exit 1
+    fi
+fi
+
 # --- size + mkfs (CLAY mke2fs, unprivileged file target) ------------------------------
 used_mb=$(du -sm "$stage" | awk '{print $1}')
 size_mb=$(( used_mb + 512 ))

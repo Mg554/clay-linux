@@ -2,7 +2,7 @@
 
 Our confirmed goal is to build **CLAY**, our own from-scratch Linux distribution. This README is the project's **working guide for contributors and AI assistants**: it records project rules, a proposed roadmap, and verified achievements. **Keep it updated as the project evolves.** These project instructions do not override system instructions, tool permissions, or safety requirements.
 
-- Status: **Phase 5 complete: CLAY v0.1.0 tagged — reproducible build verified from a clean checkout (`build-all.sh`, 19 steps, `verify-all.sh` 11/11)**
+- Status: **Phase 5 complete: CLAY v0.1.0 tagged — reproducible build verified from a clean checkout (`build-all.sh`, 19 steps, `verify-all.sh` 11/11)** · Phase 5 polish: real user-facing tools shipped through the pipeline — nano 9.2 (editor) + mandoc 1.14.6 & man-pages 6.19 (man/apropos/whatis), all boot-verified in QEMU (34 runtime packages, 40 pins)
 - Started: 2026-09-17
 - Host platform: Fedora Linux 44 (Server), x86_64 — audit: `docs/host-audit.md`
 - Distribution name: **CLAY** (approved 2026-09-18)
@@ -81,7 +81,7 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 
 ### Phase 4 — Package Management & Installer
 - [x] Choose + implement minimal package format (tar-based, manifest, checksums) — `.clay` (decision 0004): xz tar with `./.clay/manifest` (name/version/arch/deps + per-file sha256/mode, symlink-aware), deterministic (`--sort=name`, root-owned), self-verifying roundtrip (`scripts/mkpkg.sh`)
-- [x] Write package build scripts for all base packages — `scripts/chroot-pkg-all.sh`: 31 runtime packages rebuilt natively with DESTDIR staging (live tree untouched), same flags as live builds; `scripts/pkg-closure.sh` proves every `depends` satisfied
+- [x] Write package build scripts for all base packages — `scripts/chroot-pkg-all.sh`: 34 runtime packages rebuilt natively with DESTDIR staging (live tree untouched), same flags as live builds; `scripts/pkg-closure.sh` proves every `depends` satisfied
 - [x] Create `mkunion.sh` installer producing a bootable disk image — topo-order install with per-file hash verify, merged-usr fold (no-clobber precedence), FHS skeleton, `/etc` from live tree, `mke2fs -d` via CLAY mke2fs (2.8 GB `clay.img`, whole-disk ext4, no bootloader yet)
 - [x] Boot the installed image (not the chroot) in QEMU — `run-qemu.sh --installed`: initramfs mounts `/dev/vda` + `switch_root`; serial shows `CLAY-INSTALLED-ROOT-OK` and an `sh-5.3#` prompt from the disk image
 
@@ -90,6 +90,7 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 - [x] User documentation (`docs/union-linux-handbook.md`) — what CLAY is, build-from-zero order, feature-by-feature test table, interactive QEMU recipes, daily workflow, troubleshooting map
 - [x] One-shot feature tester (`scripts/verify-all.sh`) — runs every per-phase verifier (cross toolchain, chroot smoke, native gcc, base pkgs, both QEMU boots, package closure, DHCP marker) → 11/11 PASS; each FAIL names its recovery command
 - [x] Tag v0.1.0 release with reproducible build from clean checkout — clean clone at `a73581a`, `scripts/build-all.sh` all 19 steps green, `verify-all.sh` 11/11 PASS, annotated tag `v0.1.0` created
+- [x] Real user-facing tools through the pipeline — **nano 9.2** (real editor; `--disable-utf8/--disable-nls/--disable-libmagic` to match CLAY's narrow ncurses) and **mandoc 1.14.6 + man-pages 6.19** (real `man`/`apropos`/`whatis` beating busybox's stub); pins → fetch+verify → recipes → `.clay` → `mkunion` (mandoc.db indexed over the final union tree); boot-verified in QEMU: `nano --version`, interactive edit+save, `man ls`, `apropos gzip`, `whatis ls` — **Phase 5 polish complete (2026-09-22)**
 
 ---
 
@@ -121,3 +122,4 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 | 2026-09-20 | **Moved to SSD**: project tree rsynced to `/mnt/WD/testproject` (441 GB), verified bit-identical (file list + hashes) with a fresh QEMU boot from the new location; old tree removed, session moved |
 | 2026-09-20 | **Phase 2 closeout**: 896-ELF contamination audit clean; `docs/toolchain-layout.md`; minimal base set native (util-linux, e2fsprogs, procps-ng, iproute2, vim; pins 37/37); **Phase 2 complete** |
 | 2026-09-22 | **CLAY v0.1.0 released** — reproducible from clean checkout: fresh clone + `scripts/build-all.sh` (19-step orchestrator) built the entire distro from zero, `verify-all.sh` 11/11 PASS; 3 rehearsal bugs fixed (`build-glibc.sh` legacy header path, `build-all.sh` step-args, low-RAM `CLAY_JOBS`); annotated tag `v0.1.0`; **Phase 5 complete** |
+| 2026-09-22 | **Real user-facing tools shipped through the pipeline** — nano 9.2 (`--disable-libmagic` avoids a pre-existing bzip2 `libbz2.so.1.0` symlink gap), mandoc 1.14.6 + man-pages 6.19 (real `man`/`apropos`/`whatis` with `mandoc.db` indexed over the final union tree in `mkunion.sh`); pins verified (40/40, nano Good-signature), boot-verified in QEMU (nano edit+save, `man ls`, `apropos gzip`, `whatis ls`); 34 runtime packages |

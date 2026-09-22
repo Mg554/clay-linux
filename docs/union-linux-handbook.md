@@ -18,8 +18,8 @@ everything that's been achieved**. The *why* behind every command lives in
 | 1 | Cross toolchain (binutils, gcc ×2, glibc 2.44, headers) | `build-*.sh`, `verify-hello.sh` |
 | 2 | Self-hosting chroot (native rebuild), 5 base packages | `chroot-pass1/2-native.sh`, `chroot-base-packages.sh`, `chroot-clay.sh` |
 | 3 | Kernel 6.12.110 + busybox initramfs, boots in QEMU | `chroot-build-kernel.sh`, `run-qemu.sh` |
-| 4 | 31-package `.clay` repo, installer (`clay.img`), installed-disk boot | `chroot-pkg-all.sh`, `pkg-closure.sh`, `mkpkg.sh`, `mkunion.sh` |
-| 5 | Networking in the booted system (DHCP + DNS) via `rc.boot` | `init-etc.sh`, `chroot-build-kernel.sh` |
+| 4 | 34-package `.clay` repo, installer (`clay.img`), installed-disk boot | `chroot-pkg-all.sh`, `pkg-closure.sh`, `mkpkg.sh`, `mkunion.sh` |
+| 5 | Networking in the booted system (DHCP + DNS) via `rc.boot`; real user-facing tools (nano 9.2 editor, mandoc + man-pages man/apropos/whatis) | `init-etc.sh`, `chroot-build-kernel.sh`, `chroot-pkg-all.sh`, `mkunion.sh` |
 
 Layout: `sources/` (fetched tarballs, gitignored) · `toolchain/` (retired
 cross-toolchain archive) · `rootfs/` (the working system tree, gitignored) ·
@@ -67,7 +67,7 @@ bash scripts/chroot-pass1-native.sh     # 13 CLAY builds CLAY (native binutils/g
 bash scripts/chroot-pass2-native.sh     # 14 native python/libs/glibc/tools/perl
 bash scripts/chroot-base-packages.sh    # 15 util-linux, e2fsprogs, procps, iproute2, vim
 bash scripts/chroot-build-kernel.sh     # 16 kernel + busybox initramfs (longest single build)
-bash scripts/chroot-pkg-all.sh          # 17 31 runtime packages -> packages/*.clay
+bash scripts/chroot-pkg-all.sh          # 17 34 runtime packages -> packages/*.clay
 bash scripts/mkunion.sh                 # 18 verified install -> build/phase2-native/clay.img
 bash scripts/verify-all.sh              # 19 every per-phase verifier + both QEMU boots
 ```
@@ -96,10 +96,11 @@ that produces the missing piece.
 | **P2** native compiler | `bash scripts/chroot-clay.sh /usr/bin/gcc -dumpmachine` | `x86_64-clay-linux-gnu` |
 | **P2** base packages | `ls rootfs/usr/bin/vim rootfs/usr/sbin/mke2fs` | both exist |
 | **P3** kernel + initramfs boot | `bash scripts/run-qemu.sh` | `PASS: CLAY booted … (CLAY-BOOT-SHELL-OK)` |
-| **P4** package closure | `bash scripts/pkg-closure.sh` | `PASS: dependency closure holds over 31 packages` |
+| **P4** package closure | `bash scripts/pkg-closure.sh` | `PASS: dependency closure holds over 34 packages` |
 | **P4** installer image | `bash scripts/mkunion.sh` | `PASS: disk image built` (per-file hashes verified) |
 | **P4** installed-disk boot | `bash scripts/run-qemu.sh --installed` | `PASS: … (CLAY-INSTALLED-ROOT-OK)` |
 | **P5** networking up | after the installed boot: `grep CLAY-NET-OK build/phase2-native/boot-serial.log` | `CLAY-NET-OK` |
+| **P5** real editor + man pages | after the installed boot: `nano --version`, `man ls`, `apropos gzip`, `whatis ls` at the guest console | `GNU nano, version 9.2`; `LS(1)` renders; indexed `whatis`/`apropos` hits |
 
 ### 4.3 Interactive — poke the running system
 
@@ -114,6 +115,17 @@ ip route                    # default via 10.0.2.2 (slirp gateway)
 cat /etc/resolv.conf        # nameserver 10.0.2.3 (DHCP lease handler wrote it)
 nslookup example.com        # live DNS round-trip through QEMU's forwarder
 ping -c1 10.0.2.2           # leaps? QEMU assigns 10.0.2.0/24, host answers gateway
+```
+
+You also have real user-facing tools now (this is what they were built for):
+
+```sh
+nano --version              # GNU nano, version 9.2
+nano new.txt                # real editor: type, ^O write-out, ^X quit
+man ls                      # rendered man page (mandoc beats busybox's stub)
+apropos gzip                # indexed search over /usr/share/man (mandoc.db)
+whatis ls                   # one-line page summary
+ls -li /usr/bin/man /bin/man  # same inode: the real mandoc binary won the union
 ```
 
 Scripted variant (no human at the console): feed stdin to QEMU's serial line —

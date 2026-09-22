@@ -677,6 +677,31 @@ both QEMU boots), greps the boot markers, and prints a PASS/FAIL table with
 recovery commands per FAIL. The manuals: `docs/union-linux-handbook.md`
 (how to test/use) + this file (why each piece exists).
 
+### 5.9 Real editor + real man pages: union semantics that bite
+
+- **mandoc.db must be indexed over the FINAL union tree, not per-package.**
+  `makewhatis` embeds the paths it was pointed at; a db baked in the
+  mandoc/manpages stages referenced build-time stage paths, so at boot
+  `apropos`/`whatis` returned "nothing appropriate" and `man` warned
+  "outdated mandoc.db lacks ls(1) entry" (though it still rendered pages
+  from the raw files). Fix: `mkunion.sh` runs `makewhatis` once over the
+  staged `/usr/share/man` after all packages land (and after merged-usr
+  folds `bin→usr/bin`, keeping the `sbin/makewhatis → ../bin/mandoc`
+  symlink resolvable). Verified: db contains `ls.1`/`gzip.1` entries,
+  `appropos gzip` / `whatis ls` hit at boot.
+- **Real tools beat busybox applets by overwriting the same path.** The
+  union installs busybox first, mandoc later; mandoc's `make install`
+  writes its own `man`/`apropos`/`whatis` ELF over busybox's applet
+  symlinks in the merged `/usr/bin` (bin→usr/bin). Proof at boot:
+  `ls -li /usr/bin/man /bin/man` shows one inode — the mandoc binary.
+- **`--disable-libmagic` for nano.** nano's configure auto-detects libmagic
+  (`file`'s library) when headers are present, and libmagic's NEEDED links
+  include `libbz2.so.1.0` — a soname the project's bzip2 package does not
+  ship as a symlink (only `libbz2.so` and `libbz2.so.1`), so `nano` failed
+  at load with "error while loading shared libraries: libbz2.so.1.0".
+  Dropping libmagic keeps nano on the narrow CLAY ncurses with just
+  `libncurses.so.6 + libc.so.6` (`glibc,ncurses` deps), editor unaffected.
+
 ---
 
 ## Chapter 6+ — Release — *to be written*

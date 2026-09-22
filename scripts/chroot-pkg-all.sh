@@ -286,6 +286,49 @@ make install DESTDIR="$STAGE/vim" > install.log 2>&1
 ln -sf vim "$STAGE/vim/usr/bin/vi"
 printf "vim|9.2.1122|glibc,ncurses\n" >> "$BUILT"
 fi
+if want nano; then
+echo "== pkg: nano 9.2 =="
+cd /build
+unpack nano-9.2.tar.xz
+cd nano-9.2
+# --disable-utf8/--disable-nls match the narrow-only CLAY ncurses; libmagic
+# would pull a libbz2.so.1.0 soname that the bzip2 package does not ship.
+./configure --prefix=/usr --disable-utf8 --disable-nls --disable-libmagic > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+rm -rf "$STAGE/nano"
+make install DESTDIR="$STAGE/nano" > install.log 2>&1
+printf "nano|9.2|glibc,ncurses\n" >> "$BUILT"
+fi
+
+if want mandoc; then
+echo "== pkg: mandoc 1.14.6 =="
+cd /build
+unpack mandoc-1.14.6.tar.gz
+cd mandoc-1.14.6
+sed -i 's/^CC=cc$/CC=gcc/' configure
+./configure > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+rm -rf "$STAGE/mandoc"
+make install DESTDIR="$STAGE/mandoc" PREFIX=/usr BINDIR=/usr/bin SBINDIR=/usr/sbin MANDIR=/usr/share/man > install.log 2>&1
+printf "mandoc|1.14.6|glibc\n" >> "$BUILT"
+fi
+
+if want manpages; then
+echo "== pkg: manpages 6.19 =="
+cd /build
+unpack man-pages-6.19.tar.xz
+cd man-pages-6.19
+rm -rf "$STAGE/manpages"
+mkdir -p "$STAGE/manpages/usr/share/man"
+# top-level man0..man9 are symlinks into man/ — dereference, skip the aggregate dir
+for md in man*; do
+    [ "$md" = man ] && continue
+    [ -d "$md" ] && cp -aL "$md" "$STAGE/manpages/usr/share/man/"
+done > copy.log 2>&1
+# NOTE: mandoc.db is NOT built here — per-package dbs would bake build-time
+# paths; mkunion.sh indexes the final union tree once (see its makewhatis step).
+printf "manpages|6.19|\n" >> "$BUILT"
+fi
 
 if want iproute2; then
 echo "== pkg: iproute2 7.2.0 =="

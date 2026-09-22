@@ -53,11 +53,15 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 | e2fsprogs | 1.47.4 | e2fsprogs-1.47.4.tar.xz | fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b | https://cdn.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.xz |
 | procps | 4.0.7 | procps-ng-4.0.7.tar.xz | 9d2021f47a4501c667862c9942a92d1953694b21d11bcd1702e83eb594e3d67d | https://sourceforge.net/projects/procps-ng/files/Production/procps-ng-4.0.7.tar.xz/download |
 | vim | 9.2.1122 | vim-9.2.1122.tar.gz | 58f681aaa4e78db76952239979d9b13f78de236f61b27a9b4da490fbdf7a70ea | https://github.com/vim/vim/archive/v9.2.1122.tar.gz |
+| nano | 9.2 | nano-9.2.tar.xz | 05ecb99247b782e8a5b3a25ed4101dd034b0236902f7449bc9795b717642f7e9 | https://ftp.gnu.org/gnu/nano/nano-9.2.tar.xz |
+| mandoc | 1.14.6 | mandoc-1.14.6.tar.gz | 8bf0d570f01e70a6e124884088870cbed7537f36328d512909eb10cd53179d9c | https://mandoc.bsd.lv/snapshots/mandoc-1.14.6.tar.gz |
+| manpages | 6.19 | man-pages-6.19.tar.xz | 88a7c42ad2e03d8b96dc72d95e451f2d875ff0f43103a8eb8ac8242133bdcb05 | https://www.kernel.org/pub/linux/docs/man-pages/man-pages-6.19.tar.xz |
 
-## Integrity notes (as verified 2026-09-18)
+## Integrity notes (as verified 2026-09-18; fetch re-run 2026-09-22)
 
-- All **23** tarballs above were downloaded over HTTPS from their official upstreams
-  and their SHA-256s match the pinned hashes above.
+- All **40** pin locks above were downloaded over HTTPS from their official
+  upstreams and their SHA-256s match the pinned hashes above
+  (`scripts/fetch-sources.sh`: 40 verified, 0 failed).
 - GNU packages (binutils, gcc, gmp, mpfr, mpc, glibc, m4, bash, coreutils,
   diffutils, findutils, gawk, grep, gzip, make, patch, sed, tar): detached `.sig`
   verified with `gpg --verify` — **Good signatures** (release managers; keys from the
@@ -70,6 +74,14 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 - xz 5.6.4: `.sig` verified — Good signature from Lasse Collin (tukaani.org; key imported).
 - ncurses 6.5: **no upstream GPG signature exists** (Thomas Dickey does not sign
   releases); verified by SHA-256 against the pinned hash only.
+- nano 9.2 (added 2026-09-22): detached `.sig` verified — **Good signature**
+  from Benno Schulenberg (nano maintainer; key imported from
+  keyserver.ubuntu.com).
+- mandoc 1.14.6 (added 2026-09-22): upstream (mandoc.bsd.lv) publishes **no
+  detached signature** — SHA-256 pinned from the official HTTPS snapshot only.
+- man-pages 6.19 (added 2026-09-22): kernel.org publishes **no detached
+  signature** for the man-pages tarballs — SHA-256 pinned from the official
+  HTTPS download only (same policy as flex/python/zlib).
 
 ## Additions for self-hosting passes 2+3 (pinned 2026-09-19)
 New pins, and why each is needed:
