@@ -620,15 +620,18 @@ no mount.
 5. `/etc` is copied from the live rootfs generator (`init-etc.sh`) — one
    source of truth, not a second hand-maintained copy.
 
-### 5.5 Installed boot: switch_root + rc.boot (and a panic-debug session)
+### 5.5 Installed boot: switch_root + init (and a panic-debug session)
 
 - `/init` learns to detect the real disk: `mount -t ext4 /dev/vda
-  /newroot`, then `switch_root /newroot /etc/rc.boot`. `switch_root`
-  transfers the already-mounted `/proc /sys /dev` onto the new root and
-  execs a fresh PID 1 there — the initramfs tree is abandoned.
-- `/etc/rc.boot`, the installed system's proto-init (no init daemon yet):
-  hostname → loopback up → NIC up → DHCP (bounded) → `CLAY-NET-OK` verdict →
-  `exec /bin/sh`. This is the seam a real init plugs into later.
+  /newroot`, then `switch_root /newroot /sbin/init` — the real init daemon
+  (Phase 6; falls back to `/etc/rc.boot` for pre-Phase-6 images, then to a
+  bare shell). `switch_root` transfers the already-mounted `/proc /sys
+  /dev` onto the new root and execs a fresh PID 1 there — the initramfs
+  tree is abandoned.
+- `/etc/rc.boot` is now a boot *script* run by init, not the proto-init:
+  hostname → loopback up → NIC up → DHCP (bounded) → `CLAY-NET-OK` verdict
+  → return. Init handles the console shell itself (spawn/ownership/respawn)
+  — see 5.10.
 - Three failed boots taught the debug sequence — read ARTIFACTS, never hope:
   1. `Kernel panic: No working init found` → `gzip -dc initramfs.cpio.gz |
      cpio -t` showed `/init` WAS present → so its interpreter was missing.
@@ -702,12 +705,54 @@ recovery commands per FAIL. The manuals: `docs/union-linux-handbook.md`
   Dropping libmagic keeps nano on the narrow CLAY ncurses with just
   `libncurses.so.6 + libc.so.6` (`glibc,ncurses` deps), editor unaffected.
 
+### 5.10 The real init daemon (`src/clay-init/init.c`, Phase 6)
+
+- **Why a C init at all.** The shell proto-init's `exec /bin/sh` made the
+  shell PID 1: fine as a proof of boot, but a shell cannot do what PID 1
+  must. An init daemon needs to own fds it was never handed (PID 1 starts
+  with none), reap *every* orphan (a zombie-accumulating PID 1 is a broken
+  system), give the console shell a real controlling tty, and react to
+  shutdown signals. Those are `open/dup2`, `setpgid`, `setsid`+`TIOCSCTTY`,
+  `waitpid`, `reboot(2)` — syscalls, not shell builtins. So Phase 6 is a
+  minimal C program, statically linked against CLAY's own glibc (zero
+  runtime deps — nothing to load, nothing to mount before it runs).
+- **In-tree source, honest pipeline, no pin.** `init.c` lives in the repo
+  (`src/`, bound read-only into the chroot as `/src`); there is no upstream
+  tarball, so no `versions.md` row (versions.md pins *fetched* sources
+  only). `chroot-pkg-all.sh` gets a `clay-init` want-block: `gcc -static`
+  against the native CLAY toolchain, staged as `sbin/init`, packed as
+  `clay-init|1.0|` (empty deps). mkunion's merged-usr fold turns that into
+  `/usr/sbin/init` with `/sbin → usr/sbin`, so `/sbin/init` resolves.
+- **Boot handoff.** `/init` (initramfs) runs `switch_root /newroot /sbin/init`
+  when the binary exists; pre-Phase-6 images fall back to `/etc/rc.boot`,
+  then a bare shell. The kernel's own `init=` search is never used —
+  switch_root is the handoff, and it is explicit.
+- **rc.boot's second life.** The network/identity script is now run *by*
+  init as a child (init mounts proc/sys/devtmpfs and sets the hostname
+  first; rc.boot keeps the idempotent `mount … || true` lines so the
+  legacy PID-1 path still works). Its ending became conditional:
+  `if [ "$$" -eq 1 ]; then exec /bin/sh; fi` — as init's child ($$ ≠ 1) it
+  just returns and init spawns the console shell; as a legacy switch_root
+  target ($$ = 1) it still hands to a shell.
+- **The PID-1 loop** (blocked-signal mask + `sigsuspend`, the canonical
+  init skeleton): on `SIGCHLD`, a `waitpid(-1, WNOHANG)` loop reaps every
+  exiting child (rc.boot, shells, orphans) and respawns the console shell
+  if it died (`CLAY-INIT-RESPAWN`). `SIGTERM`/`SIGQUIT` set a flag that
+  calls `sync()` + `reboot(RB_POWER_OFF)`; `SIGINT` (ctrl-alt-del on a
+  console) does `RB_AUTOBOOT`.
+- **Verified at boot** (serial FIFO driving the real guest): `CLAY-INIT-UP
+  pid=1`; `/proc/1/comm` = `init`; `( sleep 4 & )` shows the sleep
+  reparented to PID 1 then reaped (zombie count 0); `exit` on the console
+  → respawned shell answers; `kill -TERM 1` → `init: syncing and powering
+  off` → ACPI S5; nano/man regression intact. This is also `verify-all.sh`'s
+  12th check (marker + static ELF at `/usr/sbin/init`).
+
 ---
 
 ## Chapter 6+ — Release — *to be written*
 
-Planned: real init, bootloader (GRUB) + partitioning, package signing,
-installed-system user workflows, handbook growth.
+Planned: bootloader (GRUB) + partitioning, package signing, user accounts
+(real getty/login), installed-system user workflows, handbook growth.
 
 ---
 

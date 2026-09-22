@@ -20,6 +20,8 @@ everything that's been achieved**. The *why* behind every command lives in
 | 3 | Kernel 6.12.110 + busybox initramfs, boots in QEMU | `chroot-build-kernel.sh`, `run-qemu.sh` |
 | 4 | 34-package `.clay` repo, installer (`clay.img`), installed-disk boot | `chroot-pkg-all.sh`, `pkg-closure.sh`, `mkpkg.sh`, `mkunion.sh` |
 | 5 | Networking in the booted system (DHCP + DNS) via `rc.boot`; real user-facing tools (nano 9.2 editor, mandoc + man-pages man/apropos/whatis) | `init-etc.sh`, `chroot-build-kernel.sh`, `chroot-pkg-all.sh`, `mkunion.sh` |
+| 6 | Real init daemon (clay-init, static C PID 1): console, mounts, rc.boot as network script, console-shell respawn, orphan reaping, power off | `src/clay-init/init.c`, `chroot-pkg-all.sh`, `init-etc.sh`, `chroot-build-kernel.sh` |
+| 7+ | Planned: bootloader (GRUB) + partitioning, package signing, user accounts | — |
 
 Layout: `sources/` (fetched tarballs, gitignored) · `toolchain/` (retired
 cross-toolchain archive) · `rootfs/` (the working system tree, gitignored) ·
@@ -67,7 +69,7 @@ bash scripts/chroot-pass1-native.sh     # 13 CLAY builds CLAY (native binutils/g
 bash scripts/chroot-pass2-native.sh     # 14 native python/libs/glibc/tools/perl
 bash scripts/chroot-base-packages.sh    # 15 util-linux, e2fsprogs, procps, iproute2, vim
 bash scripts/chroot-build-kernel.sh     # 16 kernel + busybox initramfs (longest single build)
-bash scripts/chroot-pkg-all.sh          # 17 34 runtime packages -> packages/*.clay
+bash scripts/chroot-pkg-all.sh          # 17 35 runtime packages -> packages/*.clay
 bash scripts/mkunion.sh                 # 18 verified install -> build/phase2-native/clay.img
 bash scripts/verify-all.sh              # 19 every per-phase verifier + both QEMU boots
 ```
@@ -96,11 +98,12 @@ that produces the missing piece.
 | **P2** native compiler | `bash scripts/chroot-clay.sh /usr/bin/gcc -dumpmachine` | `x86_64-clay-linux-gnu` |
 | **P2** base packages | `ls rootfs/usr/bin/vim rootfs/usr/sbin/mke2fs` | both exist |
 | **P3** kernel + initramfs boot | `bash scripts/run-qemu.sh` | `PASS: CLAY booted … (CLAY-BOOT-SHELL-OK)` |
-| **P4** package closure | `bash scripts/pkg-closure.sh` | `PASS: dependency closure holds over 34 packages` |
+| **P4** package closure | `bash scripts/pkg-closure.sh` | `PASS: dependency closure holds over 35 packages` |
 | **P4** installer image | `bash scripts/mkunion.sh` | `PASS: disk image built` (per-file hashes verified) |
 | **P4** installed-disk boot | `bash scripts/run-qemu.sh --installed` | `PASS: … (CLAY-INSTALLED-ROOT-OK)` |
 | **P5** networking up | after the installed boot: `grep CLAY-NET-OK build/phase2-native/boot-serial.log` | `CLAY-NET-OK` |
 | **P5** real editor + man pages | after the installed boot: `nano --version`, `man ls`, `apropos gzip`, `whatis ls` at the guest console | `GNU nano, version 9.2`; `LS(1)` renders; indexed `whatis`/`apropos` hits |
+| **P6** real init (clay-init) | after the installed boot: `grep 'CLAY-INIT-UP' build/phase2-native/boot-serial.log`; `file build/phase2-native/inst-stage/usr/sbin/init` | `CLAY-INIT-UP`; `statically linked` ELF at `/usr/sbin/init` (the `verify-all.sh` 12th check) |
 
 ### 4.3 Interactive — poke the running system
 
@@ -128,6 +131,18 @@ whatis ls                   # one-line page summary
 ls -li /usr/bin/man /bin/man  # same inode: the real mandoc binary won the union
 ```
 
+And now the init daemon (Phase 6) is a real PID 1 — poke it like a proper
+init:
+
+```sh
+cat /proc/1/comm            # "init" — not a shell
+ps -p 1 -o args             # /sbin/init
+( sleep 4 & )               # orphan: reparented to PID 1, reaped on exit
+ps -eo stat,comm | grep -c '^Z'   # 0 — clay-init reaps, no zombies
+exit                        # leaves the console shell -> init respawns it
+kill -TERM 1                # classic shutdown signal -> powers the guest off
+```
+
 Scripted variant (no human at the console): feed stdin to QEMU's serial line —
 see the probe block at the end of `docs/walkthroughs.md` Chapter 5).
 
@@ -136,6 +151,7 @@ see the probe block at the end of `docs/walkthroughs.md` Chapter 5).
 ```bash
 file build/phase2-native/bzImage        # Linux kernel x86 boot executable … RO-rootFS
 file build/phase2-native/clay.img       # Linux rev 1.0 ext4 filesystem … CLAYROOT
+file build/phase2-native/inst-stage/usr/sbin/init   # ELF … statically linked = clay-init PID 1
 tar -tf packages/coreutils-*.clay | head      # one .clay package = payload + .clay/manifest
 tar -xOf packages/coreutils-*.clay .clay/manifest | head   # name/version/deps + per-file sha256
 ```

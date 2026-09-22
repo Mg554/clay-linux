@@ -132,9 +132,14 @@ if [ -e /dev/vda ]; then
     mkdir -p /newroot
     if mount -t ext4 /dev/vda /newroot; then
         echo CLAY-ROOT-MOUNT-OK
-        # Real-installed path: rc.boot (proto-init, from init-etc.sh) brings up
-        # identity + network on the real root, prints its own markers, then
-        # execs the console shell. Fall back to a bare shell for old images.
+        # Real-installed path: Phase 6 real init — clay-init (a static C
+        # PID 1, packaged as clay-init, staged at /usr/sbin/init after the
+        # merged-usr fold). It mounts proc/sys/dev, runs rc.boot for
+        # identity+network, and spawns the console shell itself. Fall back
+        # to rc.boot (pre-Phase-6 images) or a bare shell for old images.
+        if [ -x /newroot/sbin/init ]; then
+            exec switch_root /newroot /sbin/init
+        fi
         if [ -x /newroot/etc/rc.boot ]; then
             exec switch_root /newroot /etc/rc.boot
         fi

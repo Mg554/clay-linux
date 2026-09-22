@@ -42,7 +42,7 @@ steps=(
   "chroot-pass2-native.sh"           # native python/libs/glibc/15 tools/perl
   "chroot-base-packages.sh"          # util-linux e2fsprogs procps iproute2 vim
   "chroot-build-kernel.sh"           # bzImage + busybox initramfs
-  "chroot-pkg-all.sh"                # 31 runtime packages -> packages/*.clay
+  "chroot-pkg-all.sh"                # 35 runtime packages -> packages/*.clay
   "mkunion.sh"                       # verified install -> build/phase2-native/clay.img
   "verify-all.sh"                    # every per-phase verifier + both QEMU boots
 )

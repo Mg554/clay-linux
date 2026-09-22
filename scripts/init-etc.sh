@@ -116,19 +116,22 @@ exit 0
 EOF
 chmod +x "$rootfs/etc/udhcpc/default.script"
 
-# rc.boot — proto-init for the INSTALLED system (Phase 4/5; no init daemon
-# yet). Runs as PID 1 after switch_root from the initramfs: identity, network
-# bring-up (lo + DHCP), then the console shell. This is where a real init
-# will eventually take over.
+# rc.boot — boot script for the INSTALLED system. Run BY clay-init (Phase 6
+# real init) as a child after it mounts proc/sys/dev and sets the hostname:
+# identity + network bring-up (lo + DHCP), then returns — PID 1 spawns the
+# console shell itself. Legacy fallback: the initramfs switch_roots straight
+# into this script on images without /sbin/init; as PID 1 it takes the
+# console shell over instead.
 cat > "$rootfs/etc/rc.boot" <<'EOF'
 #!/bin/sh
-# rc.boot — minimal boot logic for the installed CLAY system.
+# rc.boot — boot logic for the installed CLAY system (child of clay-init,
+# or legacy PID-1 fallback on images without /sbin/init).
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 echo CLAY-INSTALLED-ROOT-OK
 
-# pseudo-filesystems for the real root: switch_root drops the initramfs's
-# mounts (proc/sys/dev live on the disk image now). /dev via devtmpfs so
-# console/random/tty* are real devices.
+# pseudo-filesystems for the real root: sanity mounts (clay-init already
+# mounted these; on the legacy PID-1 path they are needed). /dev via
+# devtmpfs so console/random/tty* are real devices.
 mount -t proc     proc     /proc 2>/dev/null || true
 mount -t sysfs    sysfs    /sys  2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev  2>/dev/null || true
@@ -149,7 +152,11 @@ if ip -4 addr show eth0 | grep -q 'inet '; then
 else
     echo CLAY-NET-FAIL
 fi
-exec /bin/sh
+
+# Phase 6: as clay-init's CHILD, just return — PID 1 spawns the console
+# shell. Legacy path (exec'd directly as PID 1): hand straight to the shell.
+if [ "$$" -eq 1 ]; then exec /bin/sh; fi
+exit 0
 EOF
 chmod +x "$rootfs/etc/rc.boot"
 

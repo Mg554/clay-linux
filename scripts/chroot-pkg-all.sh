@@ -27,7 +27,7 @@ pkg_dir="$project_root/packages"
 log="$native_dir/pkg-all.log"
 
 jobs=${CLAY_JOBS:-$(getconf _NPROCESSORS_ONLN)}; jobs=${jobs:-1}
-binds="--ro-bind $sources /sources --bind $native_dir /build"
+binds="--ro-bind $sources /sources --bind $native_dir /build --ro-bind $project_root/src /src"
 export CLAY_PKGS="$*"
 
 clay_run() {
@@ -372,6 +372,24 @@ done )
 [ -e "$STAGE/busybox/bin/sh" ] \
     || { echo "FATAL: busybox applet farm missing sh" >&2; exit 1; }
 printf "busybox|1.38.0|\n" >> "$BUILT"
+fi
+
+if want clay-init; then
+echo "== pkg: clay-init 1.0 (in-tree source, no tarball) =="
+rm -rf "$STAGE/clay-init"
+mkdir -p "$STAGE/clay-init/sbin"
+# Phase 6 real init: a minimal C PID 1, statically linked against CLAY
+# glibc (zero runtime deps). Source lives in the repo under src/clay-init,
+# bound read-only into the chroot as /src. Everything an init daemon must
+# do that a shell proto-init cannot: own the console, waitpid-reap orphans,
+# respawn the console shell, and power off on SIGTERM.
+gcc -static -O2 -Wall \
+    -o "$STAGE/clay-init/sbin/init" /src/clay-init/init.c \
+    > clay-init-build.log 2>&1 \
+    || { echo "FAIL: clay-init compile — see clay-init-build.log" >&2; exit 1; }
+file "$STAGE/clay-init/sbin/init" | grep -q "statically linked" \
+    || { echo "FAIL: clay-init not statically linked" >&2; exit 1; }
+printf "clay-init|1.0|\n" >> "$BUILT"
 fi
 
 echo "== stages built =="

@@ -80,6 +80,15 @@ net=$(grep -c 'CLAY-NET-OK' "$log" 2>/dev/null || true)
 report "P5 DHCP network up in guest" $(( net >= 1 ? 0 : 1 )) \
     "$([ "$net" -ge 1 ] && echo 'CLAY-NET-OK in boot log; ip route/nslookup probe: see handbook' || echo 'no CLAY-NET-OK — rerun --installed boot')"
 
+# --- Phase 6: real init daemon (clay-init) ----------------------------------
+initup=$(grep -c 'CLAY-INIT-UP' "$log" 2>/dev/null || true)
+init_static=0
+[ -x "$native_dir/inst-stage/usr/sbin/init" ] \
+    && file -b "$native_dir/inst-stage/usr/sbin/init" 2>/dev/null | grep -q 'statically linked' \
+    && init_static=1
+report "P6 real init (clay-init)" $(( initup >= 1 && init_static == 1 ? 0 : 1 )) \
+    "$([ "$initup" -ge 1 ] && [ "$init_static" -eq 1 ] && echo 'CLAY-INIT-UP as PID 1; static /usr/sbin/init' || echo "no marker (log=$initup static=$init_static) — rerun clay-init pkg + mkunion")"
+
 # --- verdict ----------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 if [ "$fail" -gt 0 ]; then

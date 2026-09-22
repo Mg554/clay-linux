@@ -126,6 +126,16 @@ Integrity of the new pins:
 - zlib 1.3.1: release assets on the official madler/zlib GitHub publish
   **no signature** — SHA-256 pinned from the official HTTPS asset only.
 
+## In-tree sources (no tarball, no pin — Phase 6, 2026-09-22)
+
+- **clay-init 1.0** — the real init daemon lives in the repo at
+  `src/clay-init/init.c`; there is no upstream tarball to download or sign,
+  so it intentionally has no row above (versions.md pins *fetched* sources
+  only). The `chroot-pkg-all.sh` clay-init want-block compiles it inside the
+  chroot with `gcc -static` against CLAY's native glibc and packs it as
+  `clay-init|1.0|` (empty deps). Integrity = git history, same as every
+  other in-tree script; 40 fetch pins are unaffected.
+
 ## Downgrade: gawk 5.4.1 → 5.3.2 (2026-09-19, see toolchain-notes.md)
 
 gawk 5.4.1 mis-compiles gcc 15.3.0's option tables: `opt-gather.awk` output
