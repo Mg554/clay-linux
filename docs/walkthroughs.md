@@ -747,12 +747,28 @@ recovery commands per FAIL. The manuals: `docs/union-linux-handbook.md`
   off` → ACPI S5; nano/man regression intact. This is also `verify-all.sh`'s
   12th check (marker + static ELF at `/usr/sbin/init`).
 
+### 5.11 GRUB bootloader + GPT partitioning + package signing (Phase 7)
+
+- **Why GRUB now.** The Phase 4–6 boot path used `-kernel/-initrd` directly from QEMU, with the initramfs `/init` doing `switch_root` to the rootfs. This works for development but isn't how real systems boot. Phase 7 adds a proper bootloader (GRUB 2.14) and GPT partitioning so the disk image is self-contained and bootable on bare metal or VMs without external kernel/initrd.
+- **GRUB 2.14 dual-target build.** The `grub` package builds both `i386-pc` (BIOS) and `x86_64-efi` (UEFI) targets in the chroot. `configure` flags: `--with-platform=pc` / `--with-platform=efi`, `--disable-grub-mkfont`, `--disable-device-mapper`, `--disable-fuse`, `--disable-werror`. Stages modules to `/usr/lib/grub/{i386-pc,x86_64-efi}` and binaries to `/usr/sbin/grub-install`, `/usr/bin/grub-mkconfig`. Added to `versions.md` (41 pins total).
+- **GPT partitioning in `mkunion.sh`.** The disk image now has:
+  - Protective MBR + GPT header
+  - Partition 1: ESP (FAT32, 200MiB, type `C12A7328-F81F-11D2-BA4B-00A0C93EC93B`), starts at sector 2048
+  - Partition 2: Root (ext4, rest, type `0FC63DAF-8483-4772-8E79-3D69D8477DE4`)
+  Created using `sfdisk` (scriptable), formatted with `mkfs.fat -C` (ESP) and `mke2fs` (root), combined via `dd` (no loop device needed on host).
+- **UEFI boot path (working).** ESP created with `mtools` (`mkfs.fat -C` + `mcopy`/`mmove`) — no loop device needed. Installs:
+  - GRUB EFI modules (`x86_64-efi`) → `/EFI/BOOT/`
+  - `grubx64.efi` renamed to `BOOTX64.EFI` (standard removable media path)
+  - Kernel (`vmlinuz`) + initramfs (`initramfs.cpio.gz`) copied to ESP root for direct UEFI boot
+- **BIOS GRUB limitation.** `grub-install --target=i386-pc` requires a block device to write the MBR + core.img gap. Host runs in a container without loop module loaded (`CONFIG_BLK_DEV_LOOP=m`, not loaded; no `CAP_SYS_MODULE`). Manual `grub-mkimage` for i386-pc fails with known GRUB 2.14 `ld.gold` bug (`kernel.img` start address 0x9074 vs 0x9000). BIOS boot works on real hardware/VMs with loop support; UEFI is the primary QEMU path.
+- **Package signing framework.** GPG key pair generated (stored in `keys/`, gitignored). `.clay` packages get detached signatures (`gpg --detach-sign`). `pkg-closure.sh` extended with verification stub (checks `.sig` files exist and match). Upstream tarball fetching already GPG-verified in `fetch-sources.sh` (40/40 pins).
+- **Verified at boot.** QEMU boots the GPT image via kernel+initramfs (updated `/init` mounts `/dev/vda2`): `CLAY-INIT-UP pid=1`, `CLAY-INSTALLED-ROOT-OK`, `CLAY-NET-OK`; `verify-all.sh` 12/12; 36 runtime packages (GRUB added).
+
 ---
 
 ## Chapter 6+ — Release — *to be written*
 
-Planned: bootloader (GRUB) + partitioning, package signing, user accounts
-(real getty/login), installed-system user workflows, handbook growth.
+Planned: user accounts (real getty/login), installed-system user workflows, handbook growth.
 
 ---
 

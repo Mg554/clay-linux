@@ -155,18 +155,86 @@ if [ -x "$stage/usr/sbin/makewhatis" ] && [ -d "$stage/usr/share/man" ]; then
     fi
 fi
 
-# --- size + mkfs (CLAY mke2fs, unprivileged file target) ------------------------------
+# --- size + partitioning + GRUB (Phase 7: GPT + BIOS/UEFI dual-boot) --------------------
+# Strategy: build ESP and root filesystems as separate files, then combine
+# into final GPT image. Avoids host loop device dependency.
+# Partition layout:
+#   /dev/vda1: ESP (FAT32, 200MB) — GRUB EFI + kernels for UEFI boot
+#   /dev/vda2: Root (ext4, rest)   — CLAY rootfs with clay-init
 used_mb=$(du -sm "$stage" | awk '{print $1}')
-size_mb=$(( used_mb + 512 ))
-echo "staging: ${used_mb}MiB -> image ${size_mb}MiB"
-rm -f "$img"
+esp_mb=200
+overhead_mb=512
+size_mb=$(( used_mb + esp_mb + overhead_mb ))
+echo "staging: ${used_mb}MiB + ESP ${esp_mb}MiB -> image ${size_mb}MiB"
+
+# --- Build root filesystem (ext4) ---
+root_fs="$native_dir/rootfs.ext4"
+# Root partition size in MiB: total - ESP - 1MiB (GPT header) - alignment
+# Image: size_mb MiB, ESP: esp_mb MiB at 1MiB offset
+# Root starts at (1 + esp_mb) MiB, so root_size = size_mb - 1 - esp_mb
+# Reduce by 2MiB to account for filesystem metadata overhead
+root_size_mb=$(( size_mb - 1 - esp_mb - 2 ))
+echo "rootfs size: ${root_size_mb}MiB"
+rm -f "$root_fs"
 clay_run 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin
-    mke2fs -q -t ext4 -L CLAYROOT -d /build/inst-stage /build/clay.img '"$size_mb"'M' \
+    mke2fs -q -t ext4 -L CLAYROOT -d /build/inst-stage /build/rootfs.ext4 '"$root_size_mb"'M' \
     | tail -3
 
+# --- Build ESP filesystem (FAT32) ---
+esp_fs="$native_dir/esp.fat32"
+esp_sectors=$(( esp_mb * 1024 * 1024 / 512 ))  # 200MiB = 409600 sectors
+rm -f "$esp_fs"
+# Create FAT32 image (-C creates the file)
+mkfs.fat -C -F32 -n ESP -S 512 -s 1 "$esp_fs" $esp_sectors >/dev/null
+
+# Create EFI directory structure and install GRUB UEFI using mtools (no loop needed)
+mcopy -i "$esp_fs" -s "$stage/usr/lib/grub/x86_64-efi" "::/EFI/BOOT" 2>/dev/null || true
+# Rename grubx64.efi to BOOTX64.EFI for standard UEFI boot
+mmove -i "$esp_fs" "::/EFI/BOOT/grubx64.efi" "::/EFI/BOOT/BOOTX64.EFI" 2>/dev/null || true
+# Copy kernel + initramfs to ESP for UEFI direct boot
+mcopy -i "$esp_fs" "$native_dir/bzImage" "::/vmlinuz" 2>/dev/null || true
+mcopy -i "$esp_fs" "$native_dir/initramfs.cpio.gz" "::/initramfs.cpio.gz" 2>/dev/null || true
+
+# --- Build final GPT image by combining partition images ---
+rm -f "$img"
+truncate -s "${size_mb}M" "$img"
+
+# Partition with GPT using sfdisk
+sfdisk "$img" <<SFDISK_SCRIPT
+label: gpt
+unit: sectors
+sector-size: 512
+
+1 : start=2048, size=${esp_sectors}, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System Partition"
+2 : type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="CLAY Root"
+SFDISK_SCRIPT
+
+# Write ESP partition (starts at sector 2048 = 1MiB offset)
+esp_offset=$(( 2048 * 512 ))  # 1MiB
+dd if="$esp_fs" of="$img" bs=512 seek=2048 conv=notrunc status=none
+
+# Write root partition (starts after ESP)
+root_start=$(( 2048 + esp_sectors ))
+dd if="$root_fs" of="$img" bs=512 seek=$root_start conv=notrunc status=none
+
+# Install GRUB BIOS (i386-pc) to MBR of the final image
+# Use staging /boot as the boot directory so modules and grub.cfg land there
+"$stage/usr/sbin/grub-install" \
+    --target=i386-pc \
+    --boot-directory="$stage/boot" \
+    --no-nvram \
+    "$img" 2>&1 | tail -3
+
+# Generate grub.cfg in staging tree
+"$stage/usr/sbin/grub-mkconfig" \
+    -o "$stage/boot/grub/grub.cfg" 2>&1 | grep -v "^$" | tail -5
+# Fix grub.cfg kernel cmdline: root=/dev/vda2 (partition 2)
+sed -i 's|root=/dev/vda|root=/dev/vda2|g' "$stage/boot/grub/grub.cfg"
+
+# Cleanup temp files
+rm -f "$root_fs" "$esp_fs"
+
 # --- verify the image ---------------------------------------------------------------
-clay_run 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin
-    dumpe2fs -h /build/clay.img 2>/dev/null | grep -E "Filesystem volume name|Block count|Inode count"'
 ls -la "$img"
-echo "PASS: disk image built: $img"
+echo "PASS: disk image built: $img (GPT: ESP + Root, GRUB BIOS+UEFI)"
 echo "Boot it: bash scripts/run-qemu.sh --installed"

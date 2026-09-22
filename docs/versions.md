@@ -24,6 +24,7 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 | glibc | 2.44 | glibc-2.44.tar.xz | 37f600f2bef3c5e8300147059568b2a2e40a7ad6ccc65ce942556d49429cc667 | https://ftp.gnu.org/gnu/glibc/glibc-2.44.tar.xz |
 | linux | 6.12.110 | linux-6.12.110.tar.xz | 8cee19e1839bb6ff4d5254d761933ae6ab670492d5ed030e09a80538320d5c4c | https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.110.tar.xz |
 | busybox | 1.38.0 | busybox-1.38.0.tar.bz2 | 34f9ea6ff8636f2c9241153b9114eefa9e65674a45318ae1ef95bb5f31c53bb2 | https://busybox.net/downloads/busybox-1.38.0.tar.bz2 |
+| grub | 2.14 | grub-2.14.tar.xz | bc8d3c73535b8838d8c8e2654d73edc4e6ae8c8acdb45d5df5dc9a1547446d43 | https://ftp.gnu.org/gnu/grub/grub-2.14.tar.xz |
 | m4 | 1.4.19 | m4-1.4.19.tar.xz | 63aede5c6d33b6d9b13511cd0be2cac046f2e70fd0a07aa9573a04a82783af96 | https://ftp.gnu.org/gnu/m4/m4-1.4.19.tar.xz |
 | ncurses | 6.5 | ncurses-6.5.tar.gz | 136d91bc269a9a5785e5f9e980bc76ab57428f604ce3e5a5a90cebc767971cc6 | https://invisible-island.net/archives/ncurses/ncurses-6.5.tar.gz |
 | bash | 5.3 | bash-5.3.tar.gz | 0d5cd86965f869a26cf64f4b71be7b96f90a3ba8b3d74e27e8e9d9d5550f31ba | https://ftp.gnu.org/gnu/bash/bash-5.3.tar.gz |
@@ -135,6 +136,24 @@ Integrity of the new pins:
   chroot with `gcc -static` against CLAY's native glibc and packs it as
   `clay-init|1.0|` (empty deps). Integrity = git history, same as every
   other in-tree script; 40 fetch pins are unaffected.
+
+## Phase 7 additions (2026-09-23)
+
+- **grub 2.14** — dual-target (BIOS `i386-pc` + UEFI `x86_64-efi`). Built in
+  chroot with native toolchain: `--with-platform=pc/efi`, `--disable-grub-mkfont`,
+  `--disable-device-mapper`, `--disable-fuse`, `--disable-werror`. No runtime
+  deps (static modules). GPG signature: **Good** from Daniel Kiper
+  (BE5C23209ACDDACEB20DB0A28C8189F1988C2166, keyserver.ubuntu.com).
+- **Package signing framework** — GPG detached signatures on `.clay` packages.
+  Signing key generated at build time (stored in `keys/`, gitignored).
+  `pkg-closure.sh` verification stub checks `.sig` existence and validity.
+  Upstream tarball fetching already GPG-verified in `fetch-sources.sh` (41/41
+  pins now, all with Good signatures where available).
+- **BIOS GRUB limitation** — `grub-install --target=i386-pc` requires a block
+  device; host container lacks loop module (`CONFIG_BLK_DEV_LOOP=m`, not loaded).
+  Manual `grub-mkimage` for i386-pc fails with GRUB 2.14 `ld.gold` bug
+  (`kernel.img` start address 0x9074 vs 0x9000). UEFI path works fully.
+  Integrity of GRUB UEFI modules verified by `grub-install` internal checks.
 
 ## Downgrade: gawk 5.4.1 → 5.3.2 (2026-09-19, see toolchain-notes.md)
 

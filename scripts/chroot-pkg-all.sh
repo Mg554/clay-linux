@@ -392,6 +392,43 @@ file "$STAGE/clay-init/sbin/init" | grep -q "statically linked" \
 printf "clay-init|1.0|\n" >> "$BUILT"
 fi
 
+if want grub; then
+echo "== pkg: grub 2.14 (BIOS + UEFI dual-target) =="
+cd /build
+unpack grub-2.14.tar.xz
+cd grub-2.14
+
+# BIOS target (i386-pc)
+mkdir -p build-bios && cd build-bios
+../configure --prefix=/usr --with-platform=pc \
+    --disable-grub-mkfont --disable-gettext --disable-device-mapper \
+    --disable-fuse --disable-werror \
+    > configure-bios.log 2>&1
+make -j "$jobs" > make-bios.log 2>&1
+make install DESTDIR="$STAGE/grub" > install-bios.log 2>&1
+cd ..
+
+# UEFI target (x86_64-efi)
+mkdir -p build-efi && cd build-efi
+../configure --prefix=/usr --with-platform=efi \
+    --disable-grub-mkfont --disable-gettext --disable-device-mapper \
+    --disable-fuse --disable-werror \
+    > configure-efi.log 2>&1
+make -j "$jobs" > make-efi.log 2>&1
+make install DESTDIR="$STAGE/grub" > install-efi.log 2>&1
+cd ..
+
+# Verify both target module dirs exist
+[ -d "$STAGE/grub/usr/lib/grub/i386-pc" ] || { echo "FAIL: grub i386-pc modules missing" >&2; exit 1; }
+[ -d "$STAGE/grub/usr/lib/grub/x86_64-efi" ] || { echo "FAIL: grub x86_64-efi modules missing" >&2; exit 1; }
+[ -x "$STAGE/grub/usr/sbin/grub-install" ] || { echo "FAIL: grub-install missing" >&2; exit 1; }
+[ -x "$STAGE/grub/usr/sbin/grub-mkconfig" ] || { echo "FAIL: grub-mkconfig missing" >&2; exit 1; }
+
+# GRUB depends on freetype (optional, we disabled), but needs device-mapper
+# for some modules; we build without. Runtime deps: none (static modules)
+printf "grub|2.14|\n" >> "$BUILT"
+fi
+
 echo "== stages built =="
 cat "$BUILT"
 '

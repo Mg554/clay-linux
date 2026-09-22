@@ -125,12 +125,13 @@ mount -t sysfs    none /sys
 mount -t devtmpfs none /dev 2>/dev/null || true
 hostname clay
 echo "CLAY BOOT: \$(uname -r) — \$(uname -m)"
-# Installed-system path (mkunion.sh disk on virtio-blk): mount the real
-# root and move into it. switch_root re-parents /proc /sys /dev itself.
-# Without a disk (plain -kernel/-initrd boot test) fall through to the shell.
-if [ -e /dev/vda ]; then
+# Installed-system path (mkunion.sh GPT disk on virtio-blk): mount the real
+# root partition (/dev/vda2) and move into it. switch_root re-parents
+# /proc /sys /dev itself. Without a disk (plain -kernel/-initrd boot test)
+# fall through to the shell.
+if [ -e /dev/vda2 ]; then
     mkdir -p /newroot
-    if mount -t ext4 /dev/vda /newroot; then
+    if mount -t ext4 /dev/vda2 /newroot; then
         echo CLAY-ROOT-MOUNT-OK
         # Real-installed path: Phase 6 real init — clay-init (a static C
         # PID 1, packaged as clay-init, staged at /usr/sbin/init after the
