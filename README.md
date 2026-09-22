@@ -2,7 +2,7 @@
 
 Our confirmed goal is to build **CLAY**, our own from-scratch Linux distribution. This README is the project's **working guide for contributors and AI assistants**: it records project rules, a proposed roadmap, and verified achievements. **Keep it updated as the project evolves.** These project instructions do not override system instructions, tool permissions, or safety requirements.
 
-- Status: **Phase 4 complete: .clay packaging (31 pkgs), mkunion installer, installed disk boots in QEMU**
+- Status: **Phase 5 complete: CLAY v0.1.0 tagged — reproducible build verified from a clean checkout (`build-all.sh`, 19 steps, `verify-all.sh` 11/11)**
 - Started: 2026-09-17
 - Host platform: Fedora Linux 44 (Server), x86_64 — audit: `docs/host-audit.md`
 - Distribution name: **CLAY** (approved 2026-09-18)
@@ -89,7 +89,7 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 - [x] Networking inside the booted distro — `/etc/rc.boot` proto-init (brought up after `switch_root`): hostname, `lo`, DHCP via busybox `udhcpc` + lease handler writing `/etc/resolv.conf`; verified inside QEMU (virtio-net + slirp): `inet 10.0.2.15/8`, default route, and a live `nslookup example.com` A-record resolve
 - [x] User documentation (`docs/union-linux-handbook.md`) — what CLAY is, build-from-zero order, feature-by-feature test table, interactive QEMU recipes, daily workflow, troubleshooting map
 - [x] One-shot feature tester (`scripts/verify-all.sh`) — runs every per-phase verifier (cross toolchain, chroot smoke, native gcc, base pkgs, both QEMU boots, package closure, DHCP marker) → 11/11 PASS; each FAIL names its recovery command
-- [ ] Tag v0.1.0 release with reproducible build from clean checkout
+- [x] Tag v0.1.0 release with reproducible build from clean checkout — clean clone at `a73581a`, `scripts/build-all.sh` all 19 steps green, `verify-all.sh` 11/11 PASS, annotated tag `v0.1.0` created
 
 ---
 
@@ -109,7 +109,7 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 | 2026-09-18 | Cross **binutils 2.46.1** (pass 1) built via `scripts/build-binutils-pass1.sh`; `x86_64-clay-linux-gnu-ld/as/ar` verify in `toolchain/bin/` |
 | 2026-09-18 | **GMP 6.3.0 / MPFR 4.2.2 / MPC 1.4.1** static libs built into `toolchain/lib/` via `scripts/build-gmp-mpfr-mpc.sh` (resolved GCC-16/C23 configure incompatibility, see `docs/toolchain-notes.md`) |
 | 2026-09-18 | Cross **gcc 15.3.0 (pass 1)** built via `scripts/build-gcc-pass1.sh` — C only, `--without-headers`, verified emitting x86-64 ELF objects (2 build issues fixed + logged: pthread.h via `--disable-threads --with-newlib`; target runtimes via `--disable-lib{…}`) |
-| 2026-09-18 | **Linux 6.12.110 UAPI headers** installed into `toolchain/include/` via `scripts/build-linux-headers.sh` (`linux/version.h` = 396398) |
+| 2026-09-18 | **Linux 6.12.110 UAPI headers** installed into `toolchain/usr/include/` via `scripts/build-linux-headers.sh` (`linux/version.h` = 396398) |
 | 2026-09-18 | **glibc 2.44** cross-built and installed into the sysroot (`toolchain/usr/`) via `scripts/build-glibc.sh` — libc/libm/libpthread + crt objects + headers verified; installed with `install_root` only (2.44 forbids `prefix=` override, logged in `docs/toolchain-notes.md`)
 | 2026-09-18 | Cross **gcc 15.3.0 (pass 2)** built via `scripts/build-gcc-pass2.sh` — canonical cross compiler with `--with-sysroot`, `--enable-default-pie/ssp`; 3 pass-2 issues fixed + logged (multilib vs 64-bit-only glibc → `--disable-multilib`; `crti.o` → seed `$PREFIX/$tgt/lib` with glibc crt objects; `Scrt1.o` for default-PIE links) |
 | 2026-09-18 | **Toolchain verification passed** — `scripts/verify-hello.sh` cross-compiles hello-world (`scripts`-embedded source) with pass-2 gcc and **runs it on the host against CLAY's own glibc** (`CLAY-HELLO: pid … running against CLAY glibc`); **Phase 1 toolchain complete** |
@@ -120,3 +120,4 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 | 2026-09-20 | **Kernel + boot**: linux 6.12.110 + static busybox initramfs built in-chroot, **booted in QEMU to a working shell** (`CLAY-BOOT-SHELL-OK`) |
 | 2026-09-20 | **Moved to SSD**: project tree rsynced to `/mnt/WD/testproject` (441 GB), verified bit-identical (file list + hashes) with a fresh QEMU boot from the new location; old tree removed, session moved |
 | 2026-09-20 | **Phase 2 closeout**: 896-ELF contamination audit clean; `docs/toolchain-layout.md`; minimal base set native (util-linux, e2fsprogs, procps-ng, iproute2, vim; pins 37/37); **Phase 2 complete** |
+| 2026-09-22 | **CLAY v0.1.0 released** — reproducible from clean checkout: fresh clone + `scripts/build-all.sh` (19-step orchestrator) built the entire distro from zero, `verify-all.sh` 11/11 PASS; 3 rehearsal bugs fixed (`build-glibc.sh` legacy header path, `build-all.sh` step-args, low-RAM `CLAY_JOBS`); annotated tag `v0.1.0`; **Phase 5 complete** |
