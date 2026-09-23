@@ -57,12 +57,14 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 | nano | 9.2 | nano-9.2.tar.xz | 05ecb99247b782e8a5b3a25ed4101dd034b0236902f7449bc9795b717642f7e9 | https://ftp.gnu.org/gnu/nano/nano-9.2.tar.xz |
 | mandoc | 1.14.6 | mandoc-1.14.6.tar.gz | 8bf0d570f01e70a6e124884088870cbed7537f36328d512909eb10cd53179d9c | https://mandoc.bsd.lv/snapshots/mandoc-1.14.6.tar.gz |
 | manpages | 6.19 | man-pages-6.19.tar.xz | 88a7c42ad2e03d8b96dc72d95e451f2d875ff0f43103a8eb8ac8242133bdcb05 | https://www.kernel.org/pub/linux/docs/man-pages/man-pages-6.19.tar.xz |
+| libxcrypt | 4.5.2 | libxcrypt-4.5.2.tar.xz | 71513a31c01a428bccd5367a32fd95f115d6dac50fb5b60c779d5c7942aec071 | https://github.com/besser82/libxcrypt/releases/download/v4.5.2/libxcrypt-4.5.2.tar.xz |
+| shadow | 4.20.2 | shadow-4.20.2.tar.xz | b89f432b75ae55a2d852b446d0365484795fdf533ab97d550e325fa15594a224 | https://github.com/shadow-maint/shadow/releases/download/4.20.2/shadow-4.20.2.tar.xz |
 
-## Integrity notes (as verified 2026-09-18; fetch re-run 2026-09-22)
+## Integrity notes (as verified 2026-09-18; fetch re-runs 2026-09-22, 2026-09-23)
 
-- All **40** pin locks above were downloaded over HTTPS from their official
+- All **43** pin locks above were downloaded over HTTPS from their official
   upstreams and their SHA-256s match the pinned hashes above
-  (`scripts/fetch-sources.sh`: 40 verified, 0 failed).
+  (`scripts/fetch-sources.sh`: 43 verified, 0 failed).
 - GNU packages (binutils, gcc, gmp, mpfr, mpc, glibc, m4, bash, coreutils,
   diffutils, findutils, gawk, grep, gzip, make, patch, sed, tar): detached `.sig`
   verified with `gpg --verify` — **Good signatures** (release managers; keys from the
@@ -144,16 +146,44 @@ Integrity of the new pins:
   `--disable-device-mapper`, `--disable-fuse`, `--disable-werror`. No runtime
   deps (static modules). GPG signature: **Good** from Daniel Kiper
   (BE5C23209ACDDACEB20DB0A28C8189F1988C2166, keyserver.ubuntu.com).
-- **Package signing framework** — GPG detached signatures on `.clay` packages.
-  Signing key generated at build time (stored in `keys/`, gitignored).
-  `pkg-closure.sh` verification stub checks `.sig` existence and validity.
-  Upstream tarball fetching already GPG-verified in `fetch-sources.sh` (41/41
-  pins now, all with Good signatures where available).
+- **Package signing framework — status.** Upstream *tarball* signatures were
+  and are enforced by `fetch-sources.sh` (detached `.sig`/`.asc`, **Good**
+  keys). Package-level *`.clay`* signing was scoped in Phase 7 but is **not
+  yet implemented** as of Phase 8: `chroot-pkg-all.sh`/`mkpkg.sh` produce no
+  `.sig` files (none exist in `packages/`), `pkg-closure.sh` performs no
+  signature verification, and no keypair exists in the tree. It remains a
+  documented release-gate TODO — nothing in these docs implies enforcement.
 - **BIOS GRUB limitation** — `grub-install --target=i386-pc` requires a block
   device; host container lacks loop module (`CONFIG_BLK_DEV_LOOP=m`, not loaded).
   Manual `grub-mkimage` for i386-pc fails with GRUB 2.14 `ld.gold` bug
-  (`kernel.img` start address 0x9074 vs 0x9000). UEFI path works fully.
+  (`kernel.img` start address 0x9074 vs 0x9000). Since Phase 8 the failure is
+  **non-fatal** in `mkunion.sh` (WARN), because the ESP image is already
+  written and the pipeline still needs to emit the ESP `grub.cfg`.
   Integrity of GRUB UEFI modules verified by `grub-install` internal checks.
+
+## Phase 8 additions (2026-09-23)
+
+- **libxcrypt 4.5.2** — glibc 2.44 no longer ships libcrypt, so a separate
+  provider is required for `crypt()`/`crypt_r()` and `libcrypt.so.1` (shadow's
+  `login` links it). Sibling-package technique: shadow's want-block extracts
+  the libxcrypt `.clay` into a sysroot and builds with `CPPFLAGS`/`LDFLAGS`/
+  `LD_LIBRARY_PATH` pointing at it; the booted system resolves `libcrypt.so.1`
+  from the union. GPG signature: **Good** from Björn 'besser82' Esser
+  (678CE3FEE430311596DB8C16F52E98007594C21D, keyserver.ubuntu.com).
+- **shadow 4.20.2** — full user-account stack (login/su/passwd/useradd/
+  userdel/usermod/groupadd/vipw…). `--without-libpam` (CLAY authenticates
+  directly against `/etc/shadow`, no PAM), `--disable-logind` (no libsystemd),
+  `--with-libbsd=no` (uses shadow's bundled OpenBSD `readpassphrase.c`),
+  `--disable-nls`. GPG signature: **Good** from Alejandro Colomar
+  (4BB26DF6EF466E6956003022EB89995CC290C2A9, keyserver.ubuntu.com).
+- **Default password & salts.** root and the first non-root user `clay`
+  (uid/gid 1000, wheel) are seeded with deterministic SHA-512 hashes generated
+  by `openssl passwd -6 -salt <salt> clay`: salts `CLAYSALT` (root) and
+  `CLAYUSR1` (clay). Same salt + password + method reruns bit-identically, so
+  the seed is reproducible. `/etc/shadow` + `/etc/gshadow` are mode 600 and
+  root-owned in the image (the chroot userns build maps every staged file to
+  uid 0), so users cannot read them. **A fresh boot's passwords are both
+  `clay` — change them immediately with `passwd` / `passwd clay`.**
 
 ## Downgrade: gawk 5.4.1 → 5.3.2 (2026-09-19, see toolchain-notes.md)
 

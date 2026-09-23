@@ -89,6 +89,15 @@ init_static=0
 report "P6 real init (clay-init)" $(( initup >= 1 && init_static == 1 ? 0 : 1 )) \
     "$([ "$initup" -ge 1 ] && [ "$init_static" -eq 1 ] && echo 'CLAY-INIT-UP as PID 1; static /usr/sbin/init' || echo "no marker (log=$initup static=$init_static) — rerun clay-init pkg + mkunion")"
 
+# --- Phase 8: real user accounts (getty/login + installed workflows) -----------
+out=$(bash "$project_root/scripts/verify-login.sh" 2>&1); rc=$?
+report "P8 accounts login (verify-login)" $rc \
+    "$(printf '%s' "$out" | grep -oE '[0-9]+ passed[^;]*' | head -1)  [scripts/verify-login.sh]"
+
+out=$(bash "$project_root/scripts/verify-uefi.sh" 2>&1); rc=$?
+report "P8 UEFI GRUB self-boot (verify-uefi)" $rc \
+    "$(printf '%s' "$out" | grep -oE '[0-9]+ passed[^;]*' | head -1)  [scripts/verify-uefi.sh]"
+
 # --- verdict ----------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 if [ "$fail" -gt 0 ]; then

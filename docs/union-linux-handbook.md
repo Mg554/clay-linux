@@ -21,8 +21,9 @@ everything that's been achieved**. The *why* behind every command lives in
 | 4 | 34-package `.clay` repo, installer (`clay.img`), installed-disk boot | `chroot-pkg-all.sh`, `pkg-closure.sh`, `mkpkg.sh`, `mkunion.sh` |
 | 5 | Networking in the booted system (DHCP + DNS) via `rc.boot`; real user-facing tools (nano 9.2 editor, mandoc + man-pages man/apropos/whatis) | `init-etc.sh`, `chroot-build-kernel.sh`, `chroot-pkg-all.sh`, `mkunion.sh` |
 | 6 | Real init daemon (clay-init, static C PID 1): console, mounts, rc.boot as network script, console-shell respawn, orphan reaping, power off | `src/clay-init/init.c`, `chroot-pkg-all.sh`, `init-etc.sh`, `chroot-build-kernel.sh` |
-| 7 | GRUB 2.14 bootloader (BIOS + UEFI), GPT partitioning (ESP + root), package signing framework | `grub` package, `mkunion.sh`, `chroot-pkg-all.sh`, `pkg-closure.sh` |
-| 8+ | Planned: user accounts (getty/login), installed-system workflows | — |
+| 7 | GRUB 2.14 bootloader (UEFI on ESP; BIOS blocked: no loop device), GPT partitioning (ESP + root), fetch-side GPG verification | `grub` package, `mkunion.sh`, `chroot-pkg-all.sh`, `fetch-sources.sh` |
+| 8 | Real user accounts: shadow-utils + libxcrypt, password console login (agetty→/bin/login, no PAM), first non-root user, setuid passwd/su, UEFI GRUB self-boot | `shadow`/`libxcrypt` packages, `init-etc.sh`, `verify-login.sh`, `verify-uefi.sh` |
+| 9+ | Planned: package signing enforcement, installed-system administration workflows | — |
 
 Layout: `sources/` (fetched tarballs, gitignored) · `toolchain/` (retired
 cross-toolchain archive) · `rootfs/` (the working system tree, gitignored) ·
@@ -70,7 +71,7 @@ bash scripts/chroot-pass1-native.sh     # 13 CLAY builds CLAY (native binutils/g
 bash scripts/chroot-pass2-native.sh     # 14 native python/libs/glibc/tools/perl
 bash scripts/chroot-base-packages.sh    # 15 util-linux, e2fsprogs, procps, iproute2, vim
 bash scripts/chroot-build-kernel.sh     # 16 kernel + busybox initramfs (longest single build)
-bash scripts/chroot-pkg-all.sh          # 17 36 runtime packages -> packages/*.clay
+bash scripts/chroot-pkg-all.sh          # 17 38 runtime packages -> packages/*.clay
 bash scripts/mkunion.sh                 # 18 verified install -> build/phase2-native/clay.img
 bash scripts/verify-all.sh              # 19 every per-phase verifier + both QEMU boots
 ```
@@ -99,14 +100,16 @@ that produces the missing piece.
 | **P2** native compiler | `bash scripts/chroot-clay.sh /usr/bin/gcc -dumpmachine` | `x86_64-clay-linux-gnu` |
 | **P2** base packages | `ls rootfs/usr/bin/vim rootfs/usr/sbin/mke2fs` | both exist |
 | **P3** kernel + initramfs boot | `bash scripts/run-qemu.sh` | `PASS: CLAY booted … (CLAY-BOOT-SHELL-OK)` |
-| **P4** package closure | `bash scripts/pkg-closure.sh` | `PASS: dependency closure holds over 36 packages` |
+| **P4** package closure | `bash scripts/pkg-closure.sh` | `PASS: dependency closure holds over 38 packages` |
 | **P4** installer image | `bash scripts/mkunion.sh` | `PASS: disk image built` (per-file hashes verified) |
 | **P4** installed-disk boot | `bash scripts/run-qemu.sh --installed` | `PASS: … (CLAY-INSTALLED-ROOT-OK)` |
 | **P5** networking up | after the installed boot: `grep CLAY-NET-OK build/phase2-native/boot-serial.log` | `CLAY-NET-OK` |
 | **P5** real editor + man pages | after the installed boot: `nano --version`, `man ls`, `apropos gzip`, `whatis ls` at the guest console | `GNU nano, version 9.2`; `LS(1)` renders; indexed `whatis`/`apropos` hits |
 | **P6** real init (clay-init) | after the installed boot: `grep 'CLAY-INIT-UP' build/phase2-native/boot-serial.log`; `file build/phase2-native/inst-stage/usr/sbin/init` | `CLAY-INIT-UP`; `statically linked` ELF at `/usr/sbin/init` (the `verify-all.sh` 12th check) |
-| **P7** GRUB + GPT partitioning | `bash scripts/mkunion.sh`; `fdisk -l build/phase2-native/clay.img` | GPT with ESP (vda1, FAT32) + Root (vda2, ext4); UEFI boot files on ESP |
-| **P7** package signing | `bash scripts/pkg-closure.sh` (verifies GPG sigs on `.clay`) | GPG detached sigs on packages; `pkg-closure.sh` validates |
+| **P7** GRUB + GPT partitioning | `bash scripts/mkunion.sh`; `fdisk -l build/phase2-native/clay.img` | GPT with ESP (vda1, FAT32) + Root (vda2, ext4); UEFI boot files on ESP (`verify-uefi.sh` proves the image self-boots) |
+| **P7** upstream signature checks | `bash scripts/fetch-sources.sh` | 43/43 sha256-verified; GPG **Good** where upstream publishes sigs (`.clay` package signing: NOT implemented — documented TODO) |
+| **P8** account login (interactive) | `bash scripts/verify-login.sh` | 13 checks: root+clay password login at `clay login:`, `su - clay`, home fixup, shadow 0600, setuid passwd/su, respawn, poweroff |
+| **P8** UEFI GRUB self-boot | `bash scripts/verify-uefi.sh` | boots with OVMF firmware only (no `-kernel`): `GNU GRUB` menu → `CLAY INIT UP` → `clay login:` (SKIP if host lacks OVMF) |
 
 ### 4.3 Interactive — poke the running system
 
@@ -146,6 +149,23 @@ exit                        # leaves the console shell -> init respawns it
 kill -TERM 1                # classic shutdown signal -> powers the guest off
 ```
 
+And the console is now a real login (Phase 8) — no more free root shell:
+
+```sh
+clay login: root                # or: clay  (first non-root user, uid/gid 1000, wheel)
+Password: clay                  # documented DEFAULT password — change it NOW with `passwd`
+
+root@clay:~# id                 # uid=0(root)
+su - clay                       # user shell: uid=1000, groups 1000(clay),10(wheel)
+  clay@clay:~$ whoami           # clay
+  clay@clay:~$ ls -ln /etc/shadow   # -rw------- 1 0 0 … — users cannot read it
+  clay@clay:~$ exit             # back to root
+passwd                          # root: change the root password
+passwd clay                     # root: set clay's password
+useradd -m -G wheel alice       # policy tools present; login.defs defaults apply
+exit                            # logout -> agetty re-fork login -> "clay login:" again
+```
+
 Scripted variant (no human at the console): feed stdin to QEMU's serial line —
 see the probe block at the end of `docs/walkthroughs.md` Chapter 5).
 
@@ -158,7 +178,9 @@ file build/phase2-native/inst-stage/usr/sbin/init   # ELF … statically linked 
 fdisk -l build/phase2-native/clay.img   # GPT: vda1=ESP (FAT32), vda2=Root (ext4)
 tar -tf packages/coreutils-*.clay | head      # one .clay package = payload + .clay/manifest
 tar -xOf packages/coreutils-*.clay .clay/manifest | head   # name/version/deps + per-file sha256
-gpg --verify packages/clay-init-1.0-x86_64.clay.sig packages/clay-init-1.0-x86_64.clay 2>/dev/null || echo "sig file not present (signing framework ready)"
+mdir -i build/phase2-native/clay.img@@1M ::/EFI/BOOT  # ESP evidence: BOOTX64.EFI + grub.cfg + x86_64-efi/
+# .clay package signatures: NOT shipped yet — upstream tarball sigs ARE verified
+# by fetch-sources.sh (43/43; see docs/versions.md), package signing is a TODO.
 ```
 
 ## 5. Daily workflow

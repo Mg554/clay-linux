@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Phase 7/8 boot-verify: the disk image boots ITSELF via UEFI firmware + GRUB.
+#
+# No -kernel/-initrd: QEMU loads OVMF firmware, which probes the ESP of
+# clay.img, finds /EFI/BOOT/BOOTX64.EFI (grub-mkimage output from mkunion.sh),
+# reads the deterministic /EFI/BOOT/grub.cfg, auto-selects the "CLAY Linux"
+# entry after 5s, and boots (hd0,gpt1)/vmlinuz+initramfs -> root /dev/vda2 ->
+# clay-init -> agetty login:.
+#
+# The host container has no loop device, so grub-install (MBR boot code) is
+# unavailable — this is the UEFI path, which needs no device at all. When OVMF
+# firmware is absent, the check reports SKIP (not FAIL): some hosts lack it.
+#
+# Usage: bash scripts/verify-uefi.sh
+set -u
+export LC_ALL=C
+project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+native="$project_root/build/phase2-native"
+img="$native/clay.img"
+[[ -s "$img" ]] || { echo "SKIP verify-uefi: no $img (run mkunion.sh)" >&2; exit 0; }
+
+code=/usr/share/OVMF/OVMF_CODE.fd
+vars=/usr/share/OVMF/OVMF_VARS.fd
+[[ -f "$code" && -f "$vars" ]] || { echo "SKIP verify-uefi: OVMF firmware not found" >&2; exit 0; }
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp "$code" "$vars" "$work/"
+chmod 664 "$work"/*
+
+qemu=$(command -v qemu-system-x86_64) || { echo "SKIP verify-uefi: no qemu" >&2; exit 0; }
+accel=tcg; [[ -c /dev/kvm ]] && accel=kvm
+log="$work/uefi-serial.log"
+
+timeout 150 "$qemu" -m 512 -accel "$accel" -no-reboot \
+    -drive file="$work/OVMF_CODE.fd",if=pflash,format=raw,readonly=on \
+    -drive file="$work/OVMF_VARS.fd",if=pflash,format=raw \
+    -drive "format=raw,file=$img,if=virtio" \
+    -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+    -display none -serial "file:$log" -monitor none || true
+
+pass=0; fail=0
+grub=0; bootline=0; init=0; mark0=0; net=0; login=0
+grep -aq 'GNU GRUB  version' "$log"      && grub=1
+grep -aq "Booting .CLAY Linux" "$log"    && bootline=1
+[ "$grub"    -eq 1 ] && { printf 'PASS  %-30s %s\n' "UEFI GRUB menu" "GNU GRUB 2.14 banner on serial"; pass=$((pass+1)); } \
+                     || { printf 'FAIL  %-30s %s\n' "UEFI GRUB menu" "no GRUB banner"; fail=$((fail+1)); }
+[ "$bootline" -eq 1 ] && { printf 'PASS  %-30s %s\n' "UEFI auto-boot entry" "'CLAY Linux' selected+executed"; pass=$((pass+1)); } \
+                     || { printf 'FAIL  %-30s %s\n' "UEFI auto-boot entry" "no 'Booting' line"; fail=$((fail+1)); }
+grep -aq 'CLAY-INIT-UP' "$log"           && init=1
+grep -aq 'CLAY-INSTALLED-ROOT-OK' "$log" && mark0=1
+grep -aq 'CLAY-NET-OK' "$log"            && net=1
+grep -aq 'clay login:' "$log"            && login=1
+
+[ "$init"  -eq 1 ] && { printf 'PASS  %-30s %s\n' "clay-init as PID 1" "CLAY-INIT-UP"; pass=$((pass+1)); } \
+                  || { printf 'FAIL  %-30s %s\n' "clay-init as PID 1" "no CLAY-INIT-UP"; fail=$((fail+1)); }
+[ "$mark0" -eq 1 ] && { printf 'PASS  %-30s %s\n' "real root mounted" "CLAY-INSTALLED-ROOT-OK"; pass=$((pass+1)); } \
+                  || { printf 'FAIL  %-30s %s\n' "real root mounted" "no root marker"; fail=$((fail+1)); }
+[ "$net"   -eq 1 ] && { printf 'PASS  %-30s %s\n' "network up" "CLAY-NET-OK"; pass=$((pass+1)); } \
+                  || { printf 'FAIL  %-30s %s\n' "network up" "no CLAY-NET-OK"; fail=$((fail+1)); }
+[ "$login" -eq 1 ] && { printf 'PASS  %-30s %s\n' "login prompt" "agetty on ttyS0"; pass=$((pass+1)); } \
+                  || { printf 'FAIL  %-30s %s\n' "login prompt" "no 'clay login:'"; fail=$((fail+1)); }
+
+printf '\n%d passed, %d failed\n' "$pass" "$fail"
+exit $(( fail ? 1 : 0 ))

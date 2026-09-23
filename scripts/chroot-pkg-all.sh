@@ -27,7 +27,7 @@ pkg_dir="$project_root/packages"
 log="$native_dir/pkg-all.log"
 
 jobs=${CLAY_JOBS:-$(getconf _NPROCESSORS_ONLN)}; jobs=${jobs:-1}
-binds="--ro-bind $sources /sources --bind $native_dir /build --ro-bind $project_root/src /src"
+binds="--ro-bind $sources /sources --bind $native_dir /build --ro-bind $project_root/src /src --ro-bind $pkg_dir /packages"
 export CLAY_PKGS="$*"
 
 clay_run() {
@@ -72,8 +72,8 @@ want() {
 
 unpack() {
     case "$1" in
-        *.tar.bz2) rm -rf "${1%.tar.*}" && bzip2 -dc "/sources/$1" | tar -x ;;
-        *) rm -rf "${1%.tar.*}" && tar -xf "/sources/$1" ;;
+        *.tar.bz2) rm -rf "${1%.tar.*}" && bzip2 -dc "/sources/$1" | tar --no-same-owner -x ;;
+        *) rm -rf "${1%.tar.*}" && tar --no-same-owner -xf "/sources/$1" ;;
     esac
 }
 
@@ -427,6 +427,62 @@ cd ..
 # GRUB depends on freetype (optional, we disabled), but needs device-mapper
 # for some modules; we build without. Runtime deps: none (static modules)
 printf "grub|2.14|\n" >> "$BUILT"
+fi
+
+if want libxcrypt; then
+echo "== pkg: libxcrypt 4.5.2 (crypt(3) — glibc no longer ships libcrypt) =="
+cd /build
+unpack libxcrypt-4.5.2.tar.xz
+cd libxcrypt-4.5.2
+./configure --prefix=/usr --libdir=/usr/lib64 --disable-static --disable-werror \
+    > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+make install DESTDIR="$STAGE/libxcrypt" > install.log 2>&1
+[ -e "$STAGE/libxcrypt/usr/lib64/libcrypt.so.1" ] \
+    || { echo "FAIL: libxcrypt libcrypt.so.1 missing" >&2; exit 1; }
+printf "libxcrypt|4.5.2|glibc\n" >> "$BUILT"
+fi
+
+if want shadow; then
+echo "== pkg: shadow 4.20.2 (login/su/passwd/useradd — no PAM) =="
+cd /build
+unpack shadow-4.20.2.tar.xz
+cd shadow-4.20.2
+# CLAY has no PAM, so --without-libpam makes login/su authenticate directly
+# against /etc/shadow (libxcrypt crypt(3)). --disable-nls keeps the build
+# gettext-free; --disable-logind because CLAY has no libsystemd.
+# --with-libbsd=no: use the bundled OpenBSD readpassphrase() (lib/),
+# which is what compiles when libbsd is off - no external libbsd needed.
+# libxcrypt is a SIBLING .clay package (packages/libxcrypt-*.clay, bound as
+# /packages), not yet in the chroot rootfs — extract its payload into a
+# scratch sysroot and point the build/link/run paths at it. The booted
+# system resolves libcrypt.so.1 from the union (both packages land there).
+rm -rf /build/libxcrypt-sysroot
+mkdir -p /build/libxcrypt-sysroot
+tar --no-same-owner -xf /packages/libxcrypt-4.5.2-x86_64.clay \
+    -C /build/libxcrypt-sysroot --exclude=./.clay --exclude=.clay
+./configure --prefix=/usr --libdir=/usr/lib64 --sysconfdir=/etc \
+    --without-libpam --with-libcrypt --disable-nls --disable-logind \
+    --with-libbsd=no \
+    CPPFLAGS="-I/build/libxcrypt-sysroot/usr/include" \
+    LDFLAGS="-L/build/libxcrypt-sysroot/usr/lib64" \
+    > configure.log 2>&1
+LD_LIBRARY_PATH=/build/libxcrypt-sysroot/usr/lib64 \
+    make -j "$jobs" > make.log 2>&1
+LD_LIBRARY_PATH=/build/libxcrypt-sysroot/usr/lib64 \
+    make install DESTDIR="$STAGE/shadow" > install.log 2>&1
+rm -rf /build/libxcrypt-sysroot
+# login and su must be setuid root to switch users; the mode (4755) is
+# recorded in the .clay manifest and re-applied by mkunion.sh at install.
+# (mkpkg.sh keeps %m modes; tar -xpf as an unprivileged user strips setuid,
+#  so mkunion re-applies any 4xxx/2xxx mode from the manifest afterwards.)
+chmod 4755 "$STAGE/shadow/bin/login" 2>/dev/null || true
+chmod 4755 "$STAGE/shadow/bin/su" 2>/dev/null || true
+[ -x "$STAGE/shadow/bin/login" ] || { echo "FAIL: shadow login missing" >&2; exit 1; }
+[ -x "$STAGE/shadow/bin/su" ] || { echo "FAIL: shadow su missing" >&2; exit 1; }
+[ -x "$STAGE/shadow/usr/sbin/useradd" ] || [ -x "$STAGE/shadow/usr/bin/useradd" ] \
+    || { echo "FAIL: shadow useradd missing" >&2; exit 1; }
+printf "shadow|4.20.2|glibc,libxcrypt\n" >> "$BUILT"
 fi
 
 echo "== stages built =="

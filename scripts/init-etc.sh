@@ -14,8 +14,13 @@ tgt="x86_64-clay-linux-gnu"
 
 [[ -d "$rootfs/usr" ]] || { echo 'ERROR: run scripts/init-rootfs.sh first' >&2; exit 1; }
 
+# Phase 8: real accounts — root + the first non-root user "clay" (uid/
+# gid 1000, wheel). Passwords are in /etc/shadow (mode 600 below): both use the
+# documented default password "clay" (SHA-512, deterministic salts) — change
+# them with `passwd`. GECOS keeps the historical one-word pattern.
 cat > "$rootfs/etc/passwd" <<'EOF'
 root:x:0:0:root:/root:/bin/sh
+clay:x:1000:1000:clay:/home/clay:/bin/sh
 EOF
 
 cat > "$rootfs/etc/group" <<'EOF'
@@ -29,7 +34,7 @@ disk:x:6:
 lp:x:7:
 mem:x:8:
 kmem:x:9:
-wheel:x:10:
+wheel:x:10:clay
 cdrom:x:11:
 dialout:x:18:
 video:x:39:
@@ -37,8 +42,45 @@ audio:x:63:
 usb:x:43:
 utmp:x:22:
 users:x:100:
+clay:x:1000:
 nogroup:x:65534:
 EOF
+
+# /etc/shadow — the password database. Mode 600 and root-owned in the image
+# (mke2fs inside the chroot userns records everything as root), so the clay
+# user cannot read it; setuid login/passwd (euid 0) can. Deterministic SHA-512:
+# the same password ("clay") with a fixed per-user salt reproduces bit-for-bit.
+cat > "$rootfs/etc/shadow" <<'EOF'
+root:$6$CLAYSALT$H2IoN1axLnHEaLtUh6sIYDQPjx/P3YH.B5h4TUPvv1BvJPSG.Uys57iY6UNh4YfhSwxmV1G8LSTgBC1sBQkaM0:20719:0:99999:7:::
+clay:$6$CLAYUSR1$sQC49fruusLxHUDXD0wdw.NLayTvQFPEbNURsyL4Xv8.GiZtRLGUa3gFb2/rDXbS3jlw/caz8fKDxSes7b1nz0:20719:0:99999:7:::
+EOF
+chmod 600 "$rootfs/etc/shadow"
+
+# /etc/gshadow — group passwords/administrators (seeded `*` = locked; the
+# wheel entry carries clay). useradd/groupadd update this alongside /etc/group.
+cat > "$rootfs/etc/gshadow" <<'EOF'
+root:*::
+bin:*::
+daemon:*::
+sys:*::
+adm:*::
+tty:*::
+disk:*::
+lp:*::
+mem:*::
+kmem:*::
+wheel:*::clay
+cdrom:*::
+dialout:*::
+video:*::
+audio:*::
+usb:*::
+utmp:*::
+users:*::
+clay:*::
+nogroup:*::
+EOF
+chmod 600 "$rootfs/etc/gshadow"
 
 cat > "$rootfs/etc/nsswitch.conf" <<'EOF'
 passwd: files
@@ -89,6 +131,72 @@ cat > "$rootfs/etc/hostname" <<'EOF'
 clay
 EOF
 
+# --- Phase 8: shadow-utils configuration ---------------------------------------
+# login.defs — account policy for shadow (login/su/useradd/passwd...). Minimals
+# mirror the seeded shadow rows; CREATE_HOME + USERGROUPS_ENAB make useradd
+# give new users a home and a matching default group.
+cat > "$rootfs/etc/login.defs" <<'EOF'
+# CLAY login.defs (shadow 4.20.2) — accounts policy
+MAIL_DIR        /var/mail
+PASS_MAX_DAYS   99999
+PASS_MIN_DAYS   0
+PASS_WARN_AGE   7
+UID_MIN         1000
+UID_MAX         60000
+SYS_UID_MIN     201
+SYS_UID_MAX     999
+GID_MIN         1000
+GID_MAX         60000
+SYS_GID_MIN     201
+SYS_GID_MAX     999
+CREATE_HOME     yes
+USERGROUPS_ENAB yes
+ENCRYPT_METHOD  SHA512
+EOF
+
+# shells — the valid shells login(1) accepts for interactive users.
+cat > "$rootfs/etc/shells" <<'EOF'
+/bin/sh
+EOF
+
+# securetty — which ttys root may log in on. The QEMU serial console (ttyS0)
+# is the dev path in this phase; the built-in console + tty1 are conventional.
+cat > "$rootfs/etc/securetty" <<'EOF'
+console
+ttyS0
+tty1
+tty2
+tty3
+EOF
+
+# default/useradd — defaults when adding users (mirrors login.defs ranges).
+mkdir -p "$rootfs/etc/default"
+cat > "$rootfs/etc/default/useradd" <<'EOF'
+GROUP=100
+HOME=/home
+INACTIVE=-1
+EXPIRE=
+SHELL=/bin/sh
+SKEL=/etc/skel
+CREATE_MAIL_SPOOL=no
+EOF
+
+# issue — printed by agetty above the "login:" prompt.
+cat > "$rootfs/etc/issue" <<'EOF'
+CLAY Linux (Phase 8 accounts)
+EOF
+
+# --- first non-root user's home -------------------------------------------------
+# The image is built root-owned (mke2fs runs inside the chroot userns, where
+# every staged file is uid 0). /home/clay lands root-owned with mode 700; a
+# boot-time fixup in rc.boot re-assigns it to uid/gid 1000 (see rc.boot).
+mkdir -p "$rootfs/home/clay"
+cat > "$rootfs/home/clay/.profile" <<'EOF'
+# seeded default profile for the clay user
+export PS1='\u@\h:\w\$ '
+EOF
+chmod 700 "$rootfs/home/clay"
+
 # udhcpc lease handler (busybox): configures the interface + resolv.conf from
 # the DHCP lease. Called by udhcpc with: deconfig|bound|renew|nak.
 mkdir -p "$rootfs/etc/udhcpc"
@@ -128,6 +236,14 @@ cat > "$rootfs/etc/rc.boot" <<'EOF'
 # or legacy PID-1 fallback on images without /sbin/init).
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 echo CLAY-INSTALLED-ROOT-OK
+
+# Phase 8: the image ships root-owned (the chroot userns build maps every
+# staged file to uid 0). The system is real now, so give each named user
+# their home back, per the numeric ids in /etc/passwd (chown by number:
+# no NSS ordering dependency, and this runs as root before any login).
+awk -F: '$3 >= 1000 { print $1, $3, $4 }' /etc/passwd | while read -r u u1 g; do
+    [ -d "/home/$u" ] && chown -R "$u1:$g" "/home/$u"
+done
 
 # pseudo-filesystems for the real root: sanity mounts (clay-init already
 # mounted these; on the legacy PID-1 path they are needed). /dev via
@@ -169,12 +285,12 @@ ln -sfn /proc/mounts "$rootfs/etc/mtab"
 ok=1
 fail() { printf 'FAIL %s\n' "$1" >&2; ok=0; }
 
-for f in passwd group nsswitch.conf hosts fstab resolv.conf ld.so.conf profile \
+for f in passwd group shadow gshadow nsswitch.conf hosts fstab resolv.conf \
+         ld.so.conf profile login.defs shells securetty default/useradd issue \
          hostname rc.boot udhcpc/default.script mtab; do
-    # -e alone fails for dangling symlinks (mtab -> proc/mounts has no target
-    # until /proc is mounted inside the guest); accept the link itself too.
     [[ -e "$rootfs/etc/$f" || -L "$rootfs/etc/$f" ]] || fail "missing /etc/$f"
 done
+[[ -f "$rootfs/home/clay/.profile" ]] || fail "missing /home/clay/.profile"
 
 # Functional test: lookup root+nobody via CLAY's glibc NSS (proves passwd +
 # nsswitch.conf are parsed by the target libc, inside the bwrap rootfs).

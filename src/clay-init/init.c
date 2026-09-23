@@ -9,8 +9,9 @@
  *   - mount proc/sysfs/devtmpfs on the real root
  *   - set the hostname from /etc/hostname
  *   - run /etc/rc.boot (network bring-up) as a detached child
- *   - spawn a login-less console shell on ttyS0 with a controlling tty,
- *     and respawn it if it exits (getty behaviour)
+ *   - spawn agetty on ttyS0 (the console) — agetty execs /bin/login, so the
+ *     booted system has a real password-authenticated login (Phase 8); and
+ *     respawn agetty if it exits (getty behaviour)
  *   - reap every orphan (waitpid loop on SIGCHLD) so no zombies ever live
  *   - act on classic init signals: SIGTERM/SIGQUIT -> poweroff,
  *     SIGINT -> reboot (ctrl-alt-del style)
@@ -81,13 +82,16 @@ static void set_hostname(void)
         (void)sethostname(buf, strlen(buf));
 }
 
-/* Fork a detached login-less console shell backed by a controlling tty
- * (ttyS0 = the QEMU serial console). Returns the child pid. */
+/* Fork agetty on the console tty (ttyS0 = the QEMU serial console).
+ * agetty owns the tty, prints /etc/issue, and execs /bin/login, which
+ * authenticates against /etc/shadow and execs the user shell. When the
+ * login shell exits, agetty re-execs login; when agetty itself exits,
+ * init respawns it below. Returns the child pid. */
 static pid_t spawn_console(const char *tty) {
     pid_t p = fork();
     if (p != 0)
         return p;
-    /* child: own session so ^C/job control reach this shell */
+    /* child: own session so ^C/job control reach this console */
     (void)setsid();
     int fd = open(tty, O_RDWR);
     if (fd >= 0) {
@@ -100,8 +104,9 @@ static pid_t spawn_console(const char *tty) {
                 close(fd);
         }
     }
-    execl("/bin/sh", "sh", (char *)NULL);
-    printf("init: exec /bin/sh failed: %s\n", strerror(errno));
+    execl("/sbin/agetty", "agetty", "-L", "ttyS0", "115200", "vt100",
+          (char *)NULL);
+    printf("init: exec agetty failed: %s\n", strerror(errno));
     _exit(127);
 }
 
@@ -163,10 +168,10 @@ int main(void)
             int st;
             while (waitpid(-1, &st, WNOHANG) > 0)
                 (void)st; /* orphan/task reaped — PID 1's duty, no zombies */
-            /* console shell gone (exited, killed, reaped) -> respawn it */
+            /* console getty gone (exited, killed, reaped) -> respawn it */
             if (shell_pid > 0 && kill(shell_pid, 0) < 0 && errno == ESRCH) {
                 shell_pid = -1;
-                printf("CLAY-INIT-RESPAWN console shell exited\n");
+                printf("CLAY-INIT-RESPAWN console getty exited\n");
             }
         }
 
