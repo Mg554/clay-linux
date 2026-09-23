@@ -779,11 +779,45 @@ recovery commands per FAIL. The manuals: `docs/union-linux-handbook.md`
 
 ---
 
+### 5.13 Package signing enforcement + on-box package manager (Phase 9)
+
+- **Why package signing.** The Phase 7/8 docs were honest: upstream tarball GPG
+  verification was live (fetch-sources.sh), but `.clay` package signing was a
+  documented TODO — nothing enforced. Phase 9 makes it real: every package is
+  signed at build time with a project-owned GPG key, and the signature is
+  verified both at build (pkg-closure.sh) and on the running system
+  (clay-pkg verify/install). The trust chain is now complete:
+  source tarball GPG → build → package GPG → on-box install verify.
+- **The keypair.** A dedicated 4096-bit RSA key (`keys/`, gitignored) generated
+  once by `scripts/generate-signing-key.sh`. Public key exported to
+  `keys/clay-pkg-signing-key.asc` and installed into the image at
+  `/etc/clay/clay-pkg-signing-key.asc` by `mkunion.sh`. Private key never
+  leaves the build host.
+- **Signing at build (mkpkg.sh).** After creating the deterministic `.clay`
+  tarball, mkpkg.sh runs `gpg --detach-sign --armor` producing `<pkg>.sig`.
+  If no key is present (fresh checkout), it touches a placeholder `.sig` and
+  warns — but pkg-closure.sh will enforce signatures when the key exists.
+- **Enforcement at closure (pkg-closure.sh).** When the keyring exists, every
+  package's `.sig` is verified with `gpg --verify`. Missing or invalid
+  signatures = FAIL. 39/39 packages pass.
+- **On-box manager: clay-pkg.** A self-contained bash script
+  (`src/clay-pkg/clay-pkg.sh`, packaged as `clay-pkg-1.0.clay`). Installed to
+  `/usr/bin/clay-pkg`, state in `/var/lib/clay/installed/`. Commands:
+  `install` (verifies sig + deps), `remove`, `upgrade`, `list`, `info`,
+  `verify` (a .clay file), `verify-installed` (state integrity). Uses the
+  public key at `/etc/clay/clay-pkg-signing-key.asc` via a temporary keyring.
+  No runtime deps beyond bash + gpg + tar (all in base).
+- **Verified on-box.** `verify-signing.sh` boots the installed image and runs
+  `clay-pkg verify/list/info/verify-installed` — all pass. The system can now
+  install/upgrade packages from `.clay` files with full signature verification.
+
+---
+
 ## Chapter 6+ — Release — *to be written*
 
-Phase 8 (user accounts) is done; remaining release-gate work: `.clay` package
-signing enforcement, installed-system administration workflows (package
-management on the running system, upgrades), more hardened defaults.
+Phase 8 (user accounts) and Phase 9 (signing + clay-pkg) are done;
+remaining release-gate work: installed-system administration workflows
+(delta upgrades, repo sync), more hardened defaults.
 
 ---
 

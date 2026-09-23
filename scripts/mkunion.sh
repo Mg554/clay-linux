@@ -116,6 +116,19 @@ while read -r p; do
                 || true
         fi
     done < <(awk '/^files:$/{f=1;next} f' "$tmp/manifest")
+    
+    # --- clay-pkg installed state seeding (per package, during install) -----------
+    # Extract manifest metadata and file list for clay-pkg state tracking.
+    ver=$(awk -F': ' '/^version: /{print $2}' "$tmp/manifest")
+    arch=$(awk -F': ' '/^arch: /{print $2}' "$tmp/manifest")
+    deps=$(awk -F': ' '/^depends: /{print $2}' "$tmp/manifest")
+    mkdir -p "$stage/var/lib/clay/installed/$name"
+    awk '/^files:$/{f=1;next} f' "$tmp/manifest" > "$stage/var/lib/clay/installed/$name/files"
+    printf '%s\n' "$ver" > "$stage/var/lib/clay/installed/$name/version"
+    printf '%s\n' "$arch" > "$stage/var/lib/clay/installed/$name/arch"
+    printf '%s\n' "$deps" > "$stage/var/lib/clay/installed/$name/deps"
+    cp -f "$tmp/manifest" "$stage/var/lib/clay/installed/$name/manifest"
+
 done < "$tmp/order.txt"
 
 # --- essential non-package content -------------------------------------------------
@@ -128,6 +141,9 @@ for f in passwd group shadow nsswitch.conf hosts fstab resolv.conf ld.so.conf \
 done
 mkdir -p "$stage/etc/default"
 cp -f "$project_root/rootfs/etc/default/useradd" "$stage/etc/default/useradd"
+# clay-pkg public signing key (for on-box package verification)
+mkdir -p "$stage/etc/clay"
+cp -f "$project_root/keys/clay-pkg-signing-key.asc" "$stage/etc/clay/clay-pkg-signing-key.asc"
 mkdir -p "$stage/etc/udhcpc"
 cp -f "$project_root/rootfs/etc/udhcpc/default.script" "$stage/etc/udhcpc/default.script"
 

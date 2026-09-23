@@ -23,7 +23,8 @@ everything that's been achieved**. The *why* behind every command lives in
 | 6 | Real init daemon (clay-init, static C PID 1): console, mounts, rc.boot as network script, console-shell respawn, orphan reaping, power off | `src/clay-init/init.c`, `chroot-pkg-all.sh`, `init-etc.sh`, `chroot-build-kernel.sh` |
 | 7 | GRUB 2.14 bootloader (UEFI on ESP; BIOS blocked: no loop device), GPT partitioning (ESP + root), fetch-side GPG verification | `grub` package, `mkunion.sh`, `chroot-pkg-all.sh`, `fetch-sources.sh` |
 | 8 | Real user accounts: shadow-utils + libxcrypt, password console login (agetty→/bin/login, no PAM), first non-root user, setuid passwd/su, UEFI GRUB self-boot | `shadow`/`libxcrypt` packages, `init-etc.sh`, `verify-login.sh`, `verify-uefi.sh` |
-| 9+ | Planned: package signing enforcement, installed-system administration workflows | — |
+| 9 | Package signing enforcement + on-box package manager (clay-pkg): every .clay signed at build, pkg-closure enforces sigs, clay-pkg install/remove/upgrade/list/verify on the running system | `clay-pkg` package, `mkpkg.sh`, `pkg-closure.sh`, `verify-signing.sh` |
+| 10+ | Planned: installed-system administration workflows (delta upgrades, repo sync) | — |
 
 Layout: `sources/` (fetched tarballs, gitignored) · `toolchain/` (retired
 cross-toolchain archive) · `rootfs/` (the working system tree, gitignored) ·
@@ -100,7 +101,7 @@ that produces the missing piece.
 | **P2** native compiler | `bash scripts/chroot-clay.sh /usr/bin/gcc -dumpmachine` | `x86_64-clay-linux-gnu` |
 | **P2** base packages | `ls rootfs/usr/bin/vim rootfs/usr/sbin/mke2fs` | both exist |
 | **P3** kernel + initramfs boot | `bash scripts/run-qemu.sh` | `PASS: CLAY booted … (CLAY-BOOT-SHELL-OK)` |
-| **P4** package closure | `bash scripts/pkg-closure.sh` | `PASS: dependency closure holds over 38 packages` |
+| **P4** package closure | `bash scripts/pkg-closure.sh` | `PASS: dependency closure holds over 39 packages` |
 | **P4** installer image | `bash scripts/mkunion.sh` | `PASS: disk image built` (per-file hashes verified) |
 | **P4** installed-disk boot | `bash scripts/run-qemu.sh --installed` | `PASS: … (CLAY-INSTALLED-ROOT-OK)` |
 | **P5** networking up | after the installed boot: `grep CLAY-NET-OK build/phase2-native/boot-serial.log` | `CLAY-NET-OK` |
@@ -110,6 +111,8 @@ that produces the missing piece.
 | **P7** upstream signature checks | `bash scripts/fetch-sources.sh` | 43/43 sha256-verified; GPG **Good** where upstream publishes sigs (`.clay` package signing: NOT implemented — documented TODO) |
 | **P8** account login (interactive) | `bash scripts/verify-login.sh` | 13 checks: root+clay password login at `clay login:`, `su - clay`, home fixup, shadow 0600, setuid passwd/su, respawn, poweroff |
 | **P8** UEFI GRUB self-boot | `bash scripts/verify-uefi.sh` | boots with OVMF firmware only (no `-kernel`): `GNU GRUB` menu → `CLAY INIT UP` → `clay login:` (SKIP if host lacks OVMF) |
+| **P9** package signing enforcement | `bash scripts/pkg-closure.sh` | 39/39 .clay packages have .sig; GPG verify passes; enforcement active |
+| **P9** on-box package manager (clay-pkg) | `bash scripts/verify-signing.sh` | 8 checks: host sig existence + closure; booted clay-pkg verify/list/info/verify-installed all pass |
 
 ### 4.3 Interactive — poke the running system
 
@@ -166,6 +169,17 @@ useradd -m -G wheel alice       # policy tools present; login.defs defaults appl
 exit                            # logout -> agetty re-fork login -> "clay login:" again
 ```
 
+And the on-box package manager (Phase 9) — manage packages on the running system:
+
+```sh
+clay-pkg list                   # shows installed packages (name, version, arch)
+clay-pkg info clay-pkg          # details for a package
+clay-pkg verify /packages/clay-pkg-1.0-x86_64.clay  # verify a package signature
+clay-pkg verify-installed       # check installed package state integrity
+# clay-pkg install /packages/foo-1.0-x86_64.clay  # install new (verifies sig + deps)
+# clay-pkg upgrade /packages/foo-1.1-x86_64.clay  # upgrade (removes old, installs new)
+```
+
 Scripted variant (no human at the console): feed stdin to QEMU's serial line —
 see the probe block at the end of `docs/walkthroughs.md` Chapter 5).
 
@@ -179,8 +193,8 @@ fdisk -l build/phase2-native/clay.img   # GPT: vda1=ESP (FAT32), vda2=Root (ext4
 tar -tf packages/coreutils-*.clay | head      # one .clay package = payload + .clay/manifest
 tar -xOf packages/coreutils-*.clay .clay/manifest | head   # name/version/deps + per-file sha256
 mdir -i build/phase2-native/clay.img@@1M ::/EFI/BOOT  # ESP evidence: BOOTX64.EFI + grub.cfg + x86_64-efi/
-# .clay package signatures: NOT shipped yet — upstream tarball sigs ARE verified
-# by fetch-sources.sh (43/43; see docs/versions.md), package signing is a TODO.
+ls -la packages/*.sig | wc -l                 # 39 — every .clay has a .sig (Phase 9)
+bash scripts/pkg-closure.sh packages           # PASS: closure + ALL 39 signatures verified
 ```
 
 ## 5. Daily workflow

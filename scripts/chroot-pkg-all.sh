@@ -453,14 +453,12 @@ cd shadow-4.20.2
 # gettext-free; --disable-logind because CLAY has no libsystemd.
 # --with-libbsd=no: use the bundled OpenBSD readpassphrase() (lib/),
 # which is what compiles when libbsd is off - no external libbsd needed.
-# libxcrypt is a SIBLING .clay package (packages/libxcrypt-*.clay, bound as
-# /packages), not yet in the chroot rootfs — extract its payload into a
-# scratch sysroot and point the build/link/run paths at it. The booted
-# system resolves libcrypt.so.1 from the union (both packages land there).
+# libxcrypt was built earlier in this same driver run; use its stage directly
+# (installed to $STAGE/libxcrypt) instead of extracting from /packages/.
+# This works because both are built in the same chroot invocation.
 rm -rf /build/libxcrypt-sysroot
 mkdir -p /build/libxcrypt-sysroot
-tar --no-same-owner -xf /packages/libxcrypt-4.5.2-x86_64.clay \
-    -C /build/libxcrypt-sysroot --exclude=./.clay --exclude=.clay
+cp -a "$STAGE/libxcrypt/usr" "/build/libxcrypt-sysroot/"
 ./configure --prefix=/usr --libdir=/usr/lib64 --sysconfdir=/etc \
     --without-libpam --with-libcrypt --disable-nls --disable-logind \
     --with-libbsd=no \
@@ -483,6 +481,20 @@ chmod 4755 "$STAGE/shadow/bin/su" 2>/dev/null || true
 [ -x "$STAGE/shadow/usr/sbin/useradd" ] || [ -x "$STAGE/shadow/usr/bin/useradd" ] \
     || { echo "FAIL: shadow useradd missing" >&2; exit 1; }
 printf "shadow|4.20.2|glibc,libxcrypt\n" >> "$BUILT"
+fi
+
+if want clay-pkg; then
+echo "== pkg: clay-pkg (on-box package manager) =="
+cd /build
+# clay-pkg is an in-tree script; copy it to the stage
+rm -rf "$STAGE/clay-pkg"
+mkdir -p "$STAGE/clay-pkg/usr/bin"
+mkdir -p "$STAGE/clay-pkg/etc/clay"
+cp /src/clay-pkg/clay-pkg.sh "$STAGE/clay-pkg/usr/bin/clay-pkg"
+chmod 755 "$STAGE/clay-pkg/usr/bin/clay-pkg"
+# The public signing key will be installed by mkunion.sh from keys/
+# (it is a host-side file, not built in the chroot)
+printf "clay-pkg|1.0|\n" >> "$BUILT"
 fi
 
 echo "== stages built =="

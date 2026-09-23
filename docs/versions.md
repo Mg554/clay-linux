@@ -185,6 +185,21 @@ Integrity of the new pins:
   uid 0), so users cannot read them. **A fresh boot's passwords are both
   `clay` — change them immediately with `passwd` / `passwd clay`.**
 
+## Phase 9 additions (2026-09-24)
+
+- **clay-pkg 1.0** — on-box package manager (in-tree source at
+  `src/clay-pkg/clay-pkg.sh`). Installed to `/usr/bin/clay-pkg` with state in
+  `/var/lib/clay/installed/`. Commands: `install` (verifies sig + deps),
+  `remove`, `upgrade`, `list`, `info`, `verify`, `verify-installed`. No runtime
+  deps beyond bash + gpg + tar.
+- **Package signing enforcement** — every `.clay` package now has a detached
+  GPG signature (`.sig`) produced by `mkpkg.sh` using the project's 4096-bit
+  RSA keypair (generated at `keys/`, gitignored). `pkg-closure.sh` enforces
+  signature verification when the public key is present. Public key installed
+  to `/etc/clay/clay-pkg-signing-key.asc` for on-box verification by clay-pkg.
+  Result: 39/39 packages signed and verified — end-to-end trust chain from
+  source tarball GPG → build → package GPG → on-box install verify.
+
 ## Downgrade: gawk 5.4.1 → 5.3.2 (2026-09-19, see toolchain-notes.md)
 
 gawk 5.4.1 mis-compiles gcc 15.3.0's option tables: `opt-gather.awk` output

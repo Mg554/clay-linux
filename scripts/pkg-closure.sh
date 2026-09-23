@@ -4,6 +4,7 @@
 # For every package: read .clay/manifest from the tar, collect provides
 # (name) and requires (depends, comma-separated). Every requirement must be
 # satisfied by the set; every package file must be listed exactly once.
+# Also verifies GPG detached signatures (.sig) if a signing key exists.
 # Exits non-zero with a report otherwise.
 #
 # Usage: bash scripts/pkg-closure.sh <pkg-dir>
@@ -14,6 +15,11 @@ export LC_ALL=C
 pkg_dir="${1:?usage: pkg-closure.sh <pkg-dir>}"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+
+project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+keys_dir="$project_root/keys"
+have_key=false
+[[ -d "$keys_dir" && -f "$keys_dir/pubring.kbx" ]] && have_key=true
 
 provides=" "
 fail=0
@@ -47,6 +53,23 @@ for p in "${pkgs[@]}"; do
     if [[ "$n_tar" != "$n_man" ]]; then
         echo "FAIL closure: $base lists $n_man files but tar holds $n_tar payload entries" >&2
         fail=1
+    fi
+    # Verify GPG signature if key exists
+    sig="${p}.sig"
+    if [[ "$have_key" == true ]]; then
+        if [[ -f "$sig" ]]; then
+            if ! gpg --homedir "$keys_dir" --verify "$sig" "$p" >/dev/null 2>&1; then
+                echo "FAIL closure: $base signature verification FAILED" >&2
+                fail=1
+            else
+                echo "SIG  OK $base"
+            fi
+        else
+            echo "FAIL closure: $base missing .sig file (signing is enforced)" >&2
+            fail=1
+        fi
+    else
+        echo "WARN closure: $base no signing key; skipping signature check" >&2
     fi
     printf 'PKG %-12s %-10s deps:[%s] files:%s\n' "$name" "$ver" "$deps" "$n_man"
 done

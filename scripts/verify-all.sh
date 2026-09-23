@@ -98,6 +98,11 @@ out=$(bash "$project_root/scripts/verify-uefi.sh" 2>&1); rc=$?
 report "P8 UEFI GRUB self-boot (verify-uefi)" $rc \
     "$(printf '%s' "$out" | grep -oE '[0-9]+ passed[^;]*' | head -1)  [scripts/verify-uefi.sh]"
 
+# --- Phase 9: package signing enforcement + on-box package mgmt (clay-pkg) ----
+out=$(bash "$project_root/scripts/verify-signing.sh" 2>&1); rc=$?
+report "P9 signing + clay-pkg (verify-signing)" $rc \
+    "$(printf '%s' "$out" | grep -oE '[0-9]+ passed[^;]*' | head -1)  [scripts/verify-signing.sh]"
+
 # --- verdict ----------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 if [ "$fail" -gt 0 ]; then
