@@ -201,6 +201,20 @@ Integrity of the new pins:
   Result: 39/39 packages signed and verified — end-to-end trust chain from
   source tarball GPG → build → package GPG → on-box install verify.
 
+## Phase 11 additions (2026-09-24)
+
+- **go 1.22.5** — the Go **binary** distribution (`go1.22.5.linux-amd64.tar.gz`,
+  a `linux-amd64` toolchain bundle, not a source tarball). Extracted into the
+  stage as `/usr/lib/go-1.22` with `/usr/bin/go` + `/usr/bin/gofmt` symlinks.
+  SHA-256 pinned from go.dev (`904b924d…`); no GPG signature (Go publishes
+  checksums only, via the download page). Packed as `go|1.22.5|glibc`.
+- **clay-repo-server 1.0** — package repository HTTP server (in-tree Go source
+  at `src/clay-repo-server/`). Static binary built `CGO_ENABLED=0` (no libc
+  runtime deps); Gorilla mux/handlers + httpsnoop are `go mod vendor`ed so the
+  chroot build needs no network. Installed to `/usr/bin/clay-repo-server`; ships
+  a systemd unit (unused — clay-init is PID 1, unit kept as a reference config).
+  Manifest deps: `go` (build-time tool; the binary itself is static).
+
 ## Phase 10 additions (2026-09-24)
 
 - **clay-pkg 1.1** — remote repository operations:
