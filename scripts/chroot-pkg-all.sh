@@ -238,7 +238,7 @@ cd /build
 unpack go1.22.5.linux-amd64.tar.gz
 # Go binary distribution - just copy to stage
 rm -rf "$STAGE/go"
-mkdir -p "$STAGE/go/usr"
+mkdir -p "$STAGE/go/usr/lib"
 cp -a go "$STAGE/go/usr/lib/go-1.22"
 # Create symlinks in /usr/bin
 mkdir -p "$STAGE/go/usr/bin"
