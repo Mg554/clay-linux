@@ -203,6 +203,19 @@ Integrity of the new pins:
 
 ## Phase 11 additions (2026-09-24)
 
+- **Full hardened rebuild (part 2, complete)** — all 41 runtime packages
+  rebuilt via `scripts/chroot-pkg-all.sh` with the hardened flag set
+  (`-std=gnu17/gnu++17 -O2 -fstack-protector-strong -fstack-clash-protection
+  -fcf-protection=full -D_FORTIFY_SOURCE=3 -fPIC`, full RELRO/bind-now,
+  noexecstack; PIE from `--enable-default-pie`). Special build rules that
+  must NOT carry the hardened flags (each canary-verified in-chroot):
+  - toolchain (binutils+gcc) and glibc build plain, as before (glibc's
+    hardening comes from its own configure switches
+    `--enable-stack-protector=strong --enable-bind-now` + CET auto-detect);
+  - grub 2.14 builds with its own flags (BIOS `i386-pc` target is `-m32`
+    freestanding code — `-fcf-protection=full` is rejected by cc1 for that
+    target, and grub sets `-fno-stack-protector`/`-fno-PIE` itself).
+  Delivered: 41 `.clay` + 41 `.sig` in `packages/`, closure verified.
 - **go 1.22.5** — the Go **binary** distribution (`go1.22.5.linux-amd64.tar.gz`,
   a `linux-amd64` toolchain bundle, not a source tarball). Extracted into the
   stage as `/usr/lib/go-1.22` with `/usr/bin/go` + `/usr/bin/gofmt` symlinks.
