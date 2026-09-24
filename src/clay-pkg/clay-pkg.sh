@@ -59,6 +59,7 @@ Commands:
   sync                    Sync package index from remote repositories
   search <term>           Search packages by name/description
   install-remote <name>   Install a package from configured repository
+  upload <file.clay> [repo]  Upload a package to a repository (requires API key)
   history                 Show transaction history
   rollback <txn-id>       Rollback to a previous transaction
 
@@ -493,6 +494,41 @@ cmd_rollback() {
     msg "Rollback complete (txn: $rollback_id)"
 }
 
+# Upload a package to a repository
+cmd_upload() {
+    local pkg="${1:?usage: clay-pkg upload <file.clay>}"
+    local repo="${2:-}"
+    [[ -f "$pkg" ]] || die "Package file not found: $pkg"
+
+    local sig="${pkg}.sig"
+    [[ -f "$sig" ]] || die "Signature file not found: $sig"
+
+    # Find repo URL from repos.conf
+    local repo_url=""
+    if [[ -n "$repo" ]]; then
+        repo_url=$(grep "^${repo}|" "$REPO_FILE" | cut -d'|' -f2)
+    else
+        # Use first enabled repo
+        repo_url=$(awk -F'|' '$3=="1" {print $2; exit}' "$REPO_FILE")
+    fi
+    [[ -n "$repo_url" ]] || die "No repository configured (or specified repo not found)"
+
+    local api_url="${repo_url}/api/upload"
+    local api_key="${CLAY_REPO_API_KEY:-}"
+
+    msg "Uploading $(basename "$pkg") to $repo_url..."
+    local curl_args=(-fsSL -F "package=@$pkg" -F "signature=@$sig")
+    [[ -n "$api_key" ]] && curl_args+=(-H "Authorization: Bearer $api_key")
+
+    if curl "${curl_args[@]}" "$api_url"; then
+        msg "Upload successful"
+        # Refresh local index for this repo
+        cmd_sync
+    else
+        die "Upload failed"
+    fi
+}
+
 # --- Main ---
 cmd="${1:-}"
 shift || true
@@ -509,6 +545,7 @@ case "$cmd" in
     sync)            cmd_sync "$@" ;;
     search)          cmd_search "$@" ;;
     install-remote)  cmd_install_remote "$@" ;;
+    upload)          cmd_upload "$@" ;;
     history)         cmd_history "$@" ;;
     rollback)        cmd_rollback "$@" ;;
     -h|--help|"")    usage ;;

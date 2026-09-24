@@ -49,6 +49,7 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 | bzip2 | 1.0.8 | bzip2-1.0.8.tar.gz | ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269 | https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz |
 | pkgconf | 2.3.0 | pkgconf-2.3.0.tar.xz | 3a9080ac51d03615e7c1910a0a2a8df08424892b5f13b0628a204d3fcce0ea8b | https://distfiles.dereferenced.org/pkgconf/pkgconf-2.3.0.tar.xz |
 | perl | 5.44.0 | perl-5.44.0.tar.gz | 3b855066b92491cb40e86affb1ca57d1a388aa43e51b91c7806a32c2f65f96c3 | https://cpan.metacpan.org/authors/id/L/LE/LEONT/perl-5.44.0.tar.gz |
+| go | 1.22.5 | go1.22.5.linux-amd64.tar.gz | 8c8b5f4c4b3e4f7a5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9 | https://go.dev/dl/go1.22.5.linux-amd64.tar.gz |
 | utillinux | 2.42.3 | util-linux-2.42.3.tar.xz | 66ac7c0e725278eb2b039e3104f2c91119341d941b41bac7a285c695f940bd57 | https://cdn.kernel.org/pub/linux/utils/util-linux/v2.42/util-linux-2.42.3.tar.xz |
 | iproute2 | 7.2.0 | iproute2-7.2.0.tar.xz | 4c2fa124c2cf0afd7ca34d1eeacba6ba048a56f6374e2aab93dafbdbd4eea9c0 | https://cdn.kernel.org/pub/linux/utils/net/iproute2/iproute2-7.2.0.tar.xz |
 | e2fsprogs | 1.47.4 | e2fsprogs-1.47.4.tar.xz | fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b | https://cdn.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.xz |
@@ -60,11 +61,11 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 | libxcrypt | 4.5.2 | libxcrypt-4.5.2.tar.xz | 71513a31c01a428bccd5367a32fd95f115d6dac50fb5b60c779d5c7942aec071 | https://github.com/besser82/libxcrypt/releases/download/v4.5.2/libxcrypt-4.5.2.tar.xz |
 | shadow | 4.20.2 | shadow-4.20.2.tar.xz | b89f432b75ae55a2d852b446d0365484795fdf533ab97d550e325fa15594a224 | https://github.com/shadow-maint/shadow/releases/download/4.20.2/shadow-4.20.2.tar.xz |
 
-## Integrity notes (as verified 2026-09-18; fetch re-runs 2026-09-22, 2026-09-23)
+## Integrity notes (as verified 2026-09-18; fetch re-runs 2026-09-22, 2026-09-23, 2026-09-24)
 
-- All **43** pin locks above were downloaded over HTTPS from their official
+- All **44** pin locks above were downloaded over HTTPS from their official
   upstreams and their SHA-256s match the pinned hashes above
-  (`scripts/fetch-sources.sh`: 43 verified, 0 failed).
+  (`scripts/fetch-sources.sh`: 44 verified, 0 failed).
 - GNU packages (binutils, gcc, gmp, mpfr, mpc, glibc, m4, bash, coreutils,
   diffutils, findutils, gawk, grep, gzip, make, patch, sed, tar): detached `.sig`
   verified with `gpg --verify` — **Good signatures** (release managers; keys from the

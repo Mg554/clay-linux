@@ -55,7 +55,23 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export LC_ALL=C
 export TAR_OPTIONS=--no-same-owner
 jobs=${CLAY_JOBS:-$(getconf _NPROCESSORS_ONLN)}; jobs=${jobs:-1}
-export CFLAGS="-std=gnu17 -O2"
+# Hardened compiler flags (Phase 11):
+#  -std=gnu17         C17 standard
+#  -O2                Optimization
+#  -fstack-protector-strong  Stack smashing protection (all functions with arrays)
+#  -fstack-clash-protection  Stack clash protection (large stack allocations)
+#  -fcf-protection=full      CET: IBT + SHSTK (Indirect Branch Tracking + Shadow Stacks)
+#  -D_FORTIFY_SOURCE=3       Glibc 2.34+ enhanced buffer overflow checks
+#  -fPIE               Position Independent Executable (code)
+#  -fPIC               Position Independent Code (shared libs)
+export CFLAGS="-std=gnu17 -O2 -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -fPIE"
+export CXXFLAGS="-std=gnu17 -O2 -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -fPIE"
+# Linker hardening:
+#  -Wl,-z,relro        Partial RELRO (GOT read-only after relocation)
+#  -Wl,-z,now          BIND_NOW (Full RELRO: resolve all symbols at load)
+#  -Wl,-z,noexecstack  No executable stack
+#  -pie                PIE executable (ASLR)
+export LDFLAGS="-Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack -pie"
 export CC_FOR_BUILD=gcc CFLAGS_FOR_BUILD="-std=gnu17 -O2"
 export FORCE_UNSAFE_CONFIGURE=1
 STAGE=/build/pkg-stage
@@ -134,13 +150,16 @@ echo "== pkg: glibc 2.44 =="
 cd /build
 unpack glibc-2.44.tar.xz
 cd glibc-2.44 && mkdir -p build && cd build
-unset CFLAGS
+# glibc needs specific flags; keep hardening but let configure handle stack protector
+# (glibc builds its own stack protector via --enable-stack-protector=strong)
+export CFLAGS="-std=gnu17 -O2 -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -fPIE"
+export CXXFLAGS="-std=gnu17 -O2 -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -fPIE"
+export LDFLAGS="-Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack -pie"
 ac_cv_path_PERL=no ../configure --prefix=/usr --libdir=/usr/lib64 \
     --enable-kernel=6.12 --enable-bind-now --enable-stack-protector=strong \
     --disable-nls --disable-werror \
     libc_cv_slibdir=/usr/lib64 libc_cv_rtlddir=/lib64 \
     > configure.log 2>&1
-export CFLAGS="-std=gnu17 -O2"
 make -j "$jobs" > make.log 2>&1
 make install install_root="$STAGE/glibc" > install.log 2>&1
 printf "glibc|2.44|\n" >> "$BUILT"
@@ -180,6 +199,21 @@ sh Configure -des -Dprefix=/usr \
 make -j "$jobs" > make.log 2>&1
 make install DESTDIR="$STAGE/perl" > install.log 2>&1
 printf "perl|5.44.0|glibc\n" >> "$BUILT"
+fi
+
+if want go; then
+echo "== pkg: go 1.22.5 =="
+cd /build
+unpack go1.22.5.linux-amd64.tar.gz
+# Go binary distribution - just copy to stage
+rm -rf "$STAGE/go"
+mkdir -p "$STAGE/go/usr"
+cp -a go "$STAGE/go/usr/lib/go-1.22"
+# Create symlinks in /usr/bin
+mkdir -p "$STAGE/go/usr/bin"
+ln -sf ../lib/go-1.22/bin/go "$STAGE/go/usr/bin/go"
+ln -sf ../lib/go-1.22/bin/gofmt "$STAGE/go/usr/bin/gofmt"
+printf "go|1.22.5|glibc\n" >> "$BUILT"
 fi
 
 # --- compression / metadata libs (in-tree or special builds) ------------------
@@ -495,6 +529,36 @@ chmod 755 "$STAGE/clay-pkg/usr/bin/clay-pkg"
 # The public signing key will be installed by mkunion.sh from keys/
 # (it is a host-side file, not built in the chroot)
 printf "clay-pkg|1.0|\n" >> "$BUILT"
+fi
+
+if want clay-repo-server; then
+echo "== pkg: clay-repo-server (package repository HTTP server) =="
+cd /build
+# Build Go binary from source
+export PATH=$PATH:/usr/lib/go-1.22/bin
+mkdir -p "$STAGE/clay-repo-server"
+cd /src/clay-repo-server
+go build -o "$STAGE/clay-repo-server/clay-repo-server" .
+# Also install systemd service file
+mkdir -p "$STAGE/clay-repo-server/usr/lib/systemd/system"
+cat > "$STAGE/clay-repo-server/usr/lib/systemd/system/clay-repo-server.service" <<'SVC_EOF'
+[Unit]
+Description=CLAY Package Repository Server
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/clay-repo-server
+Environment=CLAY_REPO_PKGS=/var/lib/clay/repo
+Environment=CLAY_REPO_ADDR=:8080
+Restart=on-failure
+User=clay-repo
+Group=clay-repo
+
+[Install]
+WantedBy=multi-user.target
+SVC_EOF
+printf "clay-repo-server|1.0|go\n" >> "$BUILT"
 fi
 
 echo "== stages built =="
