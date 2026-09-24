@@ -538,11 +538,14 @@ fi
 if want clay-repo-server; then
 echo "== pkg: clay-repo-server (package repository HTTP server) =="
 cd /build
-# Build Go binary from source
-export PATH=$PATH:/usr/lib/go-1.22/bin
+# Build Go binary from source. Go itself was staged earlier in THIS driver
+# run (go -> $STAGE/go), not installed in the live rootfs — point PATH at
+# the staged binary and give go a writable cache dir (bwrap /tmp is tmpfs).
+export PATH=$PATH:$STAGE/go/usr/lib/go-1.22/bin
 mkdir -p "$STAGE/clay-repo-server"
 cd /src/clay-repo-server
-go build -o "$STAGE/clay-repo-server/clay-repo-server" .
+GOCACHE=/tmp/go-cache GOPATH=/tmp/go-path CGO_ENABLED=0 \
+    go build -o "$STAGE/clay-repo-server/clay-repo-server" .
 # Also install systemd service file
 mkdir -p "$STAGE/clay-repo-server/usr/lib/systemd/system"
 cat > "$STAGE/clay-repo-server/usr/lib/systemd/system/clay-repo-server.service" <<'SVC_EOF'
