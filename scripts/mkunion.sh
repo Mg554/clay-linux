@@ -144,6 +144,8 @@ cp -f "$project_root/rootfs/etc/default/useradd" "$stage/etc/default/useradd"
 # clay-pkg public signing key (for on-box package verification)
 mkdir -p "$stage/etc/clay"
 cp -f "$project_root/keys/clay-pkg-signing-key.asc" "$stage/etc/clay/clay-pkg-signing-key.asc"
+# clay-pkg repository configuration
+cp -f "$project_root/rootfs/etc/clay/repos.conf" "$stage/etc/clay/repos.conf"
 mkdir -p "$stage/etc/udhcpc"
 cp -f "$project_root/rootfs/etc/udhcpc/default.script" "$stage/etc/udhcpc/default.script"
 

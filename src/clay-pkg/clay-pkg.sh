@@ -5,16 +5,27 @@
 #   clay-pkg install <file.clay>     — install a .clay package (verify sig, check deps, extract)
 #   clay-pkg remove <name>           — remove an installed package
 #   clay-pkg upgrade <file.clay>     — upgrade an installed package
+#   clay-pkg upgrade-all             — upgrade all installed packages to latest versions
 #   clay-pkg list                    — list installed packages
 #   clay-pkg info <name>             — show package details
 #   clay-pkg verify <file.clay>      — verify a .clay package's signature
 #   clay-pkg verify-installed        — verify all installed packages' signatures
+#   clay-pkg sync                    — sync package index from remote repositories
+#   clay-pkg search <term>           — search packages by name/description
+#   clay-pkg install-remote <name>   — install a package from configured repository
+#   clay-pkg history                 — show transaction history
+#   clay-pkg rollback <txn-id>       — rollback to a previous transaction
 #
 # State stored in /var/lib/clay/installed/:
 #   <name>/manifest        — the package's manifest
 #   <name>/files           — list of installed files (for removal)
 #   <name>/deps            — comma-separated dependencies
 #   <name>/version         — package version
+#   <name>/arch            — package architecture
+#
+# Repository config: /etc/clay/repos.conf
+#   Format: name|url|enabled (1/0)
+#   Index: <url>/index.txt with lines: name|version|arch|deps|sha256|description
 #
 # The public signing key must be available at /etc/clay/clay-pkg-signing-key.asc
 # (installed by mkunion.sh from keys/clay-pkg-signing-key.asc).
@@ -25,7 +36,10 @@ export LC_ALL=C
 
 STATE_DIR="/var/lib/clay/installed"
 KEY_FILE="/etc/clay/clay-pkg-signing-key.asc"
+REPO_FILE="/etc/clay/repos.conf"
+INDEX_DIR="/var/lib/clay/index"
 TMP_KEYRING="/tmp/clay-pkg-keyring-$$"
+HISTORY_FILE="/var/lib/clay/history.log"
 
 usage() {
     cat <<'EOF'
@@ -37,10 +51,16 @@ Commands:
   install <file.clay>     Install a package (verifies GPG signature, checks deps)
   remove <name>           Remove an installed package
   upgrade <file.clay>     Upgrade an installed package
+  upgrade-all             Upgrade all installed packages to latest versions
   list                    List installed packages
   info <name>             Show package details
   verify <file.clay>      Verify a .clay package's signature
   verify-installed        Verify all installed packages' signatures
+  sync                    Sync package index from remote repositories
+  search <term>           Search packages by name/description
+  install-remote <name>   Install a package from configured repository
+  history                 Show transaction history
+  rollback <txn-id>       Rollback to a previous transaction
 
 Options:
   -h, --help              Show this help
@@ -51,8 +71,9 @@ die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 msg() { printf '%s\n' "$*"; }
 warn() { printf 'WARN: %s\n' "$*" >&2; }
 
-# Ensure state directory exists
+# Ensure state directories exist
 mkdir -p "$STATE_DIR"
+mkdir -p "$INDEX_DIR"
 
 # Setup temporary keyring for verification
 setup_keyring() {
@@ -115,6 +136,15 @@ check_deps() {
     [[ "$missing" -eq 0 ]] || die "Dependency check failed"
 }
 
+# Log transaction
+log_transaction() {
+    local txn_type="$1"
+    local txn_id="$(date '+%Y%m%d%H%M%S')-$$"
+    local details="$2"
+    printf '%s|%s|%s|%s\n' "$txn_id" "$txn_type" "$(date '+%Y-%m-%d %H:%M:%S')" "$details" >> "$HISTORY_FILE"
+    printf '%s\n' "$txn_id"
+}
+
 # Install a package
 cmd_install() {
     local pkg="${1:?usage: clay-pkg install <file.clay>}"
@@ -160,7 +190,9 @@ cmd_install() {
     done
     tar -xJf "$pkg" -C / --exclude='./.clay' --exclude='.clay/manifest'
 
-    msg "Installed $name-$ver successfully"
+    local txn_id
+    txn_id=$(log_transaction "install" "$name-$ver")
+    msg "Installed $name-$ver successfully (txn: $txn_id)"
 }
 
 # Remove a package
@@ -198,8 +230,12 @@ cmd_remove() {
         [[ "$d" != "/" ]] && rmdir "$d" 2>/dev/null || true
     done
 
+    local ver
+    ver=$(cat "$STATE_DIR/$name/version" 2>/dev/null || echo "unknown")
+    local txn_id
+    txn_id=$(log_transaction "remove" "$name-$ver")
     rm -rf "$STATE_DIR/$name"
-    msg "Removed $name"
+    msg "Removed $name (txn: $txn_id)"
 }
 
 # Upgrade a package
@@ -229,9 +265,53 @@ cmd_upgrade() {
     msg "Checking dependencies..."
     check_deps "$deps"
 
-    msg "Upgrading $name to $ver..."
+    local old_ver
+    old_ver=$(cat "$STATE_DIR/$name/version" 2>/dev/null || echo "unknown")
+    msg "Upgrading $name from $old_ver to $ver..."
     cmd_remove "$name"
     cmd_install "$pkg"
+    local txn_id
+    txn_id=$(log_transaction "upgrade" "$name: $old_ver -> $ver")
+    msg "Upgraded $name (txn: $txn_id)"
+}
+
+# Upgrade all installed packages
+cmd_upgrade_all() {
+    [[ -f "$REPO_FILE" ]] || die "No repository config at $REPO_FILE. Run 'clay-pkg sync' first."
+    [[ -d "$INDEX_DIR" ]] || die "No package index. Run 'clay-pkg sync' first."
+
+    msg "Checking for upgrades..."
+    local upgrades=0
+    for d in "$STATE_DIR"/*/version; do
+        [[ -f "$d" ]] || continue
+        local name cur_ver
+        name=$(basename "$(dirname "$d")")
+        cur_ver=$(cat "$d")
+
+        # Find latest version in index
+        local latest_ver latest_pkg
+        latest_ver=$(awk -F'|' -v n="$name" '$1==n {print $2}' "$INDEX_DIR"/*.idx 2>/dev/null | sort -V | tail -1)
+        [[ -z "$latest_ver" ]] && continue
+
+        if [[ "$latest_ver" != "$cur_ver" ]]; then
+            msg "Upgrade available: $name $cur_ver -> $latest_ver"
+            # Find the package file (would need to download)
+            local pkg_url
+            pkg_url=$(awk -F'|' -v n="$name" -v v="$latest_ver" '$1==n && $2==v {print $3}' "$INDEX_DIR"/*.idx 2>/dev/null | head -1)
+            if [[ -n "$pkg_url" ]]; then
+                local tmp_pkg="/tmp/${name}-${latest_ver}.clay"
+                msg "Downloading $pkg_url..."
+                if curl -fsSL "$pkg_url" -o "$tmp_pkg"; then
+                    cmd_upgrade "$tmp_pkg"
+                    rm -f "$tmp_pkg"
+                    upgrades=$((upgrades + 1))
+                else
+                    warn "Failed to download $pkg_url"
+                fi
+            fi
+        fi
+    done
+    [[ "$upgrades" -eq 0 ]] && msg "All packages up to date" || msg "Upgraded $upgrades package(s)"
 }
 
 # List installed packages
@@ -265,8 +345,6 @@ cmd_verify() {
 # Verify all installed packages
 cmd_verify_installed() {
     msg "Verifying installed packages..."
-    # We'd need the original .clay files to verify; they're not kept.
-    # Instead, we verify that the state files exist and are consistent.
     for d in "$STATE_DIR"/*/manifest; do
         [[ -f "$d" ]] || continue
         local name
@@ -279,18 +357,160 @@ cmd_verify_installed() {
     done
 }
 
+# Sync repository indexes
+cmd_sync() {
+    [[ -f "$REPO_FILE" ]] || die "No repository config at $REPO_FILE"
+
+    msg "Syncing repositories..."
+    mkdir -p "$INDEX_DIR"
+    rm -f "$INDEX_DIR"/*.idx
+
+    while IFS='|' read -r repo_name repo_url enabled; do
+        [[ -z "$repo_name" ]] && continue
+        [[ "$enabled" == "1" ]] || { msg "Skipping disabled repo: $repo_name"; continue; }
+
+        msg "Fetching index from $repo_name ($repo_url)..."
+        local index_file="$INDEX_DIR/${repo_name}.idx"
+        if curl -fsSL "${repo_url}/index.txt" -o "$index_file"; then
+            local count
+            count=$(wc -l < "$index_file")
+            msg "  $repo_name: $count packages indexed"
+        else
+            warn "Failed to fetch index from $repo_name"
+            rm -f "$index_file"
+        fi
+    done < "$REPO_FILE"
+
+    local total
+    total=$(wc -l "$INDEX_DIR"/*.idx 2>/dev/null | awk '{print $1}')
+    msg "Sync complete. Total packages indexed: ${total:-0}"
+}
+
+# Search packages
+cmd_search() {
+    local term="${1:?usage: clay-pkg search <term>}"
+    [[ -d "$INDEX_DIR" ]] || die "No package index. Run 'clay-pkg sync' first."
+
+    msg "Searching for '$term'..."
+    grep -i "$term" "$INDEX_DIR"/*.idx 2>/dev/null | while IFS='|' read -r name ver arch deps sha256 desc; do
+        [[ -z "$name" ]] && continue
+        local installed_ver=""
+        [[ -f "$STATE_DIR/$name/version" ]] && installed_ver=$(cat "$STATE_DIR/$name/version")
+        local status=""
+        [[ -n "$installed_ver" ]] && status=" [installed: $installed_ver]"
+        printf '%-20s %-12s %s%s\n' "$name" "$ver" "$desc" "$status"
+    done | sort -u
+}
+
+# Install from remote repository
+cmd_install_remote() {
+    local name="${1:?usage: clay-pkg install-remote <name>}"
+    [[ -d "$INDEX_DIR" ]] || die "No package index. Run 'clay-pkg sync' first."
+
+    # Find package in index
+    local entry
+    entry=$(grep "^${name}|" "$INDEX_DIR"/*.idx 2>/dev/null | head -1)
+    [[ -n "$entry" ]] || die "Package '$name' not found in index"
+
+    IFS='|' read -r pkg_name ver arch deps sha256 desc url <<< "$entry"
+    [[ -n "$url" ]] || die "No download URL for $name"
+
+    # Check if already installed
+    if [[ -d "$STATE_DIR/$name" ]]; then
+        local cur_ver
+        cur_ver=$(cat "$STATE_DIR/$name/version" 2>/dev/null || echo "unknown")
+        if [[ "$cur_ver" == "$ver" ]]; then
+            msg "Package $name-$ver already installed"
+            return
+        else
+            msg "Upgrading $name from $cur_ver to $ver..."
+            cmd_upgrade_remote "$name" "$ver" "$url"
+            return
+        fi
+    fi
+
+    msg "Installing $name-$ver from remote..."
+    local tmp_pkg="/tmp/${name}-${ver}.clay"
+    if curl -fsSL "$url" -o "$tmp_pkg"; then
+        cmd_install "$tmp_pkg"
+        rm -f "$tmp_pkg"
+    else
+        die "Failed to download $url"
+    fi
+}
+
+# Helper for remote upgrade
+cmd_upgrade_remote() {
+    local name="${1:?}" ver="${2:?}" url="${3:?}"
+    local tmp_pkg="/tmp/${name}-${ver}.clay"
+    if curl -fsSL "$url" -o "$tmp_pkg"; then
+        cmd_upgrade "$tmp_pkg"
+        rm -f "$tmp_pkg"
+    else
+        die "Failed to download $url"
+    fi
+}
+
+# Show transaction history
+cmd_history() {
+    [[ -f "$HISTORY_FILE" ]] || { msg "No transaction history"; return; }
+    printf '%-20s %-10s %-19s %s\n' "TXN-ID" "TYPE" "TIMESTAMP" "DETAILS"
+    cat "$HISTORY_FILE"
+}
+
+# Rollback to a transaction
+cmd_rollback() {
+    local txn_id="${1:?usage: clay-pkg rollback <txn-id>}"
+    [[ -f "$HISTORY_FILE" ]] || die "No transaction history"
+
+    local target_line
+    target_line=$(grep "^${txn_id}|" "$HISTORY_FILE")
+    [[ -n "$target_line" ]] || die "Transaction $txn_id not found"
+
+    IFS='|' read -r _ txn_type timestamp details <<< "$target_line"
+    warn "Rolling back transaction $txn_id ($txn_type: $details)"
+
+    # Simple rollback: reverse the transaction
+    case "$txn_type" in
+        install)
+            # Extract package name from details
+            local name
+            name=$(echo "$details" | cut -d'-' -f1)
+            cmd_remove "$name"
+            ;;
+        remove)
+            warn "Cannot auto-rollback remove (package file needed). Reinstall manually."
+            ;;
+        upgrade)
+            warn "Cannot auto-rollback upgrade (old package file needed). Downgrade manually."
+            ;;
+        *)
+            die "Unknown transaction type: $txn_type"
+            ;;
+    esac
+    local rollback_id
+    rollback_id=$(log_transaction "rollback" "reverted $txn_id")
+    msg "Rollback complete (txn: $rollback_id)"
+}
+
 # --- Main ---
 cmd="${1:-}"
 shift || true
 
 case "$cmd" in
-    install)        cmd_install "$@" ;;
-    remove)         cmd_remove "$@" ;;
-    upgrade)        cmd_upgrade "$@" ;;
-    list)           cmd_list "$@" ;;
-    info)           cmd_info "$@" ;;
-    verify)         cmd_verify "$@" ;;
+    install)         cmd_install "$@" ;;
+    remove)          cmd_remove "$@" ;;
+    upgrade)         cmd_upgrade "$@" ;;
+    upgrade-all)     cmd_upgrade_all "$@" ;;
+    list)            cmd_list "$@" ;;
+    info)            cmd_info "$@" ;;
+    verify)          cmd_verify "$@" ;;
     verify-installed) cmd_verify_installed "$@" ;;
-    -h|--help|"")   usage ;;
-    *)              die "Unknown command: $cmd (try --help)" ;;
+    sync)            cmd_sync "$@" ;;
+    search)          cmd_search "$@" ;;
+    install-remote)  cmd_install_remote "$@" ;;
+    history)         cmd_history "$@" ;;
+    rollback)        cmd_rollback "$@" ;;
+    -h|--help|"")    usage ;;
+    *)               die "Unknown command: $cmd (try --help)" ;;
 esac

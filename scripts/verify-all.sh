@@ -103,6 +103,11 @@ out=$(bash "$project_root/scripts/verify-signing.sh" 2>&1); rc=$?
 report "P9 signing + clay-pkg (verify-signing)" $rc \
     "$(printf '%s' "$out" | grep -oE '[0-9]+ passed[^;]*' | head -1)  [scripts/verify-signing.sh]"
 
+# --- Phase 10: installed-system workflows (clay-pkg remote) ----------------
+out=$(bash "$project_root/scripts/verify-phase10.sh" 2>&1); rc=$?
+report "P10 installed workflows (verify-phase10)" $rc \
+    "$(printf '%s' "$out" | grep -oE '[0-9]+ passed[^;]*' | head -1)  [scripts/verify-phase10.sh]"
+
 # --- verdict ----------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 if [ "$fail" -gt 0 ]; then
