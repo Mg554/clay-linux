@@ -61,22 +61,28 @@ export LC_ALL=C
 export TAR_OPTIONS=--no-same-owner
 jobs=${CLAY_JOBS:-$(getconf _NPROCESSORS_ONLN)}; jobs=${jobs:-1}
 # Hardened compiler flags (Phase 11):
-#  -std=gnu17         C17 standard
+#  -std=gnu17/gnu++17   C17 / C++17 standard (C++ option must be a C++
+#                        standard — a C-only -std=gnu17 in CXXFLAGS breaks
+#                        every -Werror C++ build, e.g. gcc's libitm)
 #  -O2                Optimization
 #  -fstack-protector-strong  Stack smashing protection (all functions with arrays)
 #  -fstack-clash-protection  Stack clash protection (large stack allocations)
 #  -fcf-protection=full      CET: IBT + SHSTK (Indirect Branch Tracking + Shadow Stacks)
 #  -D_FORTIFY_SOURCE=3       Glibc 2.34+ enhanced buffer overflow checks
-#  -fPIE               Position Independent Executable (code)
-#  -fPIC               Position Independent Code (shared libs)
-export CFLAGS="-std=gnu17 -O2 -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -fPIE"
-export CXXFLAGS="-std=gnu17 -O2 -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -fPIE"
+#  -fPIC               Position Independent Code — required by every .so
+#                      (shared libs); also fine for executables
+export CFLAGS="-std=gnu17 -O2 -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -fPIC"
+export CXXFLAGS="-std=gnu++17 -O2 -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -fPIC"
 # Linker hardening:
 #  -Wl,-z,relro        Partial RELRO (GOT read-only after relocation)
 #  -Wl,-z,now          BIND_NOW (Full RELRO: resolve all symbols at load)
 #  -Wl,-z,noexecstack  No executable stack
-#  -pie                PIE executable (ASLR)
-export LDFLAGS="-Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack -pie"
+# NO -pie / -fPIE here on purpose:
+#  * -pie in LDFLAGS breaks every -shared link (ld pulls in Scrt1.o and
+#    demands main) — glibc/perl/python/zlib/libxcrypt/elfutils all build .so
+#  * PIE still holds: gcc 15.3.0 is configured --enable-default-pie, so every
+#    executable link is PIE by default (verified with readelf inside the chroot)
+export LDFLAGS="-Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack"
 export CC_FOR_BUILD=gcc CFLAGS_FOR_BUILD="-std=gnu17 -O2"
 export FORCE_UNSAFE_CONFIGURE=1
 STAGE=/build/pkg-stage
@@ -117,15 +123,18 @@ auto() {
 }
 # --- toolchain (native pass-1 flags) ---------------------------------------
 # The hardened flags exported above apply to the RUNTIME packages below.
-# The gcc toolchain itself is built with the plain native flags: GCC builds
-# its host tools (gcov, cc1, ...) as -fno-PIE objects, so forcing -pie (and
-# -fPIE/-fcf-protection) on the link breaks the relocations. The compiler is
-# configured --enable-default-pie --enable-default-ssp so the BINARIES IT
-# PRODUCES are hardened; the shipped compiler binaries need not be PIE.
+# binutils/gcc are built with the plain native flags, matching the pass-1
+# native toolchain that produced them:
+#  * GCC builds its host tools (gcov, cc1, ...) as -fno-PIE objects — forcing
+#    -pie/-fPIE on them breaks relocations.
+#  * GCC's target libs (libitm, ...) compile C++ with -Werror, so CFLAGS must
+#    not leak a C-only option like -std=gnu17 into CXXFLAGS.
+#  * LDFLAGS must stay empty: a -pie/-Wl,-z,now link of a .so would fail.
+# The gcc package itself is configured --enable-default-pie
+# --enable-default-ssp, so the binaries it PRODUCES are hardened by default.
 save_cflags=$CFLAGS; save_cxxflags=$CXXFLAGS; save_ldflags=$LDFLAGS
 export CFLAGS="-std=gnu17 -O2"
-export CXXFLAGS="-std=gnu17 -O2"
-export LDFLAGS=""
+unset CXXFLAGS LDFLAGS
 if want binutils; then
 echo "== pkg: binutils 2.46.1 =="
 cd /build
@@ -166,20 +175,24 @@ echo "== pkg: glibc 2.44 =="
 cd /build
 unpack glibc-2.44.tar.xz
 cd glibc-2.44 && mkdir -p build && cd build
-# glibc needs specific flags; keep hardening but let configure handle stack protector
-# (glibc builds its own stack protector via --enable-stack-protector=strong)
-export CFLAGS="-std=gnu17 -O2 -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -fPIE"
-export CXXFLAGS="-std=gnu17 -O2 -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -fPIE"
-export LDFLAGS="-Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack -pie"
+# glibc must build with ITS OWN flags: external CFLAGS (esp. -D_FORTIFY_SOURCE
+# and -fPIC/-pie on its .so links) break libc's self-hosted build. Hardening
+# comes from glibc's configure switches instead: --enable-stack-protector=strong
+# (SSP on libc itself) + --enable-bind-now (full RELRO) + CET auto-detect
+# (-fcf-protection passes through to the crt/libc objects it compiles).
+unset CFLAGS CXXFLAGS LDFLAGS
 ac_cv_path_PERL=no ../configure --prefix=/usr --libdir=/usr/lib64 \
     --enable-kernel=6.12 --enable-bind-now --enable-stack-protector=strong \
     --disable-nls --disable-werror \
     libc_cv_slibdir=/usr/lib64 libc_cv_rtlddir=/lib64 \
     > configure.log 2>&1
+export CFLAGS="-std=gnu17 -O2"
 make -j "$jobs" > make.log 2>&1
 make install install_root="$STAGE/glibc" > install.log 2>&1
 printf "glibc|2.44|\n" >> "$BUILT"
 fi
+# restore the hardened flags for the runtime packages below (glibc ran unset)
+export CFLAGS="$save_cflags" CXXFLAGS="$save_cxxflags" LDFLAGS="$save_ldflags"
 
 # --- interpreters ------------------------------------------------------------
 if want python; then
