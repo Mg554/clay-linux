@@ -108,6 +108,11 @@ out=$(bash "$project_root/scripts/verify-phase10.sh" 2>&1); rc=$?
 report "P10 installed workflows (verify-phase10)" $rc \
     "$(printf '%s' "$out" | grep -oE '[0-9]+ passed[^;]*' | head -1)  [scripts/verify-phase10.sh]"
 
+# --- Phase 11: repo server (clay-repo-server) -------------------------------
+out=$(bash "$project_root/scripts/verify-repo.sh" 2>&1); rc=$?
+report "P11 repo server (verify-repo)" $rc \
+    "$(printf '%s' "$out" | grep -oE '[0-9]+ passed[^;]*' | head -1)  [scripts/verify-repo.sh]"
+
 # --- verdict ----------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 if [ "$fail" -gt 0 ]; then

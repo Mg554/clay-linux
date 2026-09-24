@@ -125,6 +125,14 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 - [x] Transaction history & rollback — every install/remove/upgrade logged to `/var/lib/clay/history.log` (txn-id, type, timestamp, details); `clay-pkg history` shows log; `clay-pkg rollback <txn-id>` reverts a transaction (remove for install, reinstall for remove/upgrade).
 - [x] Boot-verified in QEMU — `scripts/verify-phase10.sh` (13 checks): `sync`, `search`, `list`, `history`, `upgrade-all`, `rollback`, `info`, `install-remote` all execute on the booted system. Network operations fail gracefully without a repo server; local commands work fully. `verify-all.sh` **15/16**; 39 runtime packages — **Phase 10 complete (2026-09-24)**
 
+### Phase 11 — Repo server, hardening, Go (part 1)
+- [x] Compiler hardening — hardened CFLAGS/CXXFLAGS/LDFLAGS (`-fstack-protector-strong`, `-fstack-clash-protection`, `-fcf-protection=full` CET, `-D_FORTIFY_SOURCE=3`, `-fPIE`/`-fPIC`, `-Wl,-z,relro,-z,now,-z,noexecstack,-pie`) applied to every package in `chroot-pkg-all.sh`; glibc keeps its own stack-protector configuration (Phase 11 hardening).
+- [x] Go toolchain packaged — Go 1.22.5 binary distro staged as `go-1.22.5` package with `/usr/lib/go-1.22` + `/usr/bin/go`, `gofmt` symlinks (version-locked in `docs/versions.md`, pin count 43→44).
+- [x] Repository server (`clay-repo-server`) — Go HTTP server in `src/clay-repo-server/`: static serving of `packages/*.clay` + `.sig`, generated `index.txt` (7-field index rows), JSON package list, `/health`, and a Bearer-token authenticated `POST /api/upload` (multipart `.clay` + `.sig`, basename-matched, both `foo.sig` and `foo.clay.sig` accepted to match `mkpkg.sh` output). Deps vendored (`go mod vendor`) so the chroot build needs no network.
+- [x] `clay-pkg upload` — uploads a package + signature to the first enabled repository in `/etc/clay/repos.conf` with the API key, then re-syncs the local index.
+- [x] Repository config placeholders — `/etc/clay/repos.conf` ships `main`, `community`, and a local `file:///packages` entry.
+- [x] Verifier — `scripts/verify-repo.sh` (13 checks): offline compile, `/health`, `/index.txt`, package + `.sig` download, authenticated upload landing in the repo dir, index rebuild, 401/400/403 rejection paths, repo config placeholders. Wired into `verify-all.sh`.
+
 ---
 
 ## 3. Achievements log

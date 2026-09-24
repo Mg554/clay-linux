@@ -134,7 +134,7 @@ func (s *Server) getIndex() []PackageInfo {
 	return s.index
 }
 
-func (s *Server) writeIndexTxt(w http.ResponseWriter) {
+func (s *Server) writeIndexTxt(w http.ResponseWriter, r *http.Request) {
 	pkgs := s.getIndex()
 	w.Header().Set("Content-Type", "text/plain")
 	for _, p := range pkgs {
@@ -197,6 +197,12 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 
 	basePkg := strings.TrimSuffix(header.Filename, ".clay")
 	baseSig := strings.TrimSuffix(sigHeader.Filename, ".sig")
+	// mkpkg.sh signs foo.clay -> foo.clay.sig, while the upload API also
+	// accepts the shorthand foo.sig. Normalize the signature base so both
+	// naming conventions are accepted.
+	if strings.HasSuffix(baseSig, ".clay") {
+		baseSig = strings.TrimSuffix(baseSig, ".clay")
+	}
 	if basePkg != baseSig {
 		http.Error(w, "Package and signature basename mismatch", http.StatusBadRequest)
 		return
