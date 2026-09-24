@@ -73,7 +73,7 @@ bash scripts/chroot-pass1-native.sh     # 13 CLAY builds CLAY (native binutils/g
 bash scripts/chroot-pass2-native.sh     # 14 native python/libs/glibc/tools/perl
 bash scripts/chroot-base-packages.sh    # 15 util-linux, e2fsprogs, procps, iproute2, vim
 bash scripts/chroot-build-kernel.sh     # 16 kernel + busybox initramfs (longest single build)
-bash scripts/chroot-pkg-all.sh          # 17 38 runtime packages -> packages/*.clay
+bash scripts/chroot-pkg-all.sh          # 17 41 runtime packages -> packages/*.clay
 bash scripts/mkunion.sh                 # 18 verified install -> build/phase2-native/clay.img
 bash scripts/verify-all.sh              # 19 every per-phase verifier + both QEMU boots
 ```
