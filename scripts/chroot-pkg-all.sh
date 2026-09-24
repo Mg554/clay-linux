@@ -459,6 +459,14 @@ fi
 
 if want grub; then
 echo "== pkg: grub 2.14 (BIOS + UEFI dual-target) =="
+# grub must build with ITS OWN flags (like gcc/glibc): its BIOS target
+# compiles freestanding i386 (-m32) code where the hardened flags are not
+# applicable — -fcf-protection=full is rejected outright by cc1 for -m32,
+# and SSP/FORTIFY/PIC don't belong in bootloader modules either. grub's
+# configure sets -fno-stack-protector -fno-PIE for its kernel/module code;
+# the exported hardened flags appended afterward override those.
+save_cflags=$CFLAGS; save_cxxflags=$CXXFLAGS; save_ldflags=$LDFLAGS
+unset CFLAGS CXXFLAGS LDFLAGS
 cd /build
 unpack grub-2.14.tar.xz
 cd grub-2.14
@@ -482,6 +490,8 @@ mkdir -p build-efi && cd build-efi
 make -j "$jobs" > make-efi.log 2>&1
 make install DESTDIR="$STAGE/grub" > install-efi.log 2>&1
 cd ..
+# restore the hardened flags for the runtime packages below (grub ran unset)
+export CFLAGS="$save_cflags" CXXFLAGS="$save_cxxflags" LDFLAGS="$save_ldflags"
 
 # Verify both target module dirs exist
 [ -d "$STAGE/grub/usr/lib/grub/i386-pc" ] || { echo "FAIL: grub i386-pc modules missing" >&2; exit 1; }
