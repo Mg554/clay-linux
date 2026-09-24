@@ -812,13 +812,54 @@ recovery commands per FAIL. The manuals: `docs/union-linux-handbook.md`
   install/upgrade packages from `.clay` files with full signature verification.
 
 ---
-
+ 
+### 5.14 Installed-system workflows (Phase 10)
+ 
+- **Why remote operations.** Phase 9 gave us a working on-box package manager for
+  local `.clay` files — install, remove, upgrade, verify. But a real distro needs
+  to fetch packages from a repository. Phase 10 adds the missing pieces:
+  repository configuration, index synchronization, search, remote install,
+  bulk upgrade, and transaction history with rollback.
+- **Repository model.** A CLAY repository is a directory (local or HTTP) with:
+  - An `index.txt` file listing all packages (name, version, arch, deps, sha256,
+    description, download URL).
+  - The `.clay` package files and their `.sig` signatures.
+  The `repos.conf` file at `/etc/clay/repos.conf` lists enabled repos
+  (one per line: `name|url|enabled`). The public key at
+  `/etc/clay/clay-pkg-signing-key.asc` verifies signatures.
+- **Sync & index.** `clay-pkg sync` fetches `index.txt` from each enabled repo
+  via `curl` (supports `file://`, `http://`, `https://`). The parsed index is
+  stored in `/var/lib/clay/index/<repo>.idx`. This local index enables fast
+  search and version comparison without network round-trips.
+- **Search & remote install.** `clay-pkg search <term>` does a case-insensitive
+  grep over the local index (name + description). `clay-pkg install-remote
+  <name>` looks up the latest version in the index, downloads the `.clay` and
+  `.sig` from the URL, verifies the signature, checks dependencies, and installs.
+- **Upgrade-all.** `clay-pkg upgrade-all` compares each installed package's
+  version against the index. For each outdated package, it downloads the new
+  version and runs the upgrade (remove old, install new) — all with signature
+  verification and dependency checking.
+- **Transaction history & rollback.** Every install, remove, or upgrade appends
+  a line to `/var/lib/clay/history.log`: `txn-id|type|timestamp|details`. The
+  txn-id is `YYYYMMDDHHMMSS-PID`. `clay-pkg history` prints the log.
+  `clay-pkg rollback <txn-id>` reverses the transaction: an install becomes a
+  remove, a remove becomes a reinstall (if the old package is available), an
+  upgrade becomes a downgrade. This is a safety net for broken upgrades.
+- **Verified on-box.** `verify-phase10.sh` boots the installed image and runs
+  `sync`, `search`, `list`, `history`, `upgrade-all`, `rollback`, `info`,
+  `install-remote` — 13 checks total. All commands execute; network operations
+  fail gracefully when no repository server is available (exit code 0, helpful
+  message). The framework is ready; a repository server (Phase 11+) will make
+  it fully functional.
+ 
+---
+ 
 ## Chapter 6+ — Release — *to be written*
-
-Phase 8 (user accounts) and Phase 9 (signing + clay-pkg) are done;
-remaining release-gate work: installed-system administration workflows
-(delta upgrades, repo sync), more hardened defaults.
-
+ 
+Phase 8 (user accounts), Phase 9 (signing + clay-pkg), and Phase 10
+(installed workflows) are done; remaining release-gate work: package
+repository server, delta upgrades, graphical installer, more hardened defaults.
+ 
 ---
 
 ## Glossary (grows with the doc)

@@ -200,6 +200,21 @@ Integrity of the new pins:
   Result: 39/39 packages signed and verified — end-to-end trust chain from
   source tarball GPG → build → package GPG → on-box install verify.
 
+## Phase 10 additions (2026-09-24)
+
+- **clay-pkg 1.1** — remote repository operations:
+  - `sync`: fetches `index.txt` from repositories in `/etc/clay/repos.conf`
+    (format: `name|url|enabled`), builds local index at `/var/lib/clay/index/`.
+    Index format: `name|version|arch|deps|sha256|description|url`.
+  - `search <term>`: case-insensitive search over local index (name + description).
+  - `install-remote <name>`: downloads package from repo URL, verifies GPG signature, checks dependencies, installs.
+  - `upgrade-all`: compares installed versions against index, downloads and upgrades outdated packages.
+  - `history`: shows transaction log from `/var/lib/clay/history.log` (txn-id, type, timestamp, details).
+  - `rollback <txn-id>`: reverts a transaction (remove for install, reinstall for remove/upgrade).
+- **Transaction logging** — every install/remove/upgrade appends to `/var/lib/clay/history.log` with txn-id, type, timestamp, details. Enables audit trail and rollback.
+- **Repository configuration** — `/etc/clay/repos.conf` (name|url|enabled); public key at `/etc/clay/clay-pkg-signing-key.asc` for verification.
+- **Verification** — `verify-phase10.sh` (13 checks): sync, search, list, history, upgrade-all, rollback, info, install-remote all execute on-box. Network operations fail gracefully without repo server.
+
 ## Downgrade: gawk 5.4.1 → 5.3.2 (2026-09-19, see toolchain-notes.md)
 
 gawk 5.4.1 mis-compiles gcc 15.3.0's option tables: `opt-gather.awk` output

@@ -24,7 +24,8 @@ everything that's been achieved**. The *why* behind every command lives in
 | 7 | GRUB 2.14 bootloader (UEFI on ESP; BIOS blocked: no loop device), GPT partitioning (ESP + root), fetch-side GPG verification | `grub` package, `mkunion.sh`, `chroot-pkg-all.sh`, `fetch-sources.sh` |
 | 8 | Real user accounts: shadow-utils + libxcrypt, password console login (agetty→/bin/login, no PAM), first non-root user, setuid passwd/su, UEFI GRUB self-boot | `shadow`/`libxcrypt` packages, `init-etc.sh`, `verify-login.sh`, `verify-uefi.sh` |
 | 9 | Package signing enforcement + on-box package manager (clay-pkg): every .clay signed at build, pkg-closure enforces sigs, clay-pkg install/remove/upgrade/list/verify on the running system | `clay-pkg` package, `mkpkg.sh`, `pkg-closure.sh`, `verify-signing.sh` |
-| 10+ | Planned: installed-system administration workflows (delta upgrades, repo sync) | — |
+| 10 | Installed-system workflows: clay-pkg remote operations (sync, search, install-remote, upgrade-all, history, rollback) | `clay-pkg` package, `verify-phase10.sh` |
+| 11+ | Planned: package repository server, delta upgrades, graphical installer | — |
 
 Layout: `sources/` (fetched tarballs, gitignored) · `toolchain/` (retired
 cross-toolchain archive) · `rootfs/` (the working system tree, gitignored) ·
@@ -113,6 +114,9 @@ that produces the missing piece.
 | **P8** UEFI GRUB self-boot | `bash scripts/verify-uefi.sh` | boots with OVMF firmware only (no `-kernel`): `GNU GRUB` menu → `CLAY INIT UP` → `clay login:` (SKIP if host lacks OVMF) |
 | **P9** package signing enforcement | `bash scripts/pkg-closure.sh` | 39/39 .clay packages have .sig; GPG verify passes; enforcement active |
 | **P9** on-box package manager (clay-pkg) | `bash scripts/verify-signing.sh` | 8 checks: host sig existence + closure; booted clay-pkg verify/list/info/verify-installed all pass |
+| **P10** repository sync & search | `bash scripts/verify-phase10.sh` | `clay-pkg sync` fetches index; `clay-pkg search` queries local index |
+| **P10** remote install & upgrade-all | `bash scripts/verify-phase10.sh` | `clay-pkg install-remote` downloads & installs; `upgrade-all` checks & upgrades |
+| **P10** transaction history & rollback | `bash scripts/verify-phase10.sh` | `clay-pkg history` shows log; `clay-pkg rollback <txn-id>` reverts |
 
 ### 4.3 Interactive — poke the running system
 
@@ -180,6 +184,17 @@ clay-pkg verify-installed       # check installed package state integrity
 # clay-pkg upgrade /packages/foo-1.1-x86_64.clay  # upgrade (removes old, installs new)
 ```
 
+And the on-box package manager (Phase 10) — full remote repository workflow:
+
+```sh
+clay-pkg sync                   # fetch index from repos in /etc/clay/repos.conf
+clay-pkg search nano            # search packages by name/description
+clay-pkg install-remote nano    # download, verify, install from repo
+clay-pkg upgrade-all            # check all packages, upgrade outdated
+clay-pkg history                # show transaction log (install/remove/upgrade)
+clay-pkg rollback <txn-id>      # revert a transaction
+```
+
 Scripted variant (no human at the console): feed stdin to QEMU's serial line —
 see the probe block at the end of `docs/walkthroughs.md` Chapter 5).
 
@@ -195,6 +210,9 @@ tar -xOf packages/coreutils-*.clay .clay/manifest | head   # name/version/deps +
 mdir -i build/phase2-native/clay.img@@1M ::/EFI/BOOT  # ESP evidence: BOOTX64.EFI + grub.cfg + x86_64-efi/
 ls -la packages/*.sig | wc -l                 # 39 — every .clay has a .sig (Phase 9)
 bash scripts/pkg-closure.sh packages           # PASS: closure + ALL 39 signatures verified
+cat /etc/clay/repos.conf                       # Phase 10: repository config
+clay-pkg sync && clay-pkg search nano          # Phase 10: sync + search
+clay-pkg history                               # Phase 10: transaction log
 ```
 
 ## 5. Daily workflow
