@@ -31,9 +31,12 @@ binds="--ro-bind $sources /sources --bind $native_dir /build --ro-bind $project_
 export CLAY_PKGS="$*"
 
 clay_run() {
+    # Run a shell command inside the CLAY chroot. bash -c is used (not /bin/sh)
+    # so driver functions (want/auto) and bashisms behave identically to the
+    # driver file below.
     local out rc=0
     out=$(CLAY_BWRAP_BINDS="$binds" \
-        bash "$project_root/scripts/chroot-clay.sh" /bin/sh -c "$1" 2>&1) || rc=$?
+        bash "$project_root/scripts/chroot-clay.sh" /usr/bin/bash -c "$1" 2>&1) || rc=$?
     printf '%s\n' "$out"
     return "$rc"
 }
@@ -49,7 +52,9 @@ mkdir -p "$native_dir" "$pkg_dir"
 rm -rf "$native_dir/pkg-stage"
 mkdir -p "$native_dir/pkg-stage"
 
-driver='
+# Write the driver script directly to a file in the chroot (via /build bind mount)
+# Using a heredoc avoids all quoting/escaping issues with the driver string variable.
+cat > "$native_dir/driver.sh" <<'DRIVER_EOF'
 set -e
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export LC_ALL=C
@@ -110,7 +115,6 @@ auto() {
     make install DESTDIR="$stage" > install.log 2>&1
     printf "%s|%s|%s\n" "$name" "$ver" "$deps" >> "$BUILT"
 }
-
 # --- toolchain (native pass-1 flags) ---------------------------------------
 if want binutils; then
 echo "== pkg: binutils 2.46.1 =="
@@ -563,10 +567,12 @@ fi
 
 echo "== stages built =="
 cat "$BUILT"
-'
+DRIVER_EOF
 
 echo "== running packaging driver inside the chroot =="
-if ! clay_run "$driver" | tee "$log"; then
+if ! CLAY_BWRAP_BINDS="$binds" \
+    bash "$project_root/scripts/chroot-clay.sh" /usr/bin/bash /build/driver.sh \
+    | tee "$log"; then
     echo "FAIL: packaging driver failed — see $log" >&2
     exit 1
 fi
