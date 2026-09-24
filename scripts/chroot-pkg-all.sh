@@ -116,6 +116,16 @@ auto() {
     printf "%s|%s|%s\n" "$name" "$ver" "$deps" >> "$BUILT"
 }
 # --- toolchain (native pass-1 flags) ---------------------------------------
+# The hardened flags exported above apply to the RUNTIME packages below.
+# The gcc toolchain itself is built with the plain native flags: GCC builds
+# its host tools (gcov, cc1, ...) as -fno-PIE objects, so forcing -pie (and
+# -fPIE/-fcf-protection) on the link breaks the relocations. The compiler is
+# configured --enable-default-pie --enable-default-ssp so the BINARIES IT
+# PRODUCES are hardened; the shipped compiler binaries need not be PIE.
+save_cflags=$CFLAGS; save_cxxflags=$CXXFLAGS; save_ldflags=$LDFLAGS
+export CFLAGS="-std=gnu17 -O2"
+export CXXFLAGS="-std=gnu17 -O2"
+export LDFLAGS=""
 if want binutils; then
 echo "== pkg: binutils 2.46.1 =="
 cd /build
@@ -148,6 +158,8 @@ make install DESTDIR="$STAGE/gcc" > install.log 2>&1
 /sbin/ldconfig
 printf "gcc|15.3.0|glibc\n" >> "$BUILT"
 fi
+# restore the hardened flags for the runtime packages below
+export CFLAGS="$save_cflags" CXXFLAGS="$save_cxxflags" LDFLAGS="$save_ldflags"
 
 if want glibc; then
 echo "== pkg: glibc 2.44 =="
@@ -205,7 +217,9 @@ make install DESTDIR="$STAGE/perl" > install.log 2>&1
 printf "perl|5.44.0|glibc\n" >> "$BUILT"
 fi
 
-if want go; then
+if want go || want clay-repo-server; then
+# go is a build-time dependency of clay-repo-server: stage it in the same
+# run even for a partial "chroot-pkg-all.sh clay-repo-server" invocation.
 echo "== pkg: go 1.22.5 =="
 cd /build
 unpack go1.22.5.linux-amd64.tar.gz
@@ -542,10 +556,10 @@ cd /build
 # run (go -> $STAGE/go), not installed in the live rootfs — point PATH at
 # the staged binary and give go a writable cache dir (bwrap /tmp is tmpfs).
 export PATH=$PATH:$STAGE/go/usr/lib/go-1.22/bin
-mkdir -p "$STAGE/clay-repo-server"
+mkdir -p "$STAGE/clay-repo-server/usr/bin"
 cd /src/clay-repo-server
 GOCACHE=/tmp/go-cache GOPATH=/tmp/go-path CGO_ENABLED=0 \
-    go build -o "$STAGE/clay-repo-server/clay-repo-server" .
+    go build -o "$STAGE/clay-repo-server/usr/bin/clay-repo-server" .
 # Also install systemd service file
 mkdir -p "$STAGE/clay-repo-server/usr/lib/systemd/system"
 cat > "$STAGE/clay-repo-server/usr/lib/systemd/system/clay-repo-server.service" <<'SVC_EOF'
