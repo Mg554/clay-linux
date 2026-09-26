@@ -2,7 +2,7 @@
 
 > **Status**: Planning document only. No code changes. Approved for future reference.
 > **Target**: Phase 12+ (after Phase 10 installed workflows, Phase 11 hardening/init/network)
-> **Philosophy**: Wayland-first, minimal dependencies, QEMU-friendly (virgl), TUI-friendly fallback.
+> **Philosophy**: Wayland-first, minimal dependencies, QEMU-friendly (software rendering, no host GPU passthrough needed), TUI-friendly fallback.
 
 ---
 
@@ -12,7 +12,7 @@
 |--------|------------------------|-------------------|
 | Dependency count | ~30 packages | ~50+ packages |
 | Security model | Native isolation | XSECURITY extension (limited) |
-| QEMU/virgl support | Excellent | Good |
+| QEMU support | Excellent (swrast, no host GPU config) | Good |
 | Modern toolkit support | Native GTK4/Qt6 | Via XWayland |
 | Input handling | libinput (unified) | xf86-input-* (fragmented) |
 | CLAY fit | Minimal, modern | Legacy baggage |
@@ -23,94 +23,289 @@
 
 ## Phase Breakdown (Proposed)
 
-### Phase 12: Graphics Foundation (~15 packages)
+### Phase 12: Graphics Foundation (22 packages) — SHIPPED 2026-09-25
 ```
-Mesa 24.x (OpenGL/Vulkan, dri3, gallium, virgl)
-libdrm 2.4.x
-libglvnd 1.7.x
-wayland 1.22.x
-wayland-protocols 1.36.x
-seatd 0.8.x (seat management, replaces logind)
-libinput 1.24.x
-libxkbcommon 1.6.x
-pixman 0.43.x
-cairo 1.18.x (with glitz/glesv2 backends)
+meson 1.12.1 + ninja 1.13.2 + libffi 3.8.0 + expat 2.8.5   (build system)
+mako 1.4.3 + packaging 26.3 + setuptools 84.0.0
+pyyaml 6.0.3 + pygments 2.21.0 + markupsafe 3.0.3           (Mesa python deps)
+libdrm 2.4.134
+wayland 1.26.0 + wayland-protocols 1.49
+pixman 0.46.4 + cairo 1.18.6
+libudev-zero 1.0.5 + libevdev 1.13.7 + libinput 1.32.0
+libxkbcommon 1.13.2 + seatd 0.9.3
+libglvnd 1.7.0
+Mesa 23.3.6  (gallium swrast, EGL+GBM+Wayland; no GLX/X11/Vulkan/LLVM)
 ```
 
-**Verification**: `glxinfo -B` shows `virgl` renderer in QEMU; `wayland-info` runs.
+**Deviations from the original plan:**
+- Mesa is **23.3.6, not 24.x**. 24.x/25.x/26.x all failed against glibc 2.44;
+  23.3.6 builds with a local patch (`sources/mesa-glibc238-threads.patch`) that
+  teaches `meson.build` to use glibc's native C11 `<threads.h>` instead of the
+  bundled shim that collides with `once_flag`/`call_once`.
+- `wayland-protocols` is pinned as `waylandprotocols` — the pin parser only
+  accepts `[a-z0-9]+`, same convention as `utillinux`.
+- cairo is configured with **freetype/fontconfig disabled**, so it cannot
+  render text yet. This is the main Phase 13 coupling (see below).
+- **`virgl` is configured but does not produce a driver.** Mesa's Meson accepts
+  `gallium-drivers=virgl,swrast` and reports `Drivers: virgl swrast`, but
+  `virgl_dri.so` links against **virglrenderer**, a separate project that ships
+  neither library nor headers inside the Mesa tarball. It was never pinned or
+  built, so the installed `dri/` contains only `swrast_dri.so`,
+  `kms_swrast_dri.so` and `virtio_gpu_dri.so`. For headless QEMU this is the
+  better outcome anyway: swrast needs no host `virgl=on` and renders
+  deterministically. Enabling real virgl means adding virglrenderer as a Phase
+  13/18 dependency plus host graphics support.
+- udev is not in this phase: `libudev-zero` supplies a `libudev.so` shim so
+  libinput links, but no daemon is shipped. Decide between udev, eudev, or
+  keeping the shim before Phase 13.
+
+**Verification**: `eglinfo` in a Wayland or surfaceless session reports the `swrast` renderer; `wayland-info` runs. `glxinfo` is **not** usable — Mesa is built with `-Dglx=disabled` and there is no X11.
 
 ---
 
-### Phase 13: Window Manager + Terminal (~10 packages)
+### Phase 13: Text Stack & First Wayland Session (~12 packages) — APPROVED
+> **Reordered from the original plan.** The font stack moved *forward* from
+> Phase 14, because the session targets cannot link without it: `foot` requires
+> freetype + fontconfig, and sway's status bar requires pango. The original
+> Phase 13 was not buildable as written.
 ```
-wlroots 0.17.x (sway's compositor library)
-sway 1.9.x (i3-compatible Wayland compositor)
-foot 1.18.x (fast, lightweight Wayland terminal)
-waybar 0.9.x (status bar, optional but nice)
-bemenu / wofi 1.3.x (app launcher)
-mako 1.8.x (notification daemon)
-```
-
-**Verification**: Boot into sway, open foot, run `nano`, `clay-pkg list`.
-
----
-
-### Phase 14: Font Rendering + GTK/Qt Base (~12 packages)
-```
-freetype2 2.13.x (already in base? no - only for build; need runtime)
+cairo (REBUILD: -Dfreetype=enabled -Dfontconfig=enabled)
+freetype 2.13.x
 fontconfig 2.15.x
 harfbuzz 8.5.x
 fribidi 1.0.x
-cairo (already) + pango 1.51.x
-gdk-pixbuf 2.42.x
-graphene 1.10.x
-gtk4 4.14.x (minimal: --disable-printing --disable-cloudprint --disable-tracker --disable-introspection)
+pango 1.51.x
+dejavu-fonts                  (font data — without this, foot renders tofu)
+wlroots 0.17.x                (GLES2 via Mesa's swrast, DRM backend)
+sway 1.9.x                    (built-in swaybar; waybar not required)
+foot 1.18.x
+mako 1.8.x
+bemenu 1.3.x                  (C, fewer deps than wofi)
++ session-launch script       (XDG_RUNTIME_DIR / XDG_SESSION_TYPE / LIBSEAT_BACKEND)
+```
+
+**cairo must be rebuilt first.** It is currently staged with
+`-Dfreetype=disabled -Dfontconfig=disabled`, so it cannot render text at all.
+pango links cairo; building pango against the current cairo would link cleanly
+and then draw nothing. Rebuild cairo in place — do not ship two cairo versions.
+
+**dejavu-fonts is not optional.** freetype and fontconfig are just rasterisers;
+with no font file on disk `foot` renders tofu boxes, which is routinely
+misdiagnosed as a foot bug rather than a missing-asset bug. DejaVu Sans Mono
+is the minimum viable default.
+
+**waybar dropped** in favour of sway's built-in `swaybar` — one less package and
+no extra dependency surface for identical function.
+
+**session-launch script is new scope.** A Wayland compositor needs
+`XDG_RUNTIME_DIR` (mode 0700), `XDG_SESSION_TYPE=wayland` and `LIBSEAT_BACKEND`
+set. None of this plumbing exists in CLAY today. Without it sway will fail to
+find its socket or fail to create a runtime dir.
+
+**Optional kernel tweak**: `CONFIG_DRM_FBDEV_EMULATION` is not currently set.
+Without it, exiting sway can leave the VT console blank and force a reboot.
+Worth enabling in the Phase 13 kernel window.
+
+**Verification**: Boot into a sway session in QEMU
+(`-device virtio-gpu-pci`; no host `virgl=on` required since swrast renders in software), open
+foot, run `nano`, `clay-pkg list`, and confirm glyphs render (not tofu).
+
+---
+
+### Phase 14: D-Bus, Portals & Audio (~11 packages)
+```
+dbus-broker 36.x              (session bus — REQUIRED, see rationale)
+pipewire 1.2.x
+wireplumber 0.5.x
+alsa-lib 1.2.x                (as pipewire's ALSA plugin, not standalone)
+xdg-desktop-portal 1.18.x
+xdg-desktop-portal-wlr 1.3.x
+grim 1.3.x
+slurp 1.1.x
+wl-clipboard 0.2.x
+wlsunset 1.1.x
+```
+
+**Why D-Bus leads this phase**: PipeWire's entire IPC model is
+`org.freedesktop.PipeWire` on the session bus — without a bus, pipewire and
+wireplumber build but expose no sinks. D-Bus is also a hard dependency of
+polkit, xdg-desktop-portal, the GTK settings daemon, and iwd. It was missing
+from the original plan entirely; it is now the phase anchor.
+
+`pulsemixer` was dropped from this phase — it is a GTK app and cannot be built
+before Phase 15. `pavucontrol` (Phase 15) replaces it. `alsa-lib` is shipped
+only to back pipewire's ALSA plugin, not as an independent runtime package.
+
+**QEMU requirement**: the current run script has **no audio device**. Add
+`-device intel-hda -device hda-duplex`, otherwise pipewire starts with zero
+sinks and the verification is meaningless.
+
+**Known no-ops**: `brightnessctl`/`wlsunset` are harmless but inert — QEMU's
+virtio-gpu exposes no `/sys/class/backlight`. Do not count them as functional.
+
+**Verification**: `wpctl status` lists sinks inside a seatd session; `pw-cli`
+round-trips; `grim out.png` writes a real screenshot.
+
+---
+
+### Phase 15: GTK3 Base & Media (~17 packages)
+```
+pcre2 10.4x
+glib 2.8x
+gobject-introspection 1.8x    (2-stage bootstrap — see below)
+graphene 1.10x
+gdk-pixbuf 2.42x              (-Dx11-backend=false)
+atk 1.34x
+libepoxy 0.6x
+gtk+3 4.x                     (-Dwayland-backend=true -Dx11-backend=false)
+gsettings-desktop-schemas 4xx
 adwaita-icon-theme 46.x
+imv 3.x                       (image viewer)
+ffmpeg 7.x
+libass 0.17x
+mpv 0.38x                     (--disable-x11)
+pavucontrol 22.x              (audio mixer, GTK)
 ```
 
-**Verification**: `gtk4-demo` runs; fonts render correctly in foot.
+**Bootstrap trap**: `gobject-introspection` needs glib, and glib's GIR files
+need introspection. Build glib **without** GIR first, then `g-ir-scanner`, then
+regenerate the GIR files. This is a genuine two-stage build, not a single
+Meson invocation. (The original roadmap flagged this as a "challenge" but
+scheduled it in no phase; it is now explicit here.)
+
+**Ordering correction**: `adwaita-icon-theme` needs `gtk-update-icon-cache`
+from gtk3, so it must be built **after** gtk+3, not before.
+
+**mpv is a sub-phase, not an app**: it pulls ffmpeg (multi-hour) and libass
+(freetype+harfbuzz). Budget accordingly.
+
+**X11 containment**: GTK3 is the most common accidental source of Xlib
+linkage. Enforce `-Dx11-backend=false` on **both** gtk3 and gdk-pixbuf or X11
+gets pulled in transitively, defeating the Wayland-only goal.
+
+**Polkit**: dropped from this phase. Without it no GUI app can request a
+password for anything (mounting USB, network changes). Decision: stay
+root-only and document it as deliberate, or add `polkit` + `pkttyagent` (TUI
+agent avoids a GTK-agent circular dependency). Revisit after Phase 15.
+
+**Verification**: `gtk3-demo` runs under sway; `mpv` plays a clip via the
+swrast/GLES2 path; `pavucontrol` shows the pipewire sinks from Phase 14.
 
 ---
 
-### Phase 15: Core GUI Apps (~8 packages)
+### Phase 16: Networking & Lightweight Web (~3 packages)
 ```
-vim-gtk3 (or gvim built against gtk3)
-firefox 128.x ESR (or minimal browser: netsurf/links-g)
-thunar 4.18.x (file manager) OR ranger (TUI, already works)
-mousepad / geany (light editor)
-polkit 124.x (for GUI privilege escalation)
-dbus-broker 36.x (system bus, replaces dbus-daemon)
+iwd  (preferred)  or  wpa_supplicant
+dnsmasq                        (DNS + optional DHCP + local names)
+NetSurf  (or a prebuilt Firefox binary package)
 ```
 
-**Verification**: Full desktop session: file manager, browser, editor, terminal all functional.
+**Keep `udhcpc` — do NOT add `dhcpcd`.** `rootfs/etc/rc.boot` already runs
+BusyBox `udhcpc` with a lease script that writes `/etc/resolv.conf`. Adding
+dhcpcd means two DHCP clients contending for `eth0`. Pick one; `udhcpc` is
+already built and verified, so it wins on cost.
+
+**Browser decision — Firefox-from-source is out of scope here.** It requires a
+Rust toolchain (absent from CLAY entirely), `cbindgen`, a matching clang, a
+`mach bootstrap` submodule vendoring, and an 8–16 GB link step against a
+~3.7 GiB chroot. NetSurf (C) is the build-from-source answer; a signed
+prebuilt Firefox tarball is the pragmatic one. Either is defensible — the
+undefensible option is silently discovering the memory wall mid-build.
+
+**No wireless driver in the current kernel**: no `iwlwifi`, `ath*`, `rtw*`, or
+`mt76` — only `virtio-net`, `e1000`, `e1000e`. Wired QEMU is fine; any promise
+of Wi-Fi requires enabling a driver in-kernel first.
+
+**Verification**: `iwctl` sees a device (post-kernel-change), `dnsmasq` answers
+`dig`, browser renders a Wayland page.
 
 ---
 
-### Phase 16+: Polish & Expansion
-- **Audio**: pipewire + wireplumber + alsa-lib
-- **Printing**: cups + cups-filters
-- **Screenshots**: grim + slurp + wl-clipboard
-- **Themes**: adwaita, papirus icons, custom CLAY branding
-- **Display managers**: greetd + tuigreet (TUI login) or swaylock
-- **OEM/Installer**: graphical installer (calamares port?)
+### Phase 17: Kernel Rebuild & Live ISO (~6 packages)
+```
+Kernel config: CONFIG_SQUASHFS=y + CONFIG_OVERLAY_FS=y   (rebuild — blocking)
+squashfs-tools 4.x
+xorriso 1.3.x
+grub-mkrescue
+efibootmgr
+clay-install
+```
+
+**Blocking kernel finding**: the shipped 6.12.110 config has
+`# CONFIG_SQUASHFS is not set` and `# CONFIG_OVERLAY_FS is not set`. A
+squashfs rootfs **cannot be mounted** without the first, and a live ISO needs
+the second (or unionfs — `scripts/mkunion.sh` already exists) for a writable
+layer. Phase 17 must open with a kernel rebuild, not treat it as an
+afterthought.
+
+**Missing tooling, all confirmed absent**: `mksquashfile`, `xorriso`,
+`grub-mkrescue`, `efibootmgr`. `scripts/mkunion.sh` is the existing
+disk-image builder to extend.
+
+**Stay with GRUB.** Phases 7–9 already built, signed, and boot-verified it.
+Limine is prettier but means redoing the whole boot-signing story for no
+functional gain.
+
+**Decide the delivery model explicitly** — the two obvious requirements are in
+tension. A monolithic squashfs image largely obsoletes the `.clay` package
+manager, while a package-first ISO makes squashfs pointless. Recommended:
+**squashfs image + a read-only local `.clay` repo** for post-install additions.
+
+**Secure Boot**: state plainly whether UEFI Secure Boot signing is in scope. It
+is a separate mini-project (sbsign/mokutil + shim + enrolled CA) and is
+usually out of scope for a v0.x release.
+
+**Verification**: ISO boots in QEMU (`-cdrom`), squashfs mounts, overlay is
+writable, `clay-install` partitions + installs to a second disk and that
+target boots.
 
 ---
 
-## Dependency Graph (Critical Path)
+### Phase 18: Optional / Stretch (approved scope, not scheduled)
+```
+Rust toolchain bootstrap  (rustc + cargo + LLVM match)
+Firefox source build       (requires the above + a large-RAM build host)
+Xwayland opt-in layer      (xorgproto, libX11/libXext/libXfixes,
+                            xcb-util-*, xwayland)
+```
+
+Each is a **separate project**, not a bullet. Firefox-from-source in particular
+needs a build host that does not fit the current ~3.7 GiB chroot.
+
+---
+
+## Dependency Graph (Critical Path — v2, approved)
 
 ```
-Phase 10 (pkg workflows)
-    ↓
-Phase 11 (hardening/init/network)
-    ↓
 Phase 12: Mesa → libdrm → wayland → libinput → seatd
     ↓
-Phase 13: wlroots → sway → foot
+Phase 13: cairo(rebuild) → freetype → fontconfig → harfbuzz → fribidi
+          → pango → dejavu-fonts → wlroots → sway → foot/mako/bemenu
     ↓
-Phase 14: freetype → fontconfig → harfbuzz → fribidi → pango → gtk4
+Phase 14: dbus-broker → pipewire → wireplumber → portals → grim/slurp
     ↓
-Phase 15: GUI apps (firefox, thunar, etc.)
+Phase 15: pcre2 → glib → g-ir(bootstrap) → gtk+3 → apps
+    ↓
+Phase 16: iwd → dnsmasq → NetSurf
+    ↓
+Phase 17: kernel(SQUASHFS+OVERLAY) → ISO tooling → clay-install
+    ↓
+Phase 18 (stretch): Rust → Firefox · Xwayland
 ```
+
+**Cross-phase prerequisites that are easy to miss:**
+- `dejavu-fonts` is in Phase 13, not a later phase. Without a font file,
+  freetype+fontconfig render nothing and `foot` shows tofu — which is
+  routinely misdiagnosed as a foot bug.
+- A **session-launch script** is in Phase 13. A Wayland compositor needs
+  `XDG_RUNTIME_DIR` (mode 0700), `XDG_SESSION_TYPE=wayland`, and
+  `LIBSEAT_BACKEND` set; none of this plumbing exists yet.
+- `CONFIG_DRM_FBDEV_EMULATION` is **not set** in the current kernel. Without
+  it, exiting sway can leave the VT console blank and force a reboot. Worth
+  enabling in the Phase 13 kernel window.
+- There is **no PAM and no getty** — `rc.boot` execs straight to a root shell.
+  greetd/swaylock/polkit/non-root sessions are therefore all off the table
+  unless PAM is added deliberately. Currently undecided; keep it explicit.
 
 ---
 
@@ -118,7 +313,7 @@ Phase 15: GUI apps (firefox, thunar, etc.)
 
 | Component | Host Requirement | CLAY Config |
 |-----------|------------------|-------------|
-| virgl | `qemu-system-x86_64 -device virtio-gpu-pci,virgl=on` | `MESA_LOADER_DRIVER_OVERRIDE=virgl` |
+| renderer | `qemu-system-x86_64 -device virtio-gpu-pci` (no `virgl=on` needed) | swrast; `eglinfo` to confirm |
 | KMS | `-device virtio-gpu-pci` | Kernel `CONFIG_DRM_VIRTIO_GPU=y` |
 | seatd | N/A | `seatd` daemon started by init |
 | Input | `-device virtio-input-host-pci` (passthrough) or tablet | libinput auto-detects |
@@ -162,16 +357,24 @@ Phase 15: GUI apps (firefox, thunar, etc.)
 
 ---
 
-## Decision Points (Need Approval Later)
+## Decision Points — RESOLVED
 
-1. **Browser**: Firefox ESR (huge, Rust) vs. Netsurf (small, C, limited JS) vs. None (CLI-only).
-2. **Display manager**: greetd+tuigreet (TUI, fits CLAY) vs. swaylock (lock only) vs. none (startx/ sway from tty).
-3. **Audio**: PipeWire (modern, complex) vs. ALSA-only (minimal) vs. defer to Phase 17+.
-4. **Desktop vs. WM**: sway (tiling WM) vs. full DE (GNOME/KDE — too big). Recommend sway + waybar.
-5. **Graphics stack scope**: Virgl-only (QEMU) vs. also support real hardware (amdgpu, i915, nouveau).
+| Decision | Resolution | Phase |
+|---|---|---|
+| Browser | NetSurf (source) or prebuilt Firefox binary; source Firefox deferred | 16 / 18 |
+| Display manager | None — sway started from a TTY; no PAM, no greetd | 13 |
+| Audio | PipeWire + wireplumber; ALSA only as a plugin | 14 |
+| WM vs. DE | sway (tiling WM) with built-in swaybar; no DE | 13 |
+| Graphics scope | **swrast** for QEMU; virgl deferred (needs virglrenderer); real HW deferred | 12 |
+| D-Bus | dbus-broker, and it anchors Phase 14 | 14 |
+| Bootloader | Stay with GRUB (already built + verified in Phases 7–9) | 17 |
+| Secure Boot | Out of scope for v0.x | 17 |
+| X11 fallback | None; 100% Wayland-native through Phase 15 | 18 |
+| PAM / auth | Undecided — stay root-only unless non-root sessions are needed | — |
 
----
+## Status
 
-## Phase 10 Starts Now
-
-> **GUI.md complete**. Proceeding to Phase 10: Installed-system workflows (clay-pkg repo sync, delta upgrades, rollback, search).
+> **Roadmap v2 approved 2026-09-25.** Phases 13–17 are the agreed plan;
+> Phase 18 is approved in scope but not scheduled. Phase 12 is shipping now.
+> This document supersedes the original Phase 13–16 plan; the rejected
+> gtk4 / Xwayland-first / Firefox-in-Phase-15 outlines are gone.

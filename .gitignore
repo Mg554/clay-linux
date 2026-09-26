@@ -2,6 +2,12 @@
 /build/*
 !/build/.gitkeep
 /sources/
+# ...except source patches, which are part of the build definition and must be
+# version-controlled. Mesa's glibc-2.38+ C11-threads patch lives here because
+# chroot-pkg-all.sh reads it from /sources (read-only bind) inside the chroot;
+# it is force-added (git add -f) and must stay committed or the Mesa build
+# silently changes behaviour.
+/!sources/*.patch
 /toolchain/
 /rootfs/
 /packages/

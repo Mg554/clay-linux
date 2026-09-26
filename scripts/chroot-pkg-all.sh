@@ -28,7 +28,16 @@ log="$native_dir/pkg-all.log"
 
 jobs=${CLAY_JOBS:-$(getconf _NPROCESSORS_ONLN)}; jobs=${jobs:-1}
 binds="--ro-bind $sources /sources --bind $native_dir /build --ro-bind $project_root/src /src --ro-bind $pkg_dir /packages"
-export CLAY_PKGS="$*"
+# Package filter. Positional args take precedence, but fall back to $CLAY_PKGS so
+# that both of these select a subset and behave identically:
+#     bash scripts/chroot-pkg-all.sh mesa
+#     CLAY_PKGS=mesa bash scripts/chroot-pkg-all.sh
+# Empty (the default) means "build every package".
+if [ "$#" -gt 0 ]; then
+    export CLAY_PKGS="$*"
+else
+    export CLAY_PKGS="${CLAY_PKGS:-}"
+fi
 
 clay_run() {
     # Run a shell command inside the CLAY chroot. bash -c is used (not /bin/sh)
@@ -121,6 +130,39 @@ auto() {
     make install DESTDIR="$stage" > install.log 2>&1
     printf "%s|%s|%s\n" "$name" "$ver" "$deps" >> "$BUILT"
 }
+
+# meson_ <name> <ver> <tarball> <deps> <srcdir> <meson args...>
+# Meson out-of-tree build: setup, ninja, DESTDIR install to stage, THEN live
+# install into the rootfs so chained builds in the same run can use headers/.pc.
+meson_() {
+    local name=$1 ver=$2 tarball=$3 deps=$4 srcdir=$5; shift 5
+    want "$name" || return 0
+    echo "== pkg: $name $ver =="
+    local stage=$STAGE/$name
+    rm -rf "$stage"
+    cd /build
+    unpack "$tarball"
+    cd "$srcdir" && rm -rf build
+    # Optional source patch, applied after unpack and before configure.  Set the
+    # meson_patch global before calling meson_ (e.g. meson_patch=/sources/foo.patch).
+    local patch_file=${meson_patch:-}
+    meson_patch=
+    if [ -n "$patch_file" ]; then
+        patch -p1 < "$patch_file" > patch.log 2>&1 || {
+            echo "FAIL: patch $patch_file did not apply cleanly" >&2
+            cat patch.log >&2
+            return 1
+        }
+    fi
+    meson setup build --prefix=/usr --libdir=/usr/lib64 $* > configure.log 2>&1
+    ninja -C build -j "$jobs" > make.log 2>&1
+    DESTDIR="$stage" ninja -C build install > install.log 2>&1
+    # Live install so later packages in this run can find headers, .pc files, libs
+    cp -a "$stage/." /
+    ldconfig 2>/dev/null || true
+    printf "%s|%s|%s\n" "$name" "$ver" "$deps" >> "$BUILT"
+}
+
 # --- toolchain (native pass-1 flags) ---------------------------------------
 # The hardened flags exported above apply to the RUNTIME packages below.
 # binutils/gcc are built with the plain native flags, matching the pass-1
@@ -408,6 +450,16 @@ fi
 
 if want kernel; then
 echo "== pkg: kernel 6.12.110 =="
+# This block only PACKAGES an already-built bzImage; it does not build the
+# kernel.  bzImage is produced by scripts/chroot-build-kernel.sh, which must
+# have been run first.  Fail loudly with that instruction rather than letting
+# a bare `cp: cannot stat` abort the run with no explanation.
+if [ ! -f /build/bzImage ]; then
+    echo "FATAL: /build/bzImage is missing." >&2
+    echo "       The kernel is built by a separate script, not by this driver." >&2
+    echo "       Run:  CLAY_JOBS=\$jobs bash scripts/chroot-build-kernel.sh" >&2
+    exit 1
+fi
 rm -rf "$STAGE/kernel"
 mkdir -p "$STAGE/kernel/boot"
 cp -f /build/bzImage "$STAGE/kernel/boot/vmlinuz-6.12.110"
@@ -603,6 +655,228 @@ Group=clay-repo
 WantedBy=multi-user.target
 SVC_EOF
 printf "clay-repo-server|1.0|go\n" >> "$BUILT"
+fi
+
+# --- Phase 12: Graphics Foundation (new to CLAY, must live-install) ---------
+# Order: toolchain first (meson/ninja), then deps bottom-up. Each package
+# stages to $STAGE/name for .clay packing AND live-installs to / (rootfs)
+# so subsequent chroot builds can find headers/.pc files/libs.
+
+# meson (pure Python; no compiler) — install as source tree + wrapper
+if want meson; then
+echo "== pkg: meson 1.12.1 =="
+cd /build
+unpack meson-1.12.1.tar.gz
+cd meson-1.12.1
+stage=$STAGE/meson
+rm -rf "$stage"
+mkdir -p "$stage/usr/lib/meson-1.12.1" "$stage/usr/bin"
+cp -a mesonbuild data meson.py "$stage/usr/lib/meson-1.12.1/"
+cat > "$stage/usr/bin/meson" <<'EOF'
+#!/usr/bin/env python3
+import sys, os
+sys.path.insert(0, '/usr/lib/meson-1.12.1')
+from mesonbuild.mesonmain import main
+sys.exit(main())
+EOF
+chmod +x "$stage/usr/bin/meson"
+cp -a "$stage/." /
+printf "meson|1.12.1|python\n" >> "$BUILT"
+fi
+
+# ninja (bootstrap via python3 configure.py --bootstrap)
+if want ninja; then
+echo "== pkg: ninja 1.13.2 =="
+cd /build
+unpack ninja-1.13.2.tar.gz
+cd ninja-1.13.2
+python3 configure.py --bootstrap > bootstrap.log 2>&1
+stage=$STAGE/ninja
+rm -rf "$stage"
+mkdir -p "$stage/usr/bin"
+cp ninja "$stage/usr/bin/ninja"
+cp -a "$stage/." /
+printf "ninja|1.13.2|python\n" >> "$BUILT"
+fi
+
+# libffi (autotools) — needed by wayland
+auto libffi 3.8.0 libffi-3.8.0.tar.gz glibc
+# Live install so wayland can find libffi.pc. Guarded: when a package filter
+# (CLAY_PKGS) excludes libffi, $STAGE/libffi does not exist and must not be copied.
+if want libffi; then
+cp -a "$STAGE/libffi/." /
+ldconfig 2>/dev/null || true
+fi
+
+# libudev-zero (meson) — tiny libudev.so shim for libinput (no systemd)
+meson_ libudev-zero 1.0.5 libudev-zero-1.0.5.tar.gz glibc libudev-zero-1.0.5
+
+# libevdev (autotools) — needed by libinput
+auto libevdev 1.13.7 libevdev-1.13.7.tar.xz glibc
+# Live install for libinput (guarded — see libffi note above)
+if want libevdev; then
+cp -a "$STAGE/libevdev/." /
+ldconfig 2>/dev/null || true
+fi
+
+# libdrm (meson) — core only, disable per-vendor drivers we don't need
+meson_ libdrm 2.4.134 libdrm-2.4.134.tar.xz glibc libdrm-2.4.134 \
+    -Dintel=disabled -Dradeon=disabled -Damdgpu=disabled -Dnouveau=disabled \
+    -Dvmwgfx=disabled -Domap=disabled -Dfreedreno=disabled -Dtegra=disabled \
+    -Detnaviv=disabled -Dexynos=disabled -Dvc4=disabled -Dvalgrind=disabled \
+    -Dman-pages=disabled -Dcairo-tests=disabled -Dtests=false
+
+# expat (autotools) — XML parser needed by wayland
+auto expat 2.8.5 expat-2.8.5.tar.bz2 glibc
+# Live install so wayland can find expat.pc (guarded — see libffi note above)
+if want expat; then
+cp -a "$STAGE/expat/." /
+ldconfig 2>/dev/null || true
+fi
+
+# mako (pure Python) — template engine needed by mesa build
+if want mako; then
+echo "== pkg: mako 1.4.3 =="
+cd /build
+unpack mako-1.4.3.tar.gz
+cd mako-1.4.3
+stage=$STAGE/mako
+rm -rf "$stage"
+mkdir -p "$stage/usr/lib/python3.12/site-packages"
+cp -a mako "$stage/usr/lib/python3.12/site-packages/"
+cp -a "$stage/." /
+printf "mako|1.4.3|python\n" >> "$BUILT"
+fi
+
+# packaging (pure Python) — version parsing needed by mesa's mako check
+if want packaging; then
+echo "== pkg: packaging 26.3 =="
+cd /build
+unpack packaging-26.3.tar.gz
+cd packaging-26.3
+stage=$STAGE/packaging
+rm -rf "$stage"
+mkdir -p "$stage/usr/lib/python3.12/site-packages"
+cp -a src/packaging "$stage/usr/lib/python3.12/site-packages/"
+cp -a "$stage/." /
+printf "packaging|26.3|python\n" >> "$BUILT"
+fi
+
+# setuptools (pure Python) — provides distutils needed by mesa's mako check
+if want setuptools; then
+echo "== pkg: setuptools 84.0.0 =="
+cd /build
+unpack setuptools-84.0.0.tar.gz
+cd setuptools-84.0.0
+stage=$STAGE/setuptools
+rm -rf "$stage"
+mkdir -p "$stage/usr/lib/python3.12/site-packages"
+cp -a setuptools "$stage/usr/lib/python3.12/site-packages/"
+cp -a "$stage/." /
+printf "setuptools|84.0.0|python\n" >> "$BUILT"
+fi
+
+# pyyaml (pure Python) — YAML parsing needed by mesa build
+if want pyyaml; then
+echo "== pkg: pyyaml 6.0.3 =="
+cd /build
+unpack pyyaml-6.0.3.tar.gz
+cd pyyaml-6.0.3
+stage=$STAGE/pyyaml
+rm -rf "$stage"
+mkdir -p "$stage/usr/lib/python3.12/site-packages"
+cp -a lib/yaml "$stage/usr/lib/python3.12/site-packages/"
+cp -a "$stage/." /
+printf "pyyaml|6.0.3|python\n" >> "$BUILT"
+fi
+
+# pygments (pure Python) — syntax highlighting for mako (needed by mesa)
+if want pygments; then
+echo "== pkg: pygments 2.21.0 =="
+cd /build
+unpack pygments-2.21.0.tar.gz
+cd pygments-2.21.0
+stage=$STAGE/pygments
+rm -rf "$stage"
+mkdir -p "$stage/usr/lib/python3.12/site-packages"
+cp -a pygments "$stage/usr/lib/python3.12/site-packages/"
+cp -a "$stage/." /
+printf "pygments|2.21.0|python\n" >> "$BUILT"
+fi
+
+# markupsafe (pure Python) — safe string handling for mako (needed by mesa)
+if want markupsafe; then
+echo "== pkg: markupsafe 3.0.3 =="
+cd /build
+unpack markupsafe-3.0.3.tar.gz
+cd markupsafe-3.0.3
+stage=$STAGE/markupsafe
+rm -rf "$stage"
+mkdir -p "$stage/usr/lib/python3.12/site-packages"
+cp -a src/markupsafe "$stage/usr/lib/python3.12/site-packages/"
+cp -a "$stage/." /
+printf "markupsafe|3.0.3|python\n" >> "$BUILT"
+fi
+
+# wayland (meson) — needs libffi + expat; disable docs/tests/dtd validation
+meson_ wayland 1.26.0 wayland-1.26.0.tar.xz "libffi,expat" wayland-1.26.0 \
+    -Ddocumentation=false -Dtests=false -Ddtd_validation=false
+
+# wayland-protocols (meson) — data only, needs wayland-scanner from wayland
+meson_ wayland-protocols 1.49 wayland-protocols-1.49.tar.xz wayland wayland-protocols-1.49 \
+    -Dtests=false
+
+# pixman (meson) — disable tests/demos/gtk
+meson_ pixman 0.46.4 pixman-0.46.4.tar.xz glibc pixman-0.46.4 \
+    -Dtests=disabled -Ddemos=disabled -Dgtk=disabled
+
+# libxkbcommon (meson) — srcdir mismatch: extracts to libxkbcommon-xkbcommon-1.13.2
+meson_ libxkbcommon 1.13.2 libxkbcommon-1.13.2.tar.gz glibc libxkbcommon-xkbcommon-1.13.2 \
+    -Denable-x11=false -Denable-xkbregistry=false -Denable-tools=false -Denable-docs=false
+
+# libinput (meson) — needs libevdev + libudev-zero; disable libwacom/mtdev/tests
+meson_ libinput 1.32.0 libinput-1.32.0.tar.gz "libevdev,libudev-zero" libinput-1.32.0 \
+    -Dlibwacom=false -Dmtdev=false -Dtests=false -Ddebug-gui=false -Ddocumentation=false
+
+# seatd (meson) — libseat-logind=disabled (no elogind/systemd); no man pages (no scdoc)
+# -Uunix: avoid 'unix' macro conflict with struct sockaddr_un variable
+CFLAGS="${CFLAGS} -Uunix" meson_ seatd 0.9.3 seatd-0.9.3.tar.gz glibc seatd-0.9.3 \
+    -Dlibseat-logind=disabled -Dman-pages=disabled -Dexamples=disabled
+
+# libglvnd (meson) — srcdir mismatch: extracts to libglvnd-v1.7.0-<sha>
+meson_ libglvnd 1.7.0 libglvnd-1.7.0.tar.gz glibc libglvnd-v1.7.0-faa23f21fc677af5792825dc30cb1ccef4bf33a6 \
+    -Dx11=disabled
+
+# cairo (meson) — needs pixman; disable fontconfig/freetype/xlib/xcb/png/glib/tests
+meson_ cairo 1.18.6 cairo-1.18.6.tar.xz pixman cairo-1.18.6 \
+    -Dfontconfig=disabled -Dfreetype=disabled -Dpng=disabled -Dglib=disabled \
+    -Dxlib=disabled -Dxcb=disabled -Dtests=disabled -Dspectre=disabled \
+    -Dquartz=disabled -Dtee=disabled -Ddwrite=disabled -Dlzo=disabled
+
+# mesa (meson) — gallium virgl+swrast; no vulkan/llvm/glx; egl+gbm+wayland platform
+# glibc 2.38+ provides native C11 <threads.h>; the patch teaches Mesa's
+# meson.build to select it, avoiding the bundled once_flag/call_once conflict.
+if want mesa; then
+meson_patch=/sources/mesa-glibc238-threads.patch
+meson_ mesa 23.3.6 mesa-23.3.6.tar.xz "libdrm,libglvnd,wayland,wayland-protocols" mesa-23.3.6 \
+    -Dgallium-drivers=virgl,swrast \
+    -Dvulkan-drivers= \
+    -Dllvm=disabled \
+    -Dglx=disabled \
+    -Degl=enabled \
+    -Dgbm=enabled \
+    -Dplatforms=wayland \
+    -Dtools= \
+    -Dzstd=disabled \
+    -Dxmlconfig=disabled \
+    -Dvalgrind=disabled \
+    -Dlibunwind=disabled \
+    -Dselinux=false \
+    -Dopengl=true \
+    -Dgles1=disabled \
+    -Dgles2=enabled \
+    -Dshared-glapi=enabled \
+    -Dglvnd=true
 fi
 
 echo "== stages built =="

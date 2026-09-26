@@ -60,12 +60,63 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 | manpages | 6.19 | man-pages-6.19.tar.xz | 88a7c42ad2e03d8b96dc72d95e451f2d875ff0f43103a8eb8ac8242133bdcb05 | https://www.kernel.org/pub/linux/docs/man-pages/man-pages-6.19.tar.xz |
 | libxcrypt | 4.5.2 | libxcrypt-4.5.2.tar.xz | 71513a31c01a428bccd5367a32fd95f115d6dac50fb5b60c779d5c7942aec071 | https://github.com/besser82/libxcrypt/releases/download/v4.5.2/libxcrypt-4.5.2.tar.xz |
 | shadow | 4.20.2 | shadow-4.20.2.tar.xz | b89f432b75ae55a2d852b446d0365484795fdf533ab97d550e325fa15594a224 | https://github.com/shadow-maint/shadow/releases/download/4.20.2/shadow-4.20.2.tar.xz |
+| meson | 1.12.1 | meson-1.12.1.tar.gz | ab0a6ca09f8ef70c564c8241fb5a23957886a0b53fb58412b5e07eaf07dba743 | https://github.com/mesonbuild/meson/releases/download/1.12.1/meson-1.12.1.tar.gz |
+| ninja | 1.13.2 | ninja-1.13.2.tar.gz | 974d6b2f4eeefa25625d34da3cb36bdcebe7fbce40f4c16ac0835fd1c0cbae17 | https://github.com/ninja-build/ninja/archive/refs/tags/v1.13.2.tar.gz |
+| libffi | 3.8.0 | libffi-3.8.0.tar.gz | 7da3e2d9a171eb0a038f592ecad3ff2bb2550f3496d87b3b29ad0cf4430c0db4 | https://github.com/libffi/libffi/releases/download/v3.8.0/libffi-3.8.0.tar.gz |
+| expat | 2.8.5 | expat-2.8.5.tar.bz2 | 952c03c33a6b337f12dae7a9b0f9dee86f867550d35c994d6bdaaddd37dc8454 | https://github.com/libexpat/libexpat/releases/download/R_2_8_5/expat-2.8.5.tar.bz2 |
+| mako | 1.4.3 | mako-1.4.3.tar.gz | cd6537fe88d5fec315c55c2f8529bc4ce7a9a352ad7db3eeaa6a66e2dd4ec37a | https://files.pythonhosted.org/packages/5a/09/e07c4b5579a79f4b16f8d4f29f6c54514ac787c4ad506b8c4f28a0e6b0bf/mako-1.4.3.tar.gz |
+| packaging | 26.3 | packaging-26.3.tar.gz | 94edc256424af38762eb31306eed28beb9f0efc50a8837492c9d6fd6004aed79 | https://files.pythonhosted.org/packages/7d/fa/3944b40b07da9ce895c0e6303a5ab7d53da063554f534556b134a54d6093/packaging-26.3.tar.gz |
+| setuptools | 84.0.0 | setuptools-84.0.0.tar.gz | f4695c21257f0d9b537ec2692c941d02ee143b7cc1276941349a546573b2ef73 | https://files.pythonhosted.org/packages/6d/44/f5da03a8ef95d369145c5bb53050e7877c9f3d312e128605fd9504829143/setuptools-84.0.0.tar.gz |
+| pyyaml | 6.0.3 | pyyaml-6.0.3.tar.gz | d76623373421df22fb4cf8817020cbb7ef15c725b9d5e45f17e189bfc384190f | https://files.pythonhosted.org/packages/05/8e/961c0007c59b8dd7729d542c61a4d537767a59645b82a0b521206e1e25c2/pyyaml-6.0.3.tar.gz |
+| pygments | 2.21.0 | pygments-2.21.0.tar.gz | 610ca751c9bc2492b38eb9a38a7fbc93edbbb2d7182edaf34e66ae493dee5c8c | https://files.pythonhosted.org/packages/49/2e/ced460408999b33da6b31b0021b0f37d329e202d4169aeb164493778f25b/pygments-2.21.0.tar.gz |
+| markupsafe | 3.0.3 | markupsafe-3.0.3.tar.gz | 722695808f4b6457b320fdc131280796bdceb04ab50fe1795cd540799ebe1698 | https://files.pythonhosted.org/packages/7e/99/7690b6d4034fffd95959cbe0c02de8deb3098cc577c67bb6a24fe5d7caa7/markupsafe-3.0.3.tar.gz |
+| libdrm | 2.4.134 | libdrm-2.4.134.tar.xz | ac5e74d157830eb8bee44c6a6bf3ad49774ef0dd2a72bdad74a8f20308b52a95 | https://dri.freedesktop.org/libdrm/libdrm-2.4.134.tar.xz |
+| wayland | 1.26.0 | wayland-1.26.0.tar.xz | 64176eaa46e4969903e286f8e5ef8331affc17fdf03ac9b58381d2b23162b7a3 | https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.26.0/downloads/wayland-1.26.0.tar.xz |
+| waylandprotocols | 1.49 | wayland-protocols-1.49.tar.xz | ec4c8f74942d6dff7ace8b4ce4764f0ef9ff618a935d974ea77edee2ad240b14 | https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.49/downloads/wayland-protocols-1.49.tar.xz |
+| pixman | 0.46.4 | pixman-0.46.4.tar.xz | a098c33924754ad43f981b740f6d576c70f9ed1006e12221b1845431ebce1239 | https://cairographics.org/releases/pixman-0.46.4.tar.xz |
+| cairo | 1.18.6 | cairo-1.18.6.tar.xz | 1c767308174337a74694da0f3ec069c271452163a1ef4540964c50c301f157d4 | https://cairographics.org/releases/cairo-1.18.6.tar.xz |
+| libevdev | 1.13.7 | libevdev-1.13.7.tar.xz | 0caf824971108f15bb2ad356433bae198d7d3bf1e82d43f63626e069e060bfa6 | https://www.freedesktop.org/software/libevdev/libevdev-1.13.7.tar.xz |
+| libudevzero | 1.0.5 | libudev-zero-1.0.5.tar.gz | bf4372f79ddbe6b0e266a3d2994ffac7018a7edf4f87632aecb5176565d96138 | https://github.com/illiliti/libudev-zero/archive/refs/tags/1.0.5.tar.gz |
+| libinput | 1.32.0 | libinput-1.32.0.tar.gz | 7dd6c1ca964c86eb6810ccd6639cda634e68bdca43bf3afec39e94e942fac8d4 | https://gitlab.freedesktop.org/libinput/libinput/-/archive/1.32.0/libinput-1.32.0.tar.gz |
+| libxkbcommon | 1.13.2 | libxkbcommon-1.13.2.tar.gz | acc4d5f7c3cbba5f9f8d08d8bdbeede84ecede46792f47929aa9321873385528 | https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.13.2.tar.gz |
+| seatd | 0.9.3 | seatd-0.9.3.tar.gz | 302564d54d8e28191fadfd734f2675ecb0c9e0615a58011b89ef15dfa4dbaa96 | https://git.sr.ht/~kennylevinsen/seatd/archive/0.9.3.tar.gz |
+| libglvnd | 1.7.0 | libglvnd-1.7.0.tar.gz | 8797914ff69e62d7d89b331cab311b29fff5cfaddae5aae09695a7ccbaf353d7 | https://gitlab.freedesktop.org/glvnd/libglvnd/-/archive/v1.7.0/libglvnd-1.7.0.tar.gz |
+| mesa | 23.3.6 | mesa-23.3.6.tar.xz | cd3d6c60121dea73abbae99d399dc2facaecde1a8c6bd647e6d85410ff4b577b | https://mesa.freedesktop.org/archive/mesa-23.3.6.tar.xz |
+
+## Phase 12 additions (pinned 2026-09-24)
+
+Graphics foundation per `docs/GUI.md` — new to CLAY:
+
+- **meson 1.12.1 + ninja 1.13.2** — the Meson build system used by every
+  freedesktop/Wayland/Mesa package (new to CLAY; built before anything else).
+- **libffi 3.8.0** — hard dependency of wayland (also lets rootfs python use
+  `ctypes`); autotools.
+- **expat 2.8.5** — XML parser required by wayland; autotools.
+- **libdrm 2.4.134, wayland 1.26.0, wayland-protocols 1.49, pixman 0.46.4,
+  cairo 1.18.6** — the display/rendering base. wayland-protocols is pinned
+  under the name `waylandprotocols` (parser allows `[a-z0-9]+` only, same
+  convention as `utillinux`).
+- **libevdev 1.13.7 + libudev-zero 1.0.5 + libinput 1.32.0** — input stack
+  (libudev-zero provides libudev.so shim for libinput; udev/eudev deferred
+  to Phase 13 with wlroots).
+- **libxkbcommon 1.13.2, seatd 0.9.3, libglvnd 1.7.0, mesa 23.3.6** — keyboard
+  mapping, seat management (logind replacement), GL dispatch, and the GL stack.
+  Mesa configured for gallium `virgl`+`swrast` with EGL/GBM only (no GLX/X11,
+  no Vulkan, no LLVM) — the QEMU-friendly virgl guest driver set. Mesa 23.3.6 is
+  the newest line that builds against glibc 2.44: a local patch
+  (`sources/mesa-glibc238-threads.patch`) makes its `meson.build` select the
+  native C11 `<threads.h>` that glibc ≥ 2.38 provides, instead of the bundled
+  `once_flag`/`call_once` shim that now collides with glibc.
+- Hash policy: all pinned from official HTTPS (github release/archive, gitlab
+  releases/archive, cairographics, dri.freedesktop, sr.ht); sha256 of the
+  downloaded tarballs. GitHub/GitLab tag archives are immutable, so re-fetches
+  reproduce the same bytes.
 
 ## Integrity notes (as verified 2026-09-18; fetch re-runs 2026-09-22, 2026-09-23, 2026-09-24)
 
-- All **44** pin locks above were downloaded over HTTPS from their official
+- All **66** pin locks above were downloaded over HTTPS from their official
   upstreams and their SHA-256s match the pinned hashes above
-  (`scripts/fetch-sources.sh`: 44 verified, 0 failed).
+  (`scripts/fetch-sources.sh`: 66 verified, 0 failed).
 - GNU packages (binutils, gcc, gmp, mpfr, mpc, glibc, m4, bash, coreutils,
   diffutils, findutils, gawk, grep, gzip, make, patch, sed, tar): detached `.sig`
   verified with `gpg --verify` — **Good signatures** (release managers; keys from the

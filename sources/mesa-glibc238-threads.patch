@@ -1,0 +1,219 @@
+--- a/meson.build
++++ b/meson.build
+@@ -1387,6 +1387,11 @@
+     # Current only Android's c11 <threads.h> are verified
+     pre_args += '-DHAVE_THRD_CREATE'
+     with_c11_threads = true
++  elif cc.compiles('#include <threads.h>\nint main(void){ once_flag f = ONCE_FLAG_INIT; mtx_t m; tss_t t; (void) f; return mtx_init(&m, mtx_plain) + (int) tss_get(t); }', name: 'system C11 threads (once_flag/mtx_t/tss_t)')
++    # glibc 2.38+ exposes a complete C11 <threads.h>.  Use it so the bundled
++    # fallback in src/c11/threads.h does not collide with native declarations.
++    pre_args += '-DHAVE_THRD_CREATE'
++    with_c11_threads = true
+   endif
+ endif
+ 
+--- a/src/util/cnd_monotonic.h
++++ b/src/util/cnd_monotonic.h
+@@ -29,6 +29,8 @@
+ #define CND_MONOTONIC_H
+ 
+ #include "c11/threads.h"
++#include <assert.h>
++#include <pthread.h>
+ #include "util/os_time.h"
+ 
+ #ifdef __cplusplus
+@@ -41,6 +42,7 @@
+    CONDITION_VARIABLE condvar;
+ #else
+    pthread_cond_t cond;
++   pthread_mutex_t mutex;
+ #endif
+ };
+ 
+@@ -57,7 +59,8 @@
+    pthread_condattr_t condattr;
+    if (pthread_condattr_init(&condattr) == 0) {
+       if ((pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC) == 0) &&
+-         (pthread_cond_init(&cond->cond, &condattr) == 0)) {
++         (pthread_cond_init(&cond->cond, &condattr) == 0) &&
++         (pthread_mutex_init(&cond->mutex, NULL) == 0)) {
+          ret = thrd_success;
+       }
+ 
+@@ -77,6 +80,7 @@
+    // Do nothing
+ #else
+    pthread_cond_destroy(&cond->cond);
++   pthread_mutex_destroy(&cond->mutex);
+ #endif
+ }
+ 
+@@ -107,21 +111,20 @@
+ }
+ 
+ static inline int
+-u_cnd_monotonic_timedwait(struct u_cnd_monotonic *cond, mtx_t *mtx, const struct timespec *abs_time)
++u_cnd_monotonic_timedwait(struct u_cnd_monotonic *cond, const struct timespec *abs_time)
+ {
+    assert(cond != NULL);
+-   assert(mtx != NULL);
+    assert(abs_time != NULL);
+ 
+ #ifdef _WIN32
+    const uint64_t future = (abs_time->tv_sec * 1000) + (abs_time->tv_nsec / 1000000);
+    const uint64_t now = os_time_get_nano() / 1000000;
+    const DWORD timeout = (future > now) ? (DWORD)(future - now) : 0;
+-   if (SleepConditionVariableCS(&cond->condvar, mtx, timeout))
++   if (SleepConditionVariableCS(&cond->condvar, &cond->mutex, timeout))
+       return thrd_success;
+    return (GetLastError() == ERROR_TIMEOUT) ? thrd_timedout : thrd_error;
+ #else
+-   int rt = pthread_cond_timedwait(&cond->cond, mtx, abs_time);
++   int rt = pthread_cond_timedwait(&cond->cond, &cond->mutex, abs_time);
+    if (rt == ETIMEDOUT)
+       return thrd_timedout;
+    return (rt == 0) ? thrd_success : thrd_error;
+@@ -129,16 +132,15 @@
+ }
+ 
+ static inline int
+-u_cnd_monotonic_wait(struct u_cnd_monotonic *cond, mtx_t *mtx)
++u_cnd_monotonic_wait(struct u_cnd_monotonic *cond)
+ {
+    assert(cond != NULL);
+-   assert(mtx != NULL);
+ 
+ #ifdef _WIN32
+-   SleepConditionVariableCS(&cond->condvar, mtx, INFINITE);
++   SleepConditionVariableCS(&cond->condvar, &cond->mutex, INFINITE);
+    return thrd_success;
+ #else
+-   return (pthread_cond_wait(&cond->cond, mtx) == 0) ? thrd_success : thrd_error;
++   return (pthread_cond_wait(&cond->cond, &cond->mutex) == 0) ? thrd_success : thrd_error;
+ #endif
+ }
+ 
+--- a/src/egl/drivers/dri2/egl_dri2.h
++++ b/src/egl/drivers/dri2/egl_dri2.h
+@@ -91,6 +91,7 @@
+ #include "eglsurface.h"
+ #include "eglsync.h"
+ 
++#include "util/cnd_monotonic.h"
+ #include "util/bitset.h"
+ #include "util/u_dynarray.h"
+ #include "util/u_vector.h"
+@@ -424,9 +425,9 @@
+ 
+ struct dri2_egl_sync {
+    _EGLSync base;
+-   mtx_t mutex;
+-   cnd_t cond;
++   pthread_mutex_t mutex;
++   struct u_cnd_monotonic cond;
+    int refcount;
+    void *fence;
+ };
+ 
+--- a/src/egl/drivers/dri2/egl_dri2.c
++++ b/src/egl/drivers/dri2/egl_dri2.c
+@@ -36,6 +36,8 @@
+ #include <string.h>
+ #include <time.h>
+ #include <unistd.h>
+ #include <c11/threads.h>
++#include <pthread.h>
++#include "util/cnd_monotonic.h"
+ #ifdef HAVE_LIBDRM
+ #include <xf86drm.h>
+@@ -3357,7 +3357,7 @@
+    if (p_atomic_dec_zero(&dri2_sync->refcount)) {
+       switch (dri2_sync->base.Type) {
+       case EGL_SYNC_REUSABLE_KHR:
+-         cnd_destroy(&dri2_sync->cond);
++         u_cnd_monotonic_destroy(&dri2_sync->cond);
+          break;
+       case EGL_SYNC_NATIVE_FENCE_ANDROID:
+          if (dri2_sync->base.SyncFd != EGL_NO_NATIVE_FENCE_FD_ANDROID)
+@@ -3383,7 +3383,6 @@
+    struct dri2_egl_context *dri2_ctx = dri2_egl_context(ctx);
+    struct dri2_egl_sync *dri2_sync;
+    EGLint ret;
+-   pthread_condattr_t attr;
+ 
+    dri2_sync = calloc(1, sizeof(struct dri2_egl_sync));
+    if (!dri2_sync) {
+@@ -3423,25 +3422,14 @@
+       break;
+ 
+    case EGL_SYNC_REUSABLE_KHR:
+-      /* initialize attr */
+-      ret = pthread_condattr_init(&attr);
+-
+-      if (ret) {
+-         _eglError(EGL_BAD_ACCESS, "eglCreateSyncKHR");
+-         goto fail;
+-      }
+-
+-      /* change clock attribute to CLOCK_MONOTONIC */
+-      ret = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+-
+-      if (ret) {
+-         _eglError(EGL_BAD_ACCESS, "eglCreateSyncKHR");
+-         goto fail;
+-      }
+-
+-      ret = pthread_cond_init(&dri2_sync->cond, &attr);
++      /* u_cnd_monotonic_init() wraps pthread_condattr_setclock(CLOCK_MONOTONIC).
++       * With glibc's native <threads.h>, cnd_t is an opaque struct rather than a
++       * pthread_cond_t typedef, so this must not call pthread_cond_init()
++       * directly on it.
++       */
++      ret = u_cnd_monotonic_init(&dri2_sync->cond);
+ 
+-      if (ret) {
++      if (ret != thrd_success) {
+          _eglError(EGL_BAD_ACCESS, "eglCreateSyncKHR");
+          goto fail;
+       }
+@@ -3489,7 +3477,7 @@
+        dri2_sync->base.SyncStatus == EGL_UNSIGNALED_KHR) {
+       dri2_sync->base.SyncStatus = EGL_SIGNALED_KHR;
+       /* unblock all threads currently blocked by sync */
+-      err = cnd_broadcast(&dri2_sync->cond);
++      err = u_cnd_monotonic_broadcast(&dri2_sync->cond);
+ 
+       if (err) {
+          _eglError(EGL_BAD_ACCESS, "eglDestroySyncKHR");
+@@ -3586,9 +3574,7 @@
+ 
+       /* if timeout is EGL_FOREVER_KHR, it should wait without any timeout.*/
+       if (timeout == EGL_FOREVER_KHR) {
+-         mtx_lock(&dri2_sync->mutex);
+-         cnd_wait(&dri2_sync->cond, &dri2_sync->mutex);
+-         mtx_unlock(&dri2_sync->mutex);
++         ret = u_cnd_monotonic_wait(&dri2_sync->cond);
+       } else {
+          /* if reusable sync has not been yet signaled */
+          if (dri2_sync->base.SyncStatus != EGL_SIGNALED_KHR) {
+@@ -3613,9 +3599,7 @@
+                expire.tv_nsec -= 1000000000L;
+             }
+ 
+-            mtx_lock(&dri2_sync->mutex);
+-            ret = cnd_timedwait(&dri2_sync->cond, &dri2_sync->mutex, &expire);
+-            mtx_unlock(&dri2_sync->mutex);
++            ret = u_cnd_monotonic_timedwait(&dri2_sync->cond, &expire);
+ 
+             if (ret == thrd_timedout) {
+                if (dri2_sync->base.SyncStatus == EGL_UNSIGNALED_KHR) {
+@@ -3650,7 +3634,7 @@
+    dri2_sync->base.SyncStatus = mode;
+ 
+    if (mode == EGL_SIGNALED_KHR) {
+-      ret = cnd_broadcast(&dri2_sync->cond);
++      ret = u_cnd_monotonic_broadcast(&dri2_sync->cond);
+ 
+       /* fail to broadcast */
+       if (ret)
