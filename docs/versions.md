@@ -74,6 +74,8 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 | wayland | 1.26.0 | wayland-1.26.0.tar.xz | 64176eaa46e4969903e286f8e5ef8331affc17fdf03ac9b58381d2b23162b7a3 | https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.26.0/downloads/wayland-1.26.0.tar.xz |
 | waylandprotocols | 1.49 | wayland-protocols-1.49.tar.xz | ec4c8f74942d6dff7ace8b4ce4764f0ef9ff618a935d974ea77edee2ad240b14 | https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.49/downloads/wayland-protocols-1.49.tar.xz |
 | pixman | 0.46.4 | pixman-0.46.4.tar.xz | a098c33924754ad43f981b740f6d576c70f9ed1006e12221b1845431ebce1239 | https://cairographics.org/releases/pixman-0.46.4.tar.xz |
+| jinja2 | 3.1.6 | jinja2-3.1.6.tar.gz | 0137fb05990d35f1275a587e9aee6d56da821fc83491a0fb838183be43f66d6d | https://files.pythonhosted.org/packages/source/j/jinja2/jinja2-3.1.6.tar.gz |
+| libpng | 1.6.50 | libpng-1.6.50.tar.xz | 4df396518620a7aa3651443e87d1b2862e4e88cad135a8b93423e01706232307 | https://download.sourceforge.net/libpng/libpng-1.6.50.tar.xz |
 | cairo | 1.18.6 | cairo-1.18.6.tar.xz | 1c767308174337a74694da0f3ec069c271452163a1ef4540964c50c301f157d4 | https://cairographics.org/releases/cairo-1.18.6.tar.xz |
 | libevdev | 1.13.7 | libevdev-1.13.7.tar.xz | 0caf824971108f15bb2ad356433bae198d7d3bf1e82d43f63626e069e060bfa6 | https://www.freedesktop.org/software/libevdev/libevdev-1.13.7.tar.xz |
 | libudevzero | 1.0.5 | libudev-zero-1.0.5.tar.gz | bf4372f79ddbe6b0e266a3d2994ffac7018a7edf4f87632aecb5176565d96138 | https://github.com/illiliti/libudev-zero/archive/refs/tags/1.0.5.tar.gz |
@@ -81,6 +83,26 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 | libxkbcommon | 1.13.2 | libxkbcommon-1.13.2.tar.gz | acc4d5f7c3cbba5f9f8d08d8bdbeede84ecede46792f47929aa9321873385528 | https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.13.2.tar.gz |
 | seatd | 0.9.3 | seatd-0.9.3.tar.gz | 302564d54d8e28191fadfd734f2675ecb0c9e0615a58011b89ef15dfa4dbaa96 | https://git.sr.ht/~kennylevinsen/seatd/archive/0.9.3.tar.gz |
 | libglvnd | 1.7.0 | libglvnd-1.7.0.tar.gz | 8797914ff69e62d7d89b331cab311b29fff5cfaddae5aae09695a7ccbaf353d7 | https://gitlab.freedesktop.org/glvnd/libglvnd/-/archive/v1.7.0/libglvnd-1.7.0.tar.gz |
+| freetype | 2.13.3 | freetype-2.13.3.tar.xz | 0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289 | https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz |
+| gperf | 3.1 | gperf-3.1.tar.gz | 588546b945bba4b70b6a3a616e80b4ab466e3f33024a352fc2198112cdbb3ae2 | https://ftp.gnu.org/gnu/gperf/gperf-3.1.tar.gz |
+| fontconfig | 2.15.0 | fontconfig-2.15.0.tar.xz | 63a0658d0e06e0fa886106452b58ef04f21f58202ea02a94c39de0d3335d7c0e | https://www.freedesktop.org/software/fontconfig/release/fontconfig-2.15.0.tar.xz |
+| pcre2 | 10.45 | pcre2-10.45.tar.gz | 0e138387df7835d7403b8351e2226c1377da804e0737db0e071b48f07c9d12ee | https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.45/pcre2-10.45.tar.gz |
+| glib | 2.84.0 | glib-2.84.0.tar.xz | f8823600cb85425e2815cfad82ea20fdaa538482ab74e7293d58b3f64a5aff6a | https://download.gnome.org/sources/glib/2.84/glib-2.84.0.tar.xz |
+| harfbuzz | 8.5.0 | harfbuzz-8.5.0.tar.xz | 77e4f7f98f3d86bf8788b53e6832fb96279956e1c3961988ea3d4b7ca41ddc27 | https://github.com/harfbuzz/harfbuzz/releases/download/8.5.0/harfbuzz-8.5.0.tar.xz |
+| fribidi | 1.0.16 | fribidi-1.0.16.tar.xz | 1b1cde5b235d40479e91be2f0e88a309e3214c8ab470ec8a2744d82a5a9ea05c | https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz |
+| pango | 1.54.0 | pango-1.54.0.tar.xz | 8a9eed75021ee734d7fc0fdf3a65c3bba51dfefe4ae51a9b414a60c70b2d1ed8 | https://download.gnome.org/sources/pango/1.54/pango-1.54.0.tar.xz |
+| dejavufonts | 2.37 | dejavu-fonts-ttf-2.37.tar.bz2 | fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7 | https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2 |
+| hwdata | 0.411 | hwdata-0.411.tar.gz | 0b0508d1f17014aeb216f1cab9216f1377fd7c211ac94e0498c234e1e4a468d5 | http://deb.debian.org/debian/pool/main/h/hwdata/hwdata_0.411.orig.tar.gz |
+| libdisplayinfo | 0.2.0 | libdisplay-info-0.2.0.tar.gz | f7331fcaf5527251b84c8fb84238d06cd2f458422ce950c80e86c72927aa8c2b | https://gitlab.freedesktop.org/emersion/libdisplay-info/-/archive/0.2.0/libdisplay-info-0.2.0.tar.gz |
+| wlroots | 0.19.0 | wlroots-0.19.0.tar.gz | 967f3112c82e8ea18cbdc513e22196b30ccc9fad3fb836f1cff80312c66fab96 | https://gitlab.freedesktop.org/wlroots/wlroots/-/archive/0.19.0/wlroots-0.19.0.tar.gz |
+| jsonc | 0.19 | json-c-0.19.tar.gz | 37ad0249902e301bd9052bf712e511fcc6acff4ecaad4b5900aad9ce564e26de | https://github.com/json-c/json-c/releases/download/json-c-0.19-20260627/json-c-0.19.tar.gz |
+| sway | 1.11 | sway-1.11.tar.gz | 034ec4519326d6af5275814700dde46e852c5174614109affe4c86b2fbee062a | https://github.com/swaywm/sway/archive/refs/tags/1.11.tar.gz |
+| tllist | 1.1.0 | tllist-1.1.0.tar.gz | 85d33ecfa67b47ddf9586fda37b74d6f09c5b630275efdda6ab9d044e5da0ac2 | http://deb.debian.org/debian/pool/main/t/tllist/tllist_1.1.0.orig.tar.gz |
+| libutf8proc | 2.11.3 | libutf8proc-2.11.3.tar.gz | abfed50b6d4da51345713661370290f4f4747263ee73dc90356299dfc7990c78 | http://deb.debian.org/debian/pool/main/u/utf8proc/utf8proc_2.11.3.orig.tar.gz |
+| scdoc | 1.11.5 | scdoc-1.11.5.tar.xz | f494b538e1d92490026a9cdd40b58e3025553e69dd524f3f12befd6fb1e3ed27 | http://deb.debian.org/debian/pool/main/s/scdoc/scdoc_1.11.5.orig.tar.xz |
+| fcft | 3.3.3 | fcft-3.3.3.tar.xz | 67c587e9400405749c700d6f19e5bf6f1607195e5740f90688425073451c6983 | http://deb.debian.org/debian/pool/main/f/fcft/fcft_3.3.3.orig.tar.xz |
+| foot | 1.28.0 | foot-1.28.0.tar.gz | 4296be402b5684d049534598e69db92b918f92beac9dab76b585207045f0b037 | https://codeberg.org/dnkl/foot/archive/1.28.0.tar.gz |
+| mako | 1.11.0 | mako-1.11.0.tar.gz | e97eb5bd0dc6a9159019949f48b3db4e8781b56bd6377bd65827e1cb440a7def | https://github.com/emersion/mako/releases/download/v1.11.0/mako-1.11.0.tar.gz |
 | mesa | 23.3.6 | mesa-23.3.6.tar.xz | cd3d6c60121dea73abbae99d399dc2facaecde1a8c6bd647e6d85410ff4b577b | https://mesa.freedesktop.org/archive/mesa-23.3.6.tar.xz |
 
 ## Phase 12 additions (pinned 2026-09-24)

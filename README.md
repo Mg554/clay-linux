@@ -145,17 +145,22 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 - [x] Driver hardening — `meson_()` gained a `meson_patch` hook (applied *after* unpack, since the driver re-extracts the tarball and previously clobbered patches); the kernel block now fails loudly with the script to run if `/build/bzImage` is absent, instead of a bare `cp: cannot stat`; `CLAY_PKGS` accepts both `pkg` and `CLAY_PKGS=pkg` forms; three live-installs (libffi, libevdev, expat) are now guarded by `if want`.
 - [x] Phase 12 packaging + verification — **63 `.clay` + 63 `.sig`**; all 63 verified to decompress cleanly (no truncated artifacts). `pkg-closure.sh` → *dependency closure holds over 63 packages*; `verify-repo.sh` → **13 passed, 0 failed**. Renderer is `swrast`, confirmed via `eglinfo` in a Wayland/surfaceless session — there is no GLX (`-Dglx=disabled`, no X11), so `glxinfo` cannot run — **Phase 12 complete (2026-09-26)**
 
-### Phase 13 — Text stack & first Wayland session (APPROVED, not started)
-> **Roadmap v2, approved 2026-09-25.** Full rationale in `docs/GUI.md`.
-> `cairo (rebuild) → freetype → fontconfig → harfbuzz → fribidi → pango → dejavu-fonts → wlroots → sway → foot → mako → bemenu + session-launch script`
-- [ ] **Rebuild `cairo`** with `-Dfreetype=enabled -Dfontconfig=enabled`. It is currently staged with both **disabled**, so it cannot render text; pango links cairo, so pango must not be built against it as-is. Rebuild in place — do not ship two cairo versions.
-- [ ] Text stack — `freetype 2.13.x`, `fontconfig 2.15.x`, `harfbuzz`, `fribidi`, `pango 1.51.x`. Moved forward from the old Phase 14: `foot` needs freetype+fontconfig and sway's status bar needs pango, so the original Phase 13 was not buildable.
-- [ ] Font data — `dejavu-fonts`. Not optional: freetype/fontconfig are only rasterisers, and with no font file `foot` renders tofu (a failure that is routinely misdiagnosed as a foot bug).
-- [ ] Wayland compositor — `wlroots 0.17.x` (GLES2 via Mesa's swrast, DRM backend) then `sway 1.9.x`. Both are Meson, so Phase 12's build system carries over.
-- [ ] Session tools — `foot 1.18.x` (terminal), `mako 1.8.x` (notifications), `bemenu 1.3.x` (launcher; C, fewer deps than wofi). **No `waybar`** — sway's built-in `swaybar` covers it.
-- [ ] **Session-launch script** (new scope) — a compositor needs `XDG_RUNTIME_DIR` (0700), `XDG_SESSION_TYPE=wayland`, and `LIBSEAT_BACKEND` set; none of that plumbing exists in CLAY yet.
-- [ ] `seatd` wired into init so a seat exists without logind; boot sway in QEMU with `-device virtio-gpu-pci` (no host `virgl=on` needed — swrast renders in software), then `eglinfo` should report the `swrast` renderer, open foot, run `nano` and `clay-pkg list`, confirm glyphs are not tofu.
-- [ ] Optional kernel tweak — `CONFIG_DRM_FBDEV_EMULATION` is currently unset; without it, exiting sway can leave the VT console blank and force a reboot.
+### Phase 13 — Text stack & first Wayland session
+> **Roadmap v2, approved 2026-09-26.** Full rationale in `docs/GUI.md`.
+> `cairo(rebuild) → freetype → fontconfig → pcre2 → glib → harfbuzz → fribidi → pango → dejavu-fonts → wlroots → sway → foot`
+- [x] **Rebuilt `cairo` with text** — `-Dfreetype=enabled -Dfontconfig=enabled`. The Phase 12 cairo had both disabled and could not render text. Confirmed by the generated `cairo-features.h`: `CAIRO_HAS_FT_FONT 1` **and** `CAIRO_HAS_PNG_FUNCTIONS 1` (PNG was also re-enabled for swaybar backgrounds, via a new libpng).
+- [x] Text stack built — `freetype 2.13.3`, `fontconfig 2.15.0`, `pcre2 10.45`, `glib 2.84.0`, `harfbuzz 8.5.0`, `fribidi 1.0.16`, `pango 1.54.0`. Proof: pango's configure reports **`Font backends : freetype`**. `glib` was pulled forward from Phase 15 because pango hard-requires it.
+- [x] Font data — `dejavu-fonts 2.37` (the TTF binaries ship as a *separate* release asset; the source tarball has no `.ttf` at all). `DejaVuSansMono.ttf` + `DejaVuSans.ttf` on disk, so no tofu.
+- [x] **wlroots 0.19.0** — 4.6 MB. glues2 + gbm + DRM/libinput backends, session enabled.
+- [x] **sway 1.11** — 5.7 MB, `swaybar` on (needs pango — the whole point of the cairo rebuild).
+- [x] **foot 1.28.0** — 3.2 MB terminal, links `libfreetype`, `libfontconfig`, `libharfbuzz`, `libfcft` directly. `libutf8proc` (CMake-only, CLAY has no cmake) avoided via foot's own `-Dgrapheme-clustering=disabled`, so foot falls back to code-point rather than grapheme-cluster selection — a documented limitation.
+- [x] Build-time-only deps — `gperf 3.1`, `hwdata 0.411` (PCI/USB/Plug-and-Play ID tables), `libdisplay-info 0.2.0`, `json-c 0.19`, `libpng 1.6.50`, `scdoc 1.11.5`, `tllist 1.1.0`, `fcft 3.3.3`. None are packaged as `.clay` except those that are genuine runtime deps.
+- [x] Pin expansion — 66 → **86 verified sha256 sources**, all re-fetched and verified.
+- [x] **Phase 13 packaging + verification** — **80 `.clay` + 80 `.sig`**, all 80 verified to decompress cleanly. `pkg-closure.sh` → *dependency closure holds over 80 packages*; `verify-repo.sh` → **13 passed, 0 failed** — **Phase 13 complete (2026-09-26)**
+- [ ] **QEMU boot verification (pending)** — boot the installed system with `-device virtio-gpu-pci`, confirm `eglinfo` reports the `swrast` renderer and that sway draws non-tofu glyphs. This is the one P13 deliverable not yet executed.
+
+### Known gap
+- **mako (notification daemon) is not built.** Its meson hard-requires an sd-bus provider (`libsystemd`, `libelogind`, or `basu`); CLAY has no systemd and uses seatd rather than elogind, so only `basu` would do — and basu's sole upstream (`gitlab.freedesktop.org`) is behind an anti-bot wall, and it is packaged in no reachable suite. mako is a leaf utility; sway/foot/pango/cairo are unaffected. The driver block is present but commented out, so pinning basu later needs no other change.
 
 **Roadmap v2 (approved 2026-09-25) — Phases 14–18**
 

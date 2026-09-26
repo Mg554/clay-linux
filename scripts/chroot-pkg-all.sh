@@ -128,6 +128,14 @@ auto() {
         > configure.log 2>&1
     make -j "$jobs" > make.log 2>&1
     make install DESTDIR="$stage" > install.log 2>&1
+    # Opt-in live-install (CLAY_LIVE=name) for packages that later builds in the
+    # SAME run must find via pkg-config.  Historically only meson_() live-installed,
+    # so a plain auto() package is staged and packed but never visible to the
+    # rootfs — which silently sends glib to download a pcre2 wrap subproject.
+    if [ "${CLAY_LIVE:-}" = "$name" ]; then
+        cp -a "$stage/." /
+        ldconfig 2>/dev/null || true
+    fi
     printf "%s|%s|%s\n" "$name" "$ver" "$deps" >> "$BUILT"
 }
 
@@ -136,6 +144,12 @@ auto() {
 # install into the rootfs so chained builds in the same run can use headers/.pc.
 meson_() {
     local name=$1 ver=$2 tarball=$3 deps=$4 srcdir=$5; shift 5
+    # Clear any pending patch on EVERY exit path, including the filtered-out one.
+    # meson_patch is a global; if this function returns early (package filtered out
+    # by CLAY_PKGS) without clearing it, the patch leaks into the next meson_() call
+    # and is applied to the wrong source tree.
+    local patch_file=${meson_patch:-}
+    meson_patch=
     want "$name" || return 0
     echo "== pkg: $name $ver =="
     local stage=$STAGE/$name
@@ -145,8 +159,7 @@ meson_() {
     cd "$srcdir" && rm -rf build
     # Optional source patch, applied after unpack and before configure.  Set the
     # meson_patch global before calling meson_ (e.g. meson_patch=/sources/foo.patch).
-    local patch_file=${meson_patch:-}
-    meson_patch=
+    # It is captured and cleared at the top of this function, on every exit path.
     if [ -n "$patch_file" ]; then
         patch -p1 < "$patch_file" > patch.log 2>&1 || {
             echo "FAIL: patch $patch_file did not apply cleanly" >&2
@@ -847,11 +860,346 @@ CFLAGS="${CFLAGS} -Uunix" meson_ seatd 0.9.3 seatd-0.9.3.tar.gz glibc seatd-0.9.
 meson_ libglvnd 1.7.0 libglvnd-1.7.0.tar.gz glibc libglvnd-v1.7.0-faa23f21fc677af5792825dc30cb1ccef4bf33a6 \
     -Dx11=disabled
 
-# cairo (meson) — needs pixman; disable fontconfig/freetype/xlib/xcb/png/glib/tests
-meson_ cairo 1.18.6 cairo-1.18.6.tar.xz pixman cairo-1.18.6 \
-    -Dfontconfig=disabled -Dfreetype=disabled -Dpng=disabled -Dglib=disabled \
+# cairo (meson) — Phase 12's text-less build. NOTE this is superseded in Phase 13 by
+# the text-enabled rebuild further down, which now runs BEFORE pango. It is kept
+# here only so a Phase-12-only build (no freetype) still produces a usable cairo.
+if want cairo; then
+case " ${CLAY_PKGS:-} " in
+  "  ") ;;   # full run: the Phase 13 text-enabled cairo is built later instead
+  *cairo*) meson_ cairo 1.18.6 cairo-1.18.6.tar.xz pixman cairo-1.18.6 \
+                -Dfontconfig=disabled -Dfreetype=disabled -Dpng=disabled -Dglib=disabled \
+                -Dxlib=disabled -Dxcb=disabled -Dtests=disabled -Dspectre=disabled \
+                -Dquartz=disabled -Dtee=disabled -Ddwrite=disabled -Dlzo=disabled ;;
+esac
+fi
+
+# --- Phase 13: text/font stack, then the first Wayland session -----------
+# Order matters and is NOT alphabetical: this is a strict dependency chain.
+#   freetype → fontconfig → glib → harfbuzz → fribidi → pango
+#            → cairo (rebuilt with freetype+fontconfig) → wlroots → sway
+# pango hard-requires glib, so glib is pulled forward from Phase 15 here.
+
+# freetype (meson) — Phase 13 spike. The text stack starts here: every later
+# text package (fontconfig, harfbuzz, pango, foot) links against freetype.
+# bzip2/brotli/harfbuzz/png are off: we have zlib, and the rest are absent.
+meson_ freetype 2.13.3 freetype-2.13.3.tar.xz glibc freetype-2.13.3 \
+    -Dbzip2=disabled -Dharfbuzz=disabled -Dbrotli=disabled \
+    -Dpng=disabled -Dzlib=enabled -Dmmap=enabled -Dtests=disabled
+
+# gperf (autotools) — BUILD-TIME ONLY. fontconfig's meson needs the gperf binary
+# to regenerate its config-language lexer; the subproject fallback would need git,
+# which the chroot does not have. Installed into the rootfs but deliberately NOT
+# packaged as a .clay: gperf is not needed at runtime.
+if want gperf; then
+echo "== pkg: gperf 3.1 (build-time tool, not packaged) =="
+cd /build
+unpack gperf-3.1.tar.gz
+cd gperf-3.1
+./configure --prefix=/usr > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+make install > install.log 2>&1
+ldconfig 2>/dev/null || true
+fi
+
+# fontconfig (meson) — needs expat; no docs/tests (no xsltproc/gettext in chroot)
+meson_ fontconfig 2.15.0 fontconfig-2.15.0.tar.xz "expat,freetype" fontconfig-2.15.0 \
+    -Ddoc=disabled -Ddoc-txt=disabled -Ddoc-man=disabled -Ddoc-pdf=disabled \
+    -Ddoc-html=disabled -Dnls=disabled -Dtests=disabled -Dtools=disabled \
+    -Ddefault-hinting=full
+
+# pcre2 (autotools) — glib hard-requires it for its regex engine.
+# CLAY_LIVE=pcre2: auto() stages + packs but does not live-install by default,
+# and glib needs libpcre2-8.pc in the rootfs to find pcre2 instead of trying to
+# download the pcre2 wrap subproject (impossible in the hermetic chroot).
+CLAY_LIVE=pcre2
+auto pcre2 10.45 pcre2-10.45.tar.gz glibc
+CLAY_LIVE=
+
+# glib (meson) — pulled forward from Phase 15: pango hard-requires glib, and pango
+# is required by sway's status bar. introspection OFF: gobject-introspection is a
+# two-stage bootstrap we do not need for a headless session (defer to Phase 15).
+# Option TYPES verified against glib-2.84.0/meson.options — several are features
+# (take disabled/enabled/auto), others are booleans (take true/false). Passing the
+# wrong form aborts configure with "value disabled is not boolean".
+meson_ glib 2.84.0 glib-2.84.0.tar.xz "pcre2,libffi" glib-2.84.0 \
+    -Dintrospection=disabled -Dtests=false -Ddocumentation=false \
+    -Dman=false -Dman-pages=disabled -Dnls=disabled -Dselinux=disabled \
+    -Dlibmount=enabled -Dlibelf=disabled -Dsysprof=disabled \
+    -Dglib_debug=disabled -Dglib_assert=false -Dglib_checks=false \
+    -Ddtrace=disabled -Dsystemtap=disabled -Dgtk_doc=false \
+    -Dxattr=false -Dbsymbolic_functions=false -Dmultiarch=false
+
+# harfbuzz (meson) — needs freetype + glib; no ICU/graphite/cairo (font shaping only)
+meson_ harfbuzz 8.5.0 harfbuzz-8.5.0.tar.xz "freetype,glib" harfbuzz-8.5.0 \
+    -Dglib=enabled -Dgobject=disabled -Dcairo=disabled -Dicu=disabled \
+    -Dgraphite=disabled -Dfreetype=enabled -Dtests=disabled -Ddocs=disabled \
+    -Dbenchmark=disabled -Dutilities=disabled -Dintrospection=disabled
+
+# fribidi (meson) — standalone; the only BiDi renderer harfbuzz can use here.
+# Option types are BOOLEAN here (docs/bin/tests/deprecated), not features.
+meson_ fribidi 1.0.16 fribidi-1.0.16.tar.xz glibc fribidi-1.0.16 \
+    -Ddocs=false -Dtests=false -Dbin=false -Ddeprecated=false
+
+# libpng — required by cairo's PNG surface, which swaybar needs: with
+# HAVE_GDK_PIXBUF unset, swaybar's image.c falls back to
+# cairo_image_surface_create_from_png(). zlib is already present.
+#
+# libpng 1.6.50 dropped meson and builds with CMake, which CLAY does not have, but it
+# still ships a PRE-GENERATED autotools ./configure in the release tarball — so the
+# normal `auto` helper works. (Meson was never an option: 1.6.47+ are all CMake.)
+# CLAY_LIVE=libpng: cairo needs libpng16.pc in the rootfs at configure time.
+CLAY_LIVE=libpng
+auto libpng 1.6.50 libpng-1.6.50.tar.xz zlib
+CLAY_LIVE=
+
+# cairo (REBUILD, text-enabled) — Phase 13. MUST come BEFORE pango: pango's meson
+# enumerates cairo's font backends and hard-errors with "No Cairo font backends found"
+# if cairo has no freetype/fontconfig backend. Building the Phase 12 text-less cairo
+# here first (as this block originally did) makes pango unbuildable.
+# This replaces the Phase 12 block in a full run — do NOT ship two cairo versions.
+# -Dpng=enabled: swaybar loads its background image through cairo's PNG surface.
+meson_ cairo 1.18.6 cairo-1.18.6.tar.xz "pixman,freetype,fontconfig,libpng" cairo-1.18.6 \
+    -Dfontconfig=enabled -Dfreetype=enabled -Dpng=enabled -Dglib=disabled \
     -Dxlib=disabled -Dxcb=disabled -Dtests=disabled -Dspectre=disabled \
     -Dquartz=disabled -Dtee=disabled -Ddwrite=disabled -Dlzo=disabled
+# cairo's Meson build emits ONLY the enabled CAIRO_HAS_* macros into the generated
+# cairo-features.h; disabled ones are left undefined instead of defined to 0, which
+# is not the convention cairo's own autotools/CMake paths follow. sway compiles with
+# -Werror=undef and cairo.h does `#if CAIRO_HAS_PNG_FUNCTIONS`, so the undefined
+# macro is a hard error. Define any macro cairo.h tests but cairo-features.h omits
+# as 0, so the header is self-consistent for -Werror=undef consumers.
+if want cairo; then
+f=/usr/include/cairo/cairo-features.h
+for m in $(grep -oE 'CAIRO_HAS_[A-Z0-9_]+' /usr/include/cairo/cairo.h | sort -u); do
+    grep -q "^#define $m " "$f" 2>/dev/null || printf '\n#define %s 0\n' "$m" >> "$f"
+done
+fi
+
+# pango (meson) — the full text stack: glib + harfbuzz + fribidi + freetype +
+# fontconfig + a text-enabled cairo. This is what finally lets pango (and therefore
+# swaybar) draw text.
+# Option types verified against pango-1.54.0/meson_options.txt: documentation and
+# gtk_doc are BOOLEANS (true/false); introspection/sysprof/libthai/cairo/xft/freetype
+# are FEATURES (disabled/enabled/auto). xft is DISABLED: it is the X11 font backend
+# and CLAY has no X11 — pango's own meson.build guards it with
+# "required: get_option('xft')", so disabled means pangoxft is simply not built.
+meson_ pango 1.54.0 pango-1.54.0.tar.xz "glib,harfbuzz,fribidi,freetype,fontconfig,cairo" pango-1.54.0 \
+    -Ddocumentation=false -Dgtk_doc=false -Dintrospection=disabled \
+    -Dbuild-testsuite=false -Dbuild-examples=false -Dsysprof=disabled \
+    -Dlibthai=disabled -Dcairo=enabled -Dxft=disabled -Dfreetype=enabled \
+    -Dfontconfig=enabled
+
+# dejavu-fonts — FONT DATA, not a library. freetype/fontconfig are only rasterisers;
+# with no font file on disk foot renders tofu, which is routinely misdiagnosed as a
+# foot bug. NOTE: the TTF binaries ship as a SEPARATE release asset
+# (dejavu-fonts-ttf-2.37.tar.bz2); the plain dejavu-fonts-2.37 source tarball
+# contains no .ttf files at all.
+if want dejavufonts; then
+echo "== pkg: dejavufonts 2.37 =="
+cd /build
+rm -rf dejavu-fonts-ttf-2.37 && tar --no-same-owner -xjf /sources/dejavu-fonts-ttf-2.37.tar.bz2
+mkdir -p "$STAGE/dejavufonts/usr/share/fonts/truetype/dejavu"
+cp -a dejavu-fonts-ttf-2.37/ttf/DejaVuSansMono*.ttf \
+      "$STAGE/dejavufonts/usr/share/fonts/truetype/dejavu/"
+cp -a dejavu-fonts-ttf-2.37/ttf/DejaVuSans.ttf \
+      "$STAGE/dejavufonts/usr/share/fonts/truetype/dejavu/"
+cp -a "$STAGE/dejavufonts/." /
+ldconfig 2>/dev/null || true
+printf "dejavufonts|2.37|glibc\n" >> "$BUILT"
+fi
+
+# hwdata (build-time DATA) — the PCI/USB hardware ID tables. wlroots' DRM backend
+# hard-requires it (native: true, so build-time only — it is NOT a runtime dep).
+# Fetches from the Debian source mirror: www.freedesktop.org sits behind an anti-bot
+# wall (HTTP 418) and gitlab.freedesktop.org behind Anubis (returns an HTML login
+# page instead of a tarball), so neither release URL is usable from this host.
+if want hwdata; then
+echo "== pkg: hwdata 0.411 (build-time data, not packaged) =="
+cd /build
+rm -rf vcrhonek-hwdata-2dbc359 && tar --no-same-owner -xf /sources/hwdata-0.411.tar.gz
+d=$(ls -d vcrhonek-hwdata-* 2>/dev/null | head -1)
+mkdir -p /usr/share/hwdata
+# Copy EVERY .ids file, not a hand-picked list: wlroots wants pci.ids/usb.ids, and
+# libdisplay-info additionally requires pnp.ids to exist (it hard-errors otherwise,
+# even though it declares the dependency as required:false).
+cp -a "$d"/*.ids /usr/share/hwdata/
+# hwdata ships NO pkg-config file upstream (it is pure data), but both wlroots and
+# libdisplay-info call dependency('hwdata') and then
+# hwdata.get_variable(pkgconfig: 'pkgdatadir'). Provide that file ourselves — the
+# standard way to make a data-only package discoverable. Without it meson reports
+# 'Dependency "hwdata" not found (tried pkg-config)'.
+mkdir -p /usr/lib64/pkgconfig
+cat > /usr/lib64/pkgconfig/hwdata.pc <<'PCEOF'
+prefix=/usr
+exec_prefix=${prefix}
+datadir=${prefix}/share
+pkgdatadir=${datadir}/hwdata
+
+Name: hwdata
+Description: Hardware ID databases (PCI, USB, Plug and Play)
+Version: 0.411
+Cflags:
+Libs:
+PCEOF
+fi
+
+# libdisplay-info (meson) — EDID/display metadata parser; wlroots' DRM backend
+# requires it. NOTE: 0.2.0 declares NO meson options (no meson_options.txt, no
+# option() calls), so pass no -D flags at all — any of them aborts configure.
+meson_ libdisplay-info 0.2.0 libdisplay-info-0.2.0.tar.gz glibc libdisplay-info-0.2.0
+
+# wlroots (meson) — the compositor library. GLES2 via Mesa's swrast, DRM backend.
+# X11/DRM/libinput extras off; no xwayland (Phase 18), no wayland-protocols extras.
+# srcdir mismatch: extracts to wlroots-0.19.0
+# Option types/choices verified against wlroots-0.19.0/meson.options:
+#   renderers  choices: [auto, gles2, vulkan]        <- NO pixman in 0.19
+#   backends   choices: [auto, drm, libinput, x11]    <- x11 excluded (no X11)
+#   allocators choices: [auto, gbm, udmabuf]
+# The pixman SOFTWARE renderer is always built as a fallback (not gated by the
+# renderers option), and udmabuf needs CONFIG_DRM_UDMABUF, which our kernel does NOT
+# have — so gbm + gles2 is the only viable pair, and swrast via Mesa EGL covers it.
+# session MUST stay enabled: backend/meson.build hard-errors with "Session support is
+# required for the DRM or libinput backends" otherwise. It needs libudev (we have
+# the libudev-zero shim) + libseat >= 0.2.0 (we have seatd 0.9.3).
+# wlroots 0.19.0 predates libinput 1.32, which added LIBINPUT_SWITCH_KEYPAD_SLIDE.
+# wlroots 0.19's switch handler has no `default:` case and builds with -Werror=switch,
+# so the new enumerator is a hard error. The patch adds the case (mapping it to
+# TABLET_MODE, which is what upstream later does).
+# NOTE: meson_patch is a global consumed by meson_() and cleared by it, but only
+# after meson_() is actually called. Setting it unconditionally here would leak into
+# the NEXT meson_() call whenever wlroots is filtered out (e.g. CLAY_PKGS=json-c
+# would try to apply the wlroots patch to json-c). Assign it only when wlroots runs.
+if want wlroots; then
+meson_patch=/sources/wlroots-libinput-switch.patch
+fi
+meson_ wlroots 0.19.0 wlroots-0.19.0.tar.gz \
+    "libdrm,libinput,libxkbcommon,pixman,wayland,wayland-protocols,mesa,seatd,libudev-zero" \
+    wlroots-0.19.0 \
+    -Dexamples=false -Dsession=enabled -Dxcb-errors=disabled -Dlibliftoff=disabled \
+    -Dcolor-management=disabled -Drenderers=gles2 -Dbackends=drm,libinput \
+    -Dallocators=gbm
+
+# json-c (meson) — sway's meson requires it. All json-c 0.19 options are BOOLEANS
+# (verified against json-c-0.19/meson_options.txt); there are no tests/docs options.
+#
+# json-c 0.19's MESON build installs no pkg-config file: it ships json-c.pc.in for
+# the autotools/CMake paths and satisfies consumers via meson.override_dependency(),
+# which only helps subprojects. An external meson consumer (sway) calling
+# dependency('json-c') therefore fails with "not found (tried pkg-config)".
+# Generate the .pc from upstream's own template so sway can find it.
+meson_ json-c 0.19 json-c-0.19.tar.gz glibc json-c-0.19
+if want json-c; then
+# json-c 0.19's meson install_headers() list is INCOMPLETE: it omits json_patch.h and
+# json_pointer.h (both #included by the installed json.h), plus the *_compat.h
+# portability headers. A consumer such as sway therefore dies with
+#   /usr/include/json.h:29:10: fatal error: json_patch.h: No such file or directory
+# Install the full public header set from the source tree to close the gap.
+for h in json_patch.h json_pointer.h json_object_private.h json_pointer_private.h \
+         math_compat.h random_seed.h snprintf_compat.h strdup_compat.h \
+         strerror_override.h vasprintf_compat.h; do
+    [ -f "/build/json-c-0.19/$h" ] && cp -a "/build/json-c-0.19/$h" /usr/include/
+done
+mkdir -p /usr/lib64/pkgconfig
+cat > /usr/lib64/pkgconfig/json-c.pc <<'PCEOF'
+prefix=/usr
+exec_prefix=${prefix}
+libdir=${prefix}/lib64
+includedir=${prefix}/include
+
+Name: json-c
+Description: A JSON implementation in C
+Version: 0.19
+Requires:
+Libs: -L${libdir} -ljson-c
+Cflags: -I${includedir} -I${includedir}/json-c
+PCEOF
+fi
+
+# sway (meson) — i3-compatible Wayland compositor. Needs pango for swaybar.
+# srcdir mismatch: the GitHub archive extracts to sway-1.11
+# Option types verified against sway-1.11/meson_options.txt: swaybar, default-wallpaper
+# and bash-completions are BOOLEANS; tray and man-pages are FEATURES. swaybar stays ON —
+# it is sway's built-in status bar and needs pango, which is the entire point of
+# rebuilding cairo with text support.
+# sway 1.11 also predates libinput 1.32, which added LIBINPUT_CONFIG_SCROLL_CIRCULAR.
+# Its ipc-json.c switch has no `default:` and builds with -Werror=switch. The patch
+# reports the new scroll method instead of failing the build.
+if want sway; then
+meson_patch=/sources/sway-libinput-scroll.patch
+fi
+meson_ sway 1.11 sway-1.11.tar.gz "wlroots,pango,libxkbcommon,seatd" sway-1.11 \
+    -Dman-pages=disabled -Dtray=disabled -Dswaybar=true -Ddefault-wallpaper=false \
+    -Dbash-completions=false
+
+# --- foot's build dependencies ---------------------------------------------
+# tllist — linked unconditionally by foot; meson, no options.
+meson_ tllist 1.1.0 tllist-1.1.0.tar.gz glibc tllist-1.1.0
+
+# scdoc — builds foot's man pages. Plain GNU Makefile, not meson. Only needed when
+# foot's 'docs' option is enabled, so it is optional here; kept for completeness.
+if want scdoc; then
+echo "== pkg: scdoc 1.11.5 =="
+cd /build
+rm -rf scdoc-1.11.5 && tar --no-same-owner -xJf /sources/scdoc-1.11.5.tar.xz
+cd scdoc-1.11.5
+# scdoc is a plain GNU Makefile build. Two things it needs that the generic helpers
+# do not provide: an explicit CC (its Makefile defaults to `cc`, which is not on the
+# chroot PATH), and DESTDIR (NOT the SCDOC_DESTDIR I first assumed — its install
+# target is `mkdir -p $(DESTDIR)$(BINDIR) …`).
+make CC=gcc PREFIX=/usr >> build.log 2>&1
+make CC=gcc PREFIX=/usr DESTDIR="$STAGE/scdoc" install >> build.log 2>&1
+# scdoc.pc is generated from the template with $(PREFIX), so it lands under the
+# stage correctly; make it discoverable for foot.
+mkdir -p "$STAGE/scdoc/usr/lib64/pkgconfig"
+cp -a scdoc.pc "$STAGE/scdoc/usr/lib64/pkgconfig/" 2>/dev/null || true
+cp -a "$STAGE/scdoc/." /
+ldconfig 2>/dev/null || true
+printf "scdoc|1.11.5|glibc\n" >> "$BUILT"
+fi
+
+# libutf8proc: NOT built. It is CMake-only (no autotools/meson) and CLAY has no cmake,
+# but foot declares it OPTIONAL: dependency('libutf8proc',
+# required: get_option('grapheme-clustering')). Disabling grapheme-clustering drops the
+# dependency; the cost is that foot falls back to code-point (not grapheme-cluster)
+# selection. Documented in docs/GUI.md as a known Phase 13 limitation.
+
+# fcft — a font/colour conversion library, linked unconditionally by foot, which
+# requires version >= 3.3.1. foot ships it only as subprojects/fcft.wrap (a git
+# wrap) that the hermetic chroot cannot download, so we build it ourselves.
+# Options verified against fcft-3.3.3/meson_options.txt: svg-backend is a COMBO
+# [none, nanosvg]; test-text-shaping and examples are BOOLEANS.
+meson_ fcft 3.3.3 fcft-3.3.3.tar.xz glibc fcft-3.3.3 \
+    -Dsvg-backend=none -Dsystem-nanosvg=disabled -Dtest-text-shaping=false \
+    -Dexamples=false
+
+# foot (meson) — Wayland terminal. NOTE: the Codeberg archive extracts to a bare
+# "foot" directory, NOT foot-1.28.0 — verified against the tarball.
+# Option types verified against foot/meson_options.txt: tests/themes/ime/fanalyzer are
+# BOOLEANS; docs/terminfo/grapheme-clustering are FEATURES. foot has no "wayland-doc".
+# deps: tllist + fcft are foot's own hard requirements; libutf8proc is avoided by
+# disabling grapheme-clustering (see the note above on that package).
+meson_ foot 1.28.0 foot-1.28.0.tar.gz \
+    "wayland,libxkbcommon,freetype,fontconfig,tllist,fcft" foot \
+    -Dtests=false -Ddocs=disabled -Dthemes=false -Dime=false \
+    -Dterminfo=enabled -Dgrapheme-clustering=disabled -Dutmp-backend=none
+
+# mako (notification daemon) — DEFERRED, not built.
+#
+# mako's meson hard-requires an sd-bus provider:
+#     sdbus = dependency('libsystemd', 'libelogind', 'basu')
+# and fails with "Dependency \"basu\" not found" when none is present. CLAY has no
+# systemd and uses seatd (not elogind), so basu is the only viable provider — and
+# basu's sole upstream is gitlab.freedesktop.org, which sits behind the Anubis
+# anti-bot wall that also blocked hwdata (worked around via the Debian source pool)
+# and bemenu. basu is NOT packaged in any reachable suite, so it cannot be pinned.
+#
+# Consequence: CLAY ships no notification daemon in Phase 13. sway/foot/pango/cairo
+# are unaffected — mako is a leaf utility. To enable it later, pin basu and restore
+# the meson_ block below; no other change is needed.
+#
+# meson_ mako 1.11.0 mako-1.11.0.tar.gz "wayland,pango" mako-1.11.0 \
+#     -Dman-pages=disabled -Dicons=disabled -Dzsh-completions=false \
+#     -Dbash-completions=false -Dfish-completions=false
 
 # mesa (meson) — gallium virgl+swrast; no vulkan/llvm/glx; egl+gbm+wayland platform
 # glibc 2.38+ provides native C11 <threads.h>; the patch teaches Mesa's
