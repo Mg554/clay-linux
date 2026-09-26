@@ -67,6 +67,19 @@ static void pseudo_fs(void)
     mount("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL);
     mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL);
     mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, NULL);
+    /* /dev/pts (devpts) and /dev/shm (tmpfs) are deliberately NOT mounted here,
+     * even though a session needs both. They are mounted by /etc/rc.boot, on
+     * the real root, and that ordering is load-bearing:
+     *
+     * rc.boot re-mounts devtmpfs on /dev, which creates a *new* devtmpfs
+     * instance. A devpts superblock mounted before that belongs to the old
+     * devtmpfs: its ptmx device registers against a /dev that is no longer
+     * mounted, so /dev/pts/ptmx is never created and every openpt() fails with
+     * ENXIO ("out of pty devices") -- even though /dev/ptmx exists and
+     * /proc/mounts claims devpts is mounted. init here never needs a pty or
+     * shm, so deferring both to rc.boot costs nothing and is the only ordering
+     * that works. See the devpts/shm blocks in scripts/init-etc.sh.
+     */
 }
 
 static void set_hostname(void)

@@ -155,12 +155,31 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 - [x] **sway 1.11** — 5.7 MB, `swaybar` on (needs pango — the whole point of the cairo rebuild).
 - [x] **foot 1.28.0** — 3.2 MB terminal, links `libfreetype`, `libfontconfig`, `libharfbuzz`, `libfcft` directly. `libutf8proc` (CMake-only, CLAY has no cmake) avoided via foot's own `-Dgrapheme-clustering=disabled`, so foot falls back to code-point rather than grapheme-cluster selection — a documented limitation.
 - [x] Build-time-only deps — `gperf 3.1`, `hwdata 0.411` (PCI/USB/Plug-and-Play ID tables), `libdisplay-info 0.2.0`, `json-c 0.19`, `libpng 1.6.50`, `scdoc 1.11.5`, `tllist 1.1.0`, `fcft 3.3.3`. None are packaged as `.clay` except those that are genuine runtime deps.
-- [x] Pin expansion — 66 → **86 verified sha256 sources**, all re-fetched and verified.
-- [x] **Phase 13 packaging + verification** — **80 `.clay` + 80 `.sig`**, all 80 verified to decompress cleanly. `pkg-closure.sh` → *dependency closure holds over 80 packages*; `verify-repo.sh` → **13 passed, 0 failed** — **Phase 13 complete (2026-09-26)**
-- [ ] **QEMU boot verification (pending)** — boot the installed system with `-device virtio-gpu-pci`, confirm `eglinfo` reports the `swrast` renderer and that sway draws non-tofu glyphs. This is the one P13 deliverable not yet executed.
+- [x] Pin expansion — 86 → **90 verified sha256 sources**, all re-fetched and verified.
+- [x] **Phase 13 packaging + verification** — **82 `.clay` + 82 `.sig`**, all verified to decompress cleanly. `pkg-closure.sh` → *dependency closure holds over 82 packages*; `verify-repo.sh` → **13 passed, 0 failed**.
+- [x] **QEMU session verification (2026-09-27)** — the installed system boots with `-device virtio-gpu-pci` and runs a **real Wayland session**: `seatd` → `sway 1.11` → `swaybar` + `swaybg`, with `foot 1.28.0` attaching as a genuine Wayland client (`swaymsg -t get_tree` shows `app_id: "foot"` on workspace 1). `XDG_RUNTIME_DIR` is mode 0700, the IPC socket answers `get_outputs`/`get_seats`/`get_version`, and the session log has **0 errors**. Verified **9/9** on the final run.
 
-### Known gap
+### What the session test actually exposed
+
+Booting the built image was worth far more than the packaging checks — every one of these was invisible until a compositor tried to use it:
+
+1. **`xkeyboard-config` was never pinned.** Nothing in the build graph points at it (no headers, no `.pc` consumers), but sway cannot compile a keymap without it: `Failed to compile keysym translation XKB keymap`. Pinned **2.48** and added as an explicit sway dependency.
+2. **`/dev/shm` was never mounted.** devtmpfs does not create it. wlroots allocates a shm file per DRM format for the dmabuf table, and without it sway **segfaults** during renderer setup.
+3. **`/dev/pts` was never mounted, and the obvious fix is wrong.** Every terminal needs a PTY. Mounting devpts from `clay-init` looks correct and is not: `rc.boot` re-mounts devtmpfs on `/dev`, so a devpts superblock created before that registers its `ptmx` device against a `/dev` that is no longer mounted — `/proc/mounts` claims devpts is mounted, `/dev/ptmx` exists, and yet every `openpt()` fails with `ENXIO`. Passing `newinstance` makes it worse (the kernel is built without `CONFIG_DEVPTS_MULTIPLE_INSTANCES`). Both `/dev/pts` and `/dev/shm` are now mounted in `rc.boot`, after the devtmpfs remount.
+4. **No locale was compiled.** glibc's locale *source* ships, but `/usr/lib64/locale` was empty, so only the `C` locale existed and foot refused to start (`'C' is not a UTF-8 locale`). `mkunion.sh` now compiles `en_US.UTF-8` and `C.UTF-8` into `locale-archive`, and `/etc/profile` selects one.
+5. **`LIBSEAT_BACKEND=seatd-builtin` is not a backend name.** libseat 0.9 renamed `builtin` to `seatd`; an unknown name makes wlroots abort with `No backend matched name`.
+6. **`swaybg` is a separate repo**, not part of the sway release tarball, and a config with `output … bg …` makes sway spawn it — without it the session is torn down.
+7. **The stock sway config was unusable as shipped**: it referenced a wallpaper that `-Ddefault-wallpaper=false` never installs, bound keys to `wmenu`/`grim`/`pactl`/`brightnessctl` (none built), and `include`d a `config.d` directory that did not exist (sway fails to parse an include glob that matches nothing).
+
+New in this phase: `rootfs/usr/bin/clay-session` (the session launcher the roadmap called for — `XDG_RUNTIME_DIR` at 0700, `XDG_SESSION_TYPE`, `LIBSEAT_BACKEND`, seatd-then-sway ordering), plus a `--gpu` flag on `run-qemu.sh`. `mkunion.sh` also had a latent bug: its manifest reader split on whitespace, so setuptools' vendored `Lorem ipsum.txt` broke the install.
+
+### Known gaps
+- **The GLES2 renderer does not work; the session uses `pixman`.** CLAY's Mesa is built `-Dllvm=disabled`, so llvmpipe is absent and the only gallium driver is softpipe — and wlroots 0.19's GLES2 renderer **segfaults** on softpipe (sway exits 139 a few seconds in, after creating its sockets). `pixman` is wlroots' own CPU renderer and runs the full session. `clay-session` defaults to `pixman` and honours a `WLR_RENDERER` override, so this becomes a one-line change once Mesa gains llvmpipe. For the same reason there is no `eglinfo`-style GL renderer report: the `gles2` path is what would have provided it.
 - **mako (notification daemon) is not built.** Its meson hard-requires an sd-bus provider (`libsystemd`, `libelogind`, or `basu`); CLAY has no systemd and uses seatd rather than elogind, so only `basu` would do — and basu's sole upstream (`gitlab.freedesktop.org`) is behind an anti-bot wall, and it is packaged in no reachable suite. mako is a leaf utility; sway/foot/pango/cairo are unaffected. The driver block is present but commented out, so pinning basu later needs no other change.
+- **No launcher menu** (`wmenu`/`bemenu`): `wmenu-run` is unbound and the `Mod4+d` binding is commented out.
+- **Compose (dead) keys do not work.** The Compose tables lived in `xkeyboard-config`'s `compose/` directory, which upstream removed in the 2.4x series; libxkbcommon ships none of its own. `xkbcommon: [XKB-679] No Compose file` is expected and affects only dead keys, not text rendering.
+- **No screenshot tool** (`grim`), and swaybar's volume/brightness keys are unbound — all Phase 14 (PipeWire/PulseAudio).
+
 
 **Roadmap v2 (approved 2026-09-25) — Phases 14–18**
 

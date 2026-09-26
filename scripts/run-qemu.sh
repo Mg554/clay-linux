@@ -24,10 +24,12 @@ initrd="$native_dir/initramfs.cpio.gz"
 
 installed=0
 interactive=0
+gpu=0
 for arg in "$@"; do
     case "$arg" in
         --installed) installed=1 ;;
         --interactive) interactive=1 ;;
+        --gpu) gpu=1 ;;
         *) echo "ERROR: unknown flag $arg" >&2; exit 1 ;;
     esac
 done
@@ -40,6 +42,13 @@ if (( installed )); then
     extra=(-drive "format=raw,file=$disk,if=virtio"
            -netdev user,id=net0 -device virtio-net-pci,netdev=net0)
     marker='CLAY-INSTALLED-ROOT-OK'
+fi
+
+# --gpu: add a KMS-capable virtio GPU so a Wayland session (seatd + sway) has
+# somewhere to draw. Mesa's swrast renders in software, so no host `virgl=on` and
+# no GPU passthrough is needed — this only provides the DRM device.
+if (( gpu )); then
+    extra+=(-device virtio-gpu-pci)
 fi
 
 qemu=$(command -v qemu-system-x86_64) || { echo 'ERROR: qemu-system-x86_64 not found' >&2; exit 1; }

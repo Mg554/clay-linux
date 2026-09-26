@@ -123,7 +123,21 @@ cat > "$rootfs/etc/profile" <<'EOF'
 # CLAY system profile
 export PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
 export PS1='\u@\h:\w\$ '
-export LANG=C
+# UTF-8 locale. mkunion.sh compiles en_US.UTF-8 and C.UTF-8 into glibc's
+# LOCALEDIR, which for CLAY is $libdir/locale = /usr/lib64/locale (merged-usr,
+# libdir=/usr/lib64 -- NOT the conventional /usr/lib/locale). Without it
+# setlocale() can only return the built-in "C" locale, and a graphical session
+# needs a real UTF-8 one (foot refuses to start under "C": "'C' is not a UTF-8
+# locale, and failed to find a fallback"). Fall back to C.UTF-8 if en_US is
+# somehow absent, so the session still has UTF-8 semantics rather than silently
+# degrading to ASCII. Both live in the same locale-archive, so testing for the
+# uncompiled archive is not enough -- probe for the loader's own view instead.
+if locale -a 2>/dev/null | grep -qx "en_US.utf8"; then
+    export LANG=en_US.UTF-8
+else
+    export LANG=C.UTF-8
+fi
+export LC_ALL=$LANG
 umask 022
 EOF
 
@@ -251,6 +265,28 @@ done
 mount -t proc     proc     /proc 2>/dev/null || true
 mount -t sysfs    sysfs    /sys  2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev  2>/dev/null || true
+
+# /dev/pts and /dev/shm MUST be mounted here, after the devtmpfs remount above,
+# and not by clay-init. A devpts superblock mounted before the remount belongs
+# to the previous devtmpfs instance: its ptmx device registers against a /dev
+# that is no longer mounted, so /dev/pts/ptmx is never created and every
+# openpt() fails with ENXIO ("out of pty devices") even though /dev/ptmx exists
+# and /proc/mounts still lists devpts. init itself needs neither, so doing this
+# in rc.boot is both correct and free.
+#
+# Do not pass newinstance: this kernel lacks CONFIG_DEVPTS_MULTIPLE_INSTANCES,
+# so there is exactly one devpts superblock and asking for another detaches
+# ptmx from the one that is actually mounted.
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts -o gid=5,mode=620,ptmxmode=0666 2>/dev/null || true
+# /dev/shm: POSIX shm_open() target, and wlroots allocates a shm file per DRM
+# format for the dmabuf table -- without it wlroots logs "Failed to allocate shm
+# file for format table" and sway then segfaults during renderer setup. Half of
+# RAM, floored at 16 MiB so a small VM still fits one 1024x768 frame.
+shm_mb=$(awk '/^MemTotal:/{printf "%d", $2/1024/2; exit}' /proc/meminfo 2>/dev/null)
+[ -n "$shm_mb" ] || shm_mb=64
+[ "$shm_mb" -ge 16 ] 2>/dev/null || shm_mb=16
+mount -t tmpfs -o "size=${shm_mb}m,mode=1777,nosuid,nodev" tmpfs /dev/shm 2>/dev/null || true
 
 hostname "$(cat /etc/hostname 2>/dev/null || echo clay)"
 

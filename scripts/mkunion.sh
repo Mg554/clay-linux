@@ -96,7 +96,19 @@ while read -r p; do
     # "<rel> - <mode>" (dir), "<rel> LINK:<target> <mode>" (symlink).
     # (process substitution, not a pipe: the while body must run in this
     # shell so a FAIL exit aborts the script instead of a subshell.)
-    while read -r rel hash mode; do
+    while IFS= read -r line; do
+        # The manifest is "<rel> <hash> <mode>", but <rel> may itself contain
+        # spaces (e.g. setuptools' vendored "Lorem ipsum.txt"), which breaks a
+        # naive 3-field read. Parse from the RIGHT instead: mode is the last
+        # field and hash is the one before it; everything left over is the path.
+        mode=${line##* }
+        rest=${line% *}
+        hash=${rest##* }
+        rel=${rest% *}
+        if [ "$rel" = "$line" ] || [ "$rest" = "$line" ]; then
+            echo "FAIL mkunion: $name malformed manifest line: $line" >&2
+            exit 1
+        fi
         if [[ "$hash" == LINK:* ]]; then
             link=${hash#LINK:}
             [ "$(readlink "$stage/$rel")" = "$link" ] \
@@ -149,6 +161,39 @@ cp -f "$project_root/rootfs/etc/clay/repos.conf" "$stage/etc/clay/repos.conf"
 mkdir -p "$stage/etc/udhcpc"
 cp -f "$project_root/rootfs/etc/udhcpc/default.script" "$stage/etc/udhcpc/default.script"
 
+# --- Phase 13 Wayland session ---------------------------------------------------
+# The session pieces are not in any .clay package: they are per-machine
+# configuration and a launcher script, and neither belongs in a relocatable
+# package. Copy them from rootfs/ like the /etc files above.
+#
+# clay-session is the entry point a .desktop Exec= line (or a getty on tty2)
+# would call. It is NOT a package file, so it must be installed with mode 755 --
+# cp -f alone would not set it, and an unexecutable session launcher is the kind
+# of thing that only shows up as "session does not start".
+if [ -f "$project_root/rootfs/usr/bin/clay-session" ]; then
+    mkdir -p "$stage/usr/bin"
+    install -m 755 "$project_root/rootfs/usr/bin/clay-session" \
+        "$stage/usr/bin/clay-session"
+fi
+mkdir -p "$stage/etc/sway/config.d"
+# The sway config `include`s /etc/sway/config.d/*, and sway fails to parse a
+# config whose include glob matches nothing -- so ship the empty directory.
+if [ -d "$project_root/rootfs/etc/sway/config.d" ]; then
+    cp -a "$project_root/rootfs/etc/sway/config.d/." "$stage/etc/sway/config.d/" 2>/dev/null || :
+fi
+# Site config overrides the sway package's own /etc/sway/config. This is not
+# redundant: the package installs upstream's default verbatim, and upstream
+# assumes the wallpaper artwork is present. CLAY builds sway with
+# -Ddefault-wallpaper=false (no multi-MB binary asset in Phase 12/13), so the
+# packaged config points `output * bg` at a file that is not in the image.
+# Same relationship as /etc/rc.boot and /etc/fstab: packages provide the
+# machinery, rootfs/ provides the site policy.
+if [ -f "$project_root/rootfs/etc/sway/config" ]; then
+    mkdir -p "$stage/etc/sway"
+    cp -f "$project_root/rootfs/etc/sway/config" "$stage/etc/sway/config"
+    chmod 644 "$stage/etc/sway/config"
+fi
+
 # --- merged-usr: fold top bin/sbin/lib/lib64 into usr/*, then link ------------
 # Staged payloads land outside usr/ for real reasons (util-linux sbindir,
 # glibc rtlddir loader, busybox applet farm) — but the system is merged-usr
@@ -189,6 +234,40 @@ if [ -x "$stage/usr/sbin/makewhatis" ] && [ -d "$stage/usr/share/man" ]; then
         exit 1
     fi
 fi
+
+# --- UTF-8 locale (glibc) ------------------------------------------------------
+# CLAY ships glibc's locale *source* data (/usr/share/i18n) but no compiled
+# locale, so /usr/lib/locale is empty and setlocale() can only ever return the
+# built-in "C" locale. That is not a cosmetic gap: a graphical session needs a
+# real UTF-8 locale. foot refuses to start without one --
+#   err: main.c:519: 'C' is not a UTF-8 locale, and failed to find a fallback
+# -- and the same applies to any client that converts between UTF-8 and wide
+# chars, i.e. all of pango/cairo's text handling.
+#
+# Compiled here rather than at boot: localedef takes seconds, and a distro image
+# is expected to have its locales baked in. --prefix redirects the output tree
+# so this writes into the staging root instead of the build chroot's own /usr.
+# en_US.UTF-8 is the near-universal desktop default and is what xkbcommon looks
+# for when resolving a Compose (dead-key) table.
+for loc in en_US.UTF-8 C.UTF-8; do
+    if [ -x "$stage/usr/bin/localedef" ] && [ -d "$stage/usr/share/i18n/locales" ]; then
+        echo "== generating locale $loc =="
+        charmap=${loc#*.}; [ "$charmap" = "$loc" ] && charmap=UTF-8
+        src=${loc%%.*}
+        # localedef writes to glibc's compiled-in LOCALEDIR, which for CLAY is
+        # $libdir/locale = /usr/lib64/locale (merged-usr, libdir=/usr/lib64).
+        # The directory is not shipped by any package, so create it or
+        # localedef fails with "cannot create temporary file".
+        mkdir -p "$stage/usr/lib64/locale"
+        if ! clay_run "cd /build && ./inst-stage/usr/bin/localedef \
+                --prefix=/build/inst-stage \
+                -i '$src' -f '$charmap' '$loc' > localedef-$loc.log 2>&1"; then
+            echo "FAIL mkunion: localedef $loc failed" >&2
+            cat "$native_dir/localedef-$loc.log" >&2
+            exit 1
+        fi
+    fi
+done
 
 # --- size + partitioning + GRUB (Phase 7: GPT + BIOS/UEFI dual-boot) --------------------
 # Strategy: build ESP and root filesystems as separate files, then combine

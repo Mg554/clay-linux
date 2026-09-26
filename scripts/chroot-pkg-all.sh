@@ -1124,12 +1124,46 @@ fi
 # sway 1.11 also predates libinput 1.32, which added LIBINPUT_CONFIG_SCROLL_CIRCULAR.
 # Its ipc-json.c switch has no `default:` and builds with -Werror=switch. The patch
 # reports the new scroll method instead of failing the build.
+# xkeyboard-config — XKB keymap/symbol data. Data only, no libraries, but sway
+# cannot start without it: xkbcommon compiles a keymap at startup and fails with
+# "Failed to add any default include path" / "Failed to compile keysym translation
+# XKB keymap" when the rules are absent. Nothing in the build graph points at it
+# (it has no headers and no .pc consumers), so it has to be listed explicitly or
+# the session dies at the first keymap lookup.
+#
+# -Dcompat-rules=true is upstream's default and is kept: sway's keymap falls back
+# through the compat rules for layouts that only exist in the X11 ruleset.
+# -Dnls=false: the .mo catalogues are gettext runtime data that nothing in CLAY
+# reads, and they triple the file count for no benefit.
+# -Dxorg-rules-symlinks / -Dnon-latin-layouts-list stay off (upstream defaults):
+#   the first duplicates the rules tree under an "xorg" name, the second needs
+#   xkbcli + PyYAML to generate a CSV that only distro installers consume.
+meson_ xkeyboard-config 2.48 xkeyboard-config-2.48.tar.xz glibc xkeyboard-config-2.48 \
+    -Dcompat-rules=true -Dxorg-rules-symlinks=false -Dnls=false \
+    -Dnon-latin-layouts-list=false
+
 if want sway; then
 meson_patch=/sources/sway-libinput-scroll.patch
 fi
-meson_ sway 1.11 sway-1.11.tar.gz "wlroots,pango,libxkbcommon,seatd" sway-1.11 \
+meson_ sway 1.11 sway-1.11.tar.gz "wlroots,pango,libxkbcommon,seatd,xkeyboard-config" sway-1.11 \
     -Dman-pages=disabled -Dtray=disabled -Dswaybar=true -Ddefault-wallpaper=false \
     -Dbash-completions=false
+
+# swaybg — the wallpaper setter. Separate upstream repo (swaywm/swaybg), NOT part
+# of the sway release tarball, so it needs its own pin. It is not optional: a
+# sway config containing `output <name> bg <colour|image>` makes sway spawn
+# swaybg at startup, and if the binary is missing sway logs
+# "failed to execute 'swaybg'" and tears the session down.
+#
+# Separate package rather than part of sway because it is independently
+# released and independently versioned.
+#   -Dgdk-pixbuf=disabled: gdk-pixbuf is `auto`, and CLAY does not build it, so
+#     this only makes the omission explicit. Consequence: swaybg can paint solid
+#     colours but cannot load image files (no JPEG/PNG wallpaper) until Phase 14
+#     brings in a gdk-pixbuf or the image loaders.
+#   -Dman-pages=disabled: needs scdoc and only produces documentation.
+meson_ swaybg 1.2.2 swaybg-1.2.2.tar.xz "wlroots,cairo,wayland,wayland-protocols" swaybg-1.2.2 \
+    -Dgdk-pixbuf=disabled -Dman-pages=disabled
 
 # --- foot's build dependencies ---------------------------------------------
 # tllist — linked unconditionally by foot; meson, no options.

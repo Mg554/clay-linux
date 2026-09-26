@@ -299,13 +299,34 @@ Phase 18 (stretch): Rust → Firefox · Xwayland
   routinely misdiagnosed as a foot bug.
 - A **session-launch script** is in Phase 13. A Wayland compositor needs
   `XDG_RUNTIME_DIR` (mode 0700), `XDG_SESSION_TYPE=wayland`, and
-  `LIBSEAT_BACKEND` set; none of this plumbing exists yet.
+  `LIBSEAT_BACKEND` set. **Shipped** as `rootfs/usr/bin/clay-session`, installed
+  by `mkunion.sh` (not a package — it is site policy, like `rc.boot`).
+- **`/dev/pts` and `/dev/shm` must be mounted by `rc.boot`, not by `clay-init`.**
+  This is not a style preference. `rc.boot` re-mounts devtmpfs on `/dev`, so a
+  devpts superblock created earlier registers its `ptmx` device against a `/dev`
+  that is no longer mounted: `/proc/mounts` lists devpts, `/dev/ptmx` exists, and
+  every `openpt()` still fails with `ENXIO`. wlroots also needs `/dev/shm` for
+  the dmabuf format table and **segfaults** without it. Boot-tested, not
+  theorised — see the README's Phase 13 notes.
+- **A UTF-8 locale must be compiled into the image.** glibc's locale *source*
+  ships but nothing compiles it, so only `C` exists and foot refuses to start
+  (`'C' is not a UTF-8 locale`). `mkunion.sh` runs `localedef` for
+  `en_US.UTF-8` and `C.UTF-8` into `/usr/lib64/locale` (CLAY's `libdir`, **not**
+  `/usr/lib/locale`).
+- `xkeyboard-config` must be pinned even though **no build rule references it**.
+  It is pure data with no headers and no `.pc` consumers, so nothing in the
+  dependency graph drags it in — and sway cannot compile a keymap without it.
 - `CONFIG_DRM_FBDEV_EMULATION` is **not set** in the current kernel. Without
   it, exiting sway can leave the VT console blank and force a reboot. Worth
   enabling in the Phase 13 kernel window.
 - There is **no PAM and no getty** — `rc.boot` execs straight to a root shell.
   greetd/swaylock/polkit/non-root sessions are therefore all off the table
   unless PAM is added deliberately. Currently undecided; keep it explicit.
+- **Renderer choice is forced by the Mesa build, not by preference.** With
+  `-Dllvm=disabled` there is no llvmpipe, only softpipe, and wlroots 0.19's
+  GLES2 renderer segfaults on it. The session therefore runs on `pixman`. This
+  is the one Phase 13 item whose "right" answer (GLES2) is currently
+  unreachable, and it is a Phase 14/15 item to revisit when Mesa gains llvmpipe.
 
 ---
 

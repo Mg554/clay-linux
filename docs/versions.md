@@ -97,6 +97,8 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 | wlroots | 0.19.0 | wlroots-0.19.0.tar.gz | 967f3112c82e8ea18cbdc513e22196b30ccc9fad3fb836f1cff80312c66fab96 | https://gitlab.freedesktop.org/wlroots/wlroots/-/archive/0.19.0/wlroots-0.19.0.tar.gz |
 | jsonc | 0.19 | json-c-0.19.tar.gz | 37ad0249902e301bd9052bf712e511fcc6acff4ecaad4b5900aad9ce564e26de | https://github.com/json-c/json-c/releases/download/json-c-0.19-20260627/json-c-0.19.tar.gz |
 | sway | 1.11 | sway-1.11.tar.gz | 034ec4519326d6af5275814700dde46e852c5174614109affe4c86b2fbee062a | https://github.com/swaywm/sway/archive/refs/tags/1.11.tar.gz |
+| xkeyboardconfig | 2.48 | xkeyboard-config-2.48.tar.xz | b77041324f0109f77161ee43743fe04baa485866af8460d31e476ad3f7648fd5 | http://deb.debian.org/debian/pool/main/x/xkeyboard-config/xkeyboard-config_2.48.orig.tar.xz |
+| swaybg | 1.2.2 | swaybg-1.2.2.tar.xz | 5fecf4cc1d6c961d93e3d6591a6481d3cc5a3e9af411bd2edd165eb4ba80e7ea | http://deb.debian.org/debian/pool/main/s/swaybg/swaybg_1.2.2.orig.tar.xz |
 | tllist | 1.1.0 | tllist-1.1.0.tar.gz | 85d33ecfa67b47ddf9586fda37b74d6f09c5b630275efdda6ab9d044e5da0ac2 | http://deb.debian.org/debian/pool/main/t/tllist/tllist_1.1.0.orig.tar.gz |
 | libutf8proc | 2.11.3 | libutf8proc-2.11.3.tar.gz | abfed50b6d4da51345713661370290f4f4747263ee73dc90356299dfc7990c78 | http://deb.debian.org/debian/pool/main/u/utf8proc/utf8proc_2.11.3.orig.tar.gz |
 | scdoc | 1.11.5 | scdoc-1.11.5.tar.xz | f494b538e1d92490026a9cdd40b58e3025553e69dd524f3f12befd6fb1e3ed27 | http://deb.debian.org/debian/pool/main/s/scdoc/scdoc_1.11.5.orig.tar.xz |
