@@ -75,6 +75,53 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 | waylandprotocols | 1.49 | wayland-protocols-1.49.tar.xz | ec4c8f74942d6dff7ace8b4ce4764f0ef9ff618a935d974ea77edee2ad240b14 | https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.49/downloads/wayland-protocols-1.49.tar.xz |
 | pixman | 0.46.4 | pixman-0.46.4.tar.xz | a098c33924754ad43f981b740f6d576c70f9ed1006e12221b1845431ebce1239 | https://cairographics.org/releases/pixman-0.46.4.tar.xz |
 | jinja2 | 3.1.6 | jinja2-3.1.6.tar.gz | 0137fb05990d35f1275a587e9aee6d56da821fc83491a0fb838183be43f66d6d | https://files.pythonhosted.org/packages/source/j/jinja2/jinja2-3.1.6.tar.gz |
+
+### Phase 14 — audio: ALSA, PipeWire, WirePlumber
+
+`alsa-lib` gives PipeWire's ALSA backend its PCM plugin API; PipeWire is the
+audio server; WirePlumber is the session manager. They are three separate
+daemons speaking over the session bus built in the previous step.
+
+**PipeWire must not bundle WirePlumber, and its own defaults try to make it
+do so.** `session-managers` defaults to `['wireplumber']`, and `src/daemon/
+meson.build` then calls `subproject('wireplumber', required: true)` — which would
+fetch the `wireplumber.wrap` at `revision = master` from gitlab.freedesktop.org
+(Anubis-walled, and unreproducible even if reachable). CLAY therefore sets
+`-Dsession-managers=[]` and runs the two as independent processes talking over
+D-Bus, which is how the real session-manager protocol works; PipeWire never
+links WirePlumber.
+
+PipeWire also ships `libcamera.wrap`, `media-session.wrap` and
+`webrtc-audio-processing.wrap`. The first is vestigial (requested with
+`required:` and no `fallback:`, so meson never downloads it), but video and
+echo-cancel are disabled outright rather than left to `auto`.
+
+**WirePlumber needs Lua, but not for the reason you would expect.** Its
+`system-lua` option defaults to false, which would `subproject('lua')` the 5.5.0
+wrap from lua.org plus a wrapdb patch. The obvious justification — that
+WirePlumber's configuration is Lua — is **wrong for 0.5**: `src/main.c` only
+searches for `main.lua.d` to emit a deprecation notice, because
+
+> Lua configuration files are NOT supported in WirePlumber 0.5.
+
+The 0.5 configuration is built in (`src/scripts/`, shipped as components). Lua is
+still a hard build dependency because `daemon = true` *requires*
+`modules = true` (`meson.build:58`), and `modules` builds
+`module-lua-scripting` unconditionally, which links `liblua`. Lua is therefore
+for *user* scripts only — but it is not optional.
+
+That module is linked into a **shared object**, so the static `liblua.a` must be
+built with `-fPIC`; and because meson does not consult `Libs.private` for a
+non-static `dependency()`, the generated `lua5.4.pc` must put `-lm` in `Libs`,
+not `Libs.private`. Lua ships no `.pc` file at all, so the driver generates one
+— the same class of upstream packaging defect as hwdata.
+
+| package | version | filename | sha256 | url |
+|---------|---------|----------|--------|-----|
+| lua | 5.4.9 | lua-5.4.9.tar.gz | 2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6 | http://deb.debian.org/debian/pool/main/l/lua5.4/lua5.4_5.4.9.orig.tar.gz |
+| alsalib | 1.2.16 | alsa-lib-1.2.16.tar.bz2 | 122b1e3166d55fe19bcde656535d7a36f2ab10e66c72c6ad2f43f20ffded0a96 | http://deb.debian.org/debian/pool/main/a/alsa-lib/alsa-lib_1.2.16.orig.tar.bz2 |
+| pipewire | 1.6.9 | pipewire-1.6.9.tar.gz | a0012db8aaca4448fd205035e07d264235e4a4fe50713085fc4a6899e738a298 | http://deb.debian.org/debian/pool/main/p/pipewire/pipewire_1.6.9.orig.tar.gz |
+| wireplumber | 0.5.17 | wireplumber-0.5.17.tar.gz | 41999be7bcbf07502d69e4cfe1ffde4cb7f8e3676d8a5b6aad5f956428f1ffe8 | http://deb.debian.org/debian/pool/main/w/wireplumber/wireplumber_0.5.17.orig.tar.gz |
 | libpng | 1.6.50 | libpng-1.6.50.tar.xz | 4df396518620a7aa3651443e87d1b2862e4e88cad135a8b93423e01706232307 | https://download.sourceforge.net/libpng/libpng-1.6.50.tar.xz |
 | cairo | 1.18.6 | cairo-1.18.6.tar.xz | 1c767308174337a74694da0f3ec069c271452163a1ef4540964c50c301f157d4 | https://cairographics.org/releases/cairo-1.18.6.tar.xz |
 | libevdev | 1.13.7 | libevdev-1.13.7.tar.xz | 0caf824971108f15bb2ad356433bae198d7d3bf1e82d43f63626e069e060bfa6 | https://www.freedesktop.org/software/libevdev/libevdev-1.13.7.tar.xz |

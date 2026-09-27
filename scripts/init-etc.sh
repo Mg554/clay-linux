@@ -288,6 +288,31 @@ shm_mb=$(awk '/^MemTotal:/{printf "%d", $2/1024/2; exit}' /proc/meminfo 2>/dev/n
 [ "$shm_mb" -ge 16 ] 2>/dev/null || shm_mb=16
 mount -t tmpfs -o "size=${shm_mb}m,mode=1777,nosuid,nodev" tmpfs /dev/shm 2>/dev/null || true
 
+# --- udev --------------------------------------------------------------------
+# Started here because PipeWire's ALSA backend is otherwise blind to hardware.
+# spa/plugins/alsa/alsa-udev.c enumerates sound devices through libudev and
+# discards any that lack the SOUND_INITIALIZED property, which is written by
+# udevd's rules and by nothing else. Device NODES come from devtmpfs; this is
+# about the PROPERTIES the audio stack reads. Verified below rather than assumed,
+# because the failure mode with udevd missing is completely silent: ALSA shows a
+# working card, PipeWire shows none.
+if [ -x /usr/lib/systemd/systemd-udevd ] && [ -x /usr/bin/udevadm ]; then
+    mkdir -p /run/udev
+    /usr/lib/systemd/systemd-udevd --daemon >/dev/null 2>&1
+    # Replay 'add' for everything already present (devtmpfs created the nodes
+    # before udevd started), then wait for the queue to drain. Bounded, because
+    # a hang here would be indistinguishable from a missing udevd.
+    udevadm trigger --action=add >/dev/null 2>&1
+    udevadm settle --timeout=15 >/dev/null 2>&1
+    if [ -d /run/udev/data ] && [ -n "$(ls -A /run/udev/data 2>/dev/null)" ]; then
+        echo CLAY-UDEV-OK
+    else
+        echo "WARN: udevd started but /run/udev/data is empty (PipeWire will not see sound cards)"
+    fi
+else
+    echo "NOTE: udevd not installed -- PipeWire will not enumerate ALSA hardware"
+fi
+
 # /etc/machine-id -- the D-Bus bus derives its identity from this, and
 # dbus-broker-launch will not start without it. Generated on FIRST BOOT rather
 # than baked into the image: a machine-id in the image is identical on every

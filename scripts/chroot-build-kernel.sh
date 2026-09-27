@@ -45,6 +45,10 @@ clay_run() {
 
 : > "$log"
 
+# NOTE: everything below lives inside a SINGLE-QUOTED shell string (driver='...'),
+# so an apostrophe anywhere in this body terminates it early and the remainder is
+# executed as commands. Symptom: "hda-duplex: command not found" followed by a
+# bogus syntax error at the closing fi. Write "QEMU" and never "QEMU's" in here.
 driver='
 set -e
 export PATH=/usr/bin:/bin
@@ -60,6 +64,19 @@ rm -rf linux-6.12.110 && tar -xf /sources/linux-6.12.110.tar.xz
 cd linux-6.12.110
 
 echo "== kernel: defconfig + QEMU boot tuning =="
+# Sound: defconfig gives CONFIG_SND_HDA=y and CONFIG_SND_HDA_INTEL=y but no
+# codec drivers at all, and MODULES=n means nothing can be loaded later. The
+# result is an HDA controller that loads and then immediately gives up --
+# "snd_hda_intel 0000:00:04.0: Cannot probe codecs, giving up" -- so no ALSA
+# card ever appears and the entire PipeWire stack has nothing to attach to. The
+# codec drivers are what turn a controller into a card.
+#
+# These live in sound/pci/hda/ (they moved there from sound/hda/codecs/; looking
+# for the old path is how one concludes 6.12 has no codecs at all, which is
+# wrong). There is no SND_HDA_CODEC_GENERIC in 6.12 -- cgeneric was removed
+# upstream -- but that is not a problem: the hda-duplex codec QEMU presents is a
+# Realtek ALC888, so REALTEK (+ its ANALOG part) is what binds it. The rest cover
+# the codecs real hardware actually ships, and together they are a few hundred KB.
 make defconfig > configure.log 2>&1
 ./scripts/config \
     --disable MODULES \
@@ -77,7 +94,21 @@ make defconfig > configure.log 2>&1
     --enable SERIAL_8250 \
     --enable SERIAL_8250_CONSOLE \
     --enable DEVTMPFS \
-    --enable DEVTMPFS_MOUNT
+    --enable DEVTMPFS_MOUNT \
+    --enable SND_HDA_CODEC_REALTEK \
+    --enable SND_HDA_CODEC_ANALOG \
+    --enable SND_HDA_CODEC_SIGMATEL \
+    --enable SND_HDA_CODEC_HDMI \
+    --enable SND_HDA_CODEC_CIRRUS \
+    --enable SND_HDA_CODEC_SI3054 \
+    --enable SND_HDA_CODEC_VIA \
+    --enable SND_HDA_CODEC_CS8409 \
+    --enable SND_HDA_CODEC_CONEXANT \
+    --enable SND_HDA_CODEC_CMEDIA \
+    --enable SND_HDA_CODEC_SENARYTECH \
+    --enable SND_HDA_CODEC_CA0110 \
+    --enable SND_HDA_CODEC_CA0132 \
+    --enable SND_HDA_CODEC_CAX0132_DSP
 # recompute dependencies after the tweaks (defconfig->olddefconfig keeps our
 # choices, resolves the rest)
 make olddefconfig >> configure.log 2>&1

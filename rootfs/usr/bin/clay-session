@@ -120,7 +120,67 @@ if [ -x /usr/bin/clay-busd ] && [ -x /usr/bin/dbus-broker-launch ] && [ -s /etc/
     fi
 fi
 
-# --- 4. seatd, then sway --------------------------------------------------------
+# --- 4. audio: pipewire, then wireplumber --------------------------------------
+# Order is load-bearing. PipeWire is the server; WirePlumber is the session
+# manager that connects to it over the session bus and decides which nodes
+# become the default sink/source. Started the other way round -- or with
+# WirePlumber racing PipeWire -- the session manager finds no server, gives up,
+# and the session comes up silently mute with no way to fix it short of a
+# restart. So: wait for the bus, wait for PipeWire's socket, then start
+# WirePlumber and wait for it to report a default sink.
+#
+# This runs in the BACKGROUND and does not block the session. That is deliberate:
+# audio hardware can be slow to enumerate, and a user with no sound card must
+# still get their desktop. An earlier version waited here for the default sink,
+# which pushed startup past clay-session-run's 40s budget and the session was
+# declared NOT-READY -- a GUI that never appears is a far worse failure than a
+# desktop that appears a few seconds before its mixer.
+#
+# Both daemons are optional; the outcome goes to the session log either way.
+(
+    PW_RUNTIME_DIR="$XDG_RUNTIME_DIR"
+    export PW_RUNTIME_DIR
+
+    if [ ! -x /usr/bin/pipewire ]; then
+        echo "audio: pipewire not installed -- no audio"
+        exit 0
+    fi
+    pipewire >/dev/null 2>&1 &
+    # Wait for the socket rather than sleeping blind: the server accepts
+    # connections the moment it has bound it.
+    i=0
+    while [ "$i" -lt 60 ]; do
+        [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break
+        i=$((i + 1))
+        sleep 1
+    done
+    if [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ]; then
+        echo "audio: pipewire FAILED to create its socket"
+        exit 0
+    fi
+    echo "audio: pipewire up (socket $XDG_RUNTIME_DIR/pipewire-0)"
+
+    if [ ! -x /usr/bin/wireplumber ]; then
+        echo "audio: wireplumber not installed -- PipeWire running unmanaged"
+        exit 0
+    fi
+    wireplumber >/dev/null 2>&1 &
+    # WirePlumber connects asynchronously and creates default nodes a moment
+    # later, so wait for the actual outcome (a default sink named) rather than
+    # merely for the process to exist.
+    j=0
+    while [ "$j" -lt 60 ]; do
+        if wpctl status 2>/dev/null | grep -q "Sink:"; then
+            echo "audio: wireplumber up, default nodes created"
+            exit 0
+        fi
+        j=$((j + 1))
+        sleep 1
+    done
+    echo "audio: wireplumber started but created no default sink (no audio device?)"
+) &
+
+# --- 5. seatd, then sway --------------------------------------------------------
 # seatd backgrounds itself and reaps on exit; it is not a child we need to wait
 # for. Give it a moment to create its socket before wlroots tries to connect.
 seatd &
