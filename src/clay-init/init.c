@@ -34,6 +34,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t do_reap = 0;   /* SIGCHLD seen */
@@ -95,6 +96,41 @@ static void set_hostname(void)
         (void)sethostname(buf, strlen(buf));
 }
 
+/* Fork a child that owns `tty` (its own session, with the tty as controlling
+ * terminal and as stdin/stdout/stderr) and execs it.
+ *
+ * Used for BOTH consoles: the agetty on the serial line and the graphical
+ * session on tty1. Returns the child pid. */
+static pid_t spawn_on_tty(const char *tty, char *const argv[]) {
+    pid_t p = fork();
+    if (p != 0)
+        return p;
+    /* child: own session so ^C/job control reach this console */
+    (void)setsid();
+    int fd = open(tty, O_RDWR);
+    if (fd >= 0) {
+        (void)ioctl(fd, TIOCSCTTY, 0);
+        if (fd > 0) {
+            dup2(fd, 0);
+            dup2(fd, 1);
+            dup2(fd, 2);
+            if (fd > 2)
+                close(fd);
+        }
+    }
+    /* Report exec failure with write(2), not printf: this runs in a forked
+     * child of PID 1 whose stdio buffers belong to init, and a diagnostic that
+     * can be swallowed by buffering is worse than none. */
+    execv(argv[0], argv);
+    {
+        char b[200];
+        int n = snprintf(b, sizeof(b), "init: exec %s FAILED errno=%d (%s)\n",
+                         argv[0], errno, strerror(errno));
+        if (n > 0) (void)!write(2, b, (size_t)n);
+    }
+    _exit(127);
+}
+
 /* Fork agetty on the console tty (ttyS0 = the QEMU serial console).
  * agetty owns the tty, prints /etc/issue, and execs /bin/login, which
  * authenticates against /etc/shadow and execs the user shell. When the
@@ -104,7 +140,20 @@ static pid_t spawn_console(const char *tty) {
     pid_t p = fork();
     if (p != 0)
         return p;
-    /* child: own session so ^C/job control reach this console */
+    /* Child: own session, with the tty as controlling terminal AND as
+     * stdin/stdout/stderr.
+     *
+     * TIOCSCTTY is not optional. login opens /dev/tty to prompt for the
+     * password, and /dev/tty resolves through the controlling terminal. Without
+     * a controlling terminal the username is read from the inherited stdio and
+     * then the password read comes back empty, so every login fails with
+     * "Login incorrect" and no "Password:" prompt ever appears.
+     *
+     * Do not "simplify" this into execv() with a literal argv, or into a shared
+     * helper shared with the session spawn. Both were tried; agetty then exits
+     * 1 immediately and silently, and the failure looks like a serial-console
+     * problem rather than a spawn problem. This structure is the one that works.
+     */
     (void)setsid();
     int fd = open(tty, O_RDWR);
     if (fd >= 0) {
@@ -123,15 +172,74 @@ static pid_t spawn_console(const char *tty) {
     _exit(127);
 }
 
+/* Kernel command line flags, read once from /proc/cmdline.
+ *
+ * "clay.autostart=0"  do not start the graphical session on tty1; boot to a
+ *                     text console only. The recovery path: if the compositor
+ *                     or the GPU stack is broken, this still gets you a shell.
+ * "clay.session=ttyN" use a console other than tty1.
+ */
+static int autostart_enabled = 1;
+static char session_tty[32] = "/dev/tty1";
+
+static void read_cmdline(void)
+{
+    FILE *f = fopen("/proc/cmdline", "r");
+    if (!f)
+        return;                       /* defaults are fine */
+    char line[1024] = "";
+    if (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "clay.autostart=0") || strstr(line, "clay.autostart=no"))
+            autostart_enabled = 0;
+        const char *t = strstr(line, "clay.session=");
+        if (t) {
+            char *val = (char *)t + strlen("clay.session=");
+            size_t i = 0;
+            /* accept "tty2" or "/dev/tty2" */
+            if (strncmp(val, "/dev/", 5) == 0)
+                val += 5;
+            while (val[i] && val[i] != ' ' && val[i] != '\n' && val[i] != '\r' &&
+                   i < sizeof(session_tty) - 6)
+                i++;
+            if (i > 0) {
+                memcpy(session_tty, "/dev/", 5);
+                memcpy(session_tty + 5, val, i);
+                session_tty[5 + i] = '\0';
+            }
+        }
+    }
+    fclose(f);
+}
+
+/* Fork the graphical session onto a virtual console.
+ *
+ * Not ttyS0: the serial getty is deliberately left running, so a compositor
+ * that crashes or refuses to start still has a text-mode console to recover
+ * on. A real distro puts its display manager on tty1 for the same reason.
+ *
+ * clay-session-run is a supervisor, not the compositor itself: it waits for
+ * rc.boot to finish mounting /dev/pts and /dev/shm, and falls back to a shell
+ * if the session cannot start. Returns the child pid. */
+static pid_t spawn_session(void) {
+    char *const av[] = { "/usr/bin/clay-session-run", "clay-session-run", NULL };
+    return spawn_on_tty(session_tty, av);
+}
+
 int main(void)
 {
     pid_t rc_pid = -1;
     pid_t shell_pid = -1;
+    pid_t session_pid = -1;
+    int session_done = 0;   /* latched once the tty1 supervisor has exited */
+    time_t getty_spawned_at = 0;
 
     console_stdio();
-    printf("CLAY-INIT-UP pid=1\n");
-
     pseudo_fs();
+    /* Must be AFTER pseudo_fs(): it reads /proc/cmdline, and /proc is one of
+     * the filesystems pseudo_fs() mounts. Reading it earlier silently fails
+     * and every clay.* flag falls back to its default. */
+    read_cmdline();
+    printf("CLAY-INIT-UP pid=1\n");
     set_hostname();
     printf("init: proc/sys/dev mounted, hostname set\n");
 
@@ -179,21 +287,73 @@ int main(void)
         if (do_reap) {
             do_reap = 0;
             int st;
-            while (waitpid(-1, &st, WNOHANG) > 0)
-                (void)st; /* orphan/task reaped — PID 1's duty, no zombies */
+            pid_t w;
+            while ((w = waitpid(-1, &st, WNOHANG)) > 0) {
+                /* Report WHY a supervised console died. agetty and the session
+                 * supervisor are expected to come and go (logout, crash); a bare
+                 * "respawned" line hides the difference between "someone logged
+                 * out" and "it exited immediately, every time", which is exactly
+                 * the kind of bug that is otherwise invisible. */
+                char why[32] = "?";
+                if (WIFSIGNALED(st))
+                    snprintf(why, sizeof(why), "signal %d", WTERMSIG(st));
+                else if (WIFEXITED(st))
+                    snprintf(why, sizeof(why), "exit code %d", WEXITSTATUS(st));
+                if (w == shell_pid)
+                    printf("init: console getty pid %d exited (%s)\n", (int)w, why);
+                else if (w == session_pid)
+                    printf("init: %s session supervisor pid %d exited (%s)\n",
+                           session_tty, (int)w, why);
+            }
             /* console getty gone (exited, killed, reaped) -> respawn it */
             if (shell_pid > 0 && kill(shell_pid, 0) < 0 && errno == ESRCH) {
                 shell_pid = -1;
                 printf("CLAY-INIT-RESPAWN console getty exited\n");
             }
+            /* The session supervisor is NOT respawned. When it exits it has
+             * already dropped to an interactive shell on tty1 (that is its job
+             * on failure), and restarting the compositor on top of a shell the
+             * user is typing into would be hostile. `session_done` latches so
+             * the spawn attempt below stays one-shot. */
+            if (session_pid > 0 && kill(session_pid, 0) < 0 && errno == ESRCH) {
+                session_pid = -1;
+                session_done = 1;
+            }
         }
 
         if (shell_pid < 0) {
+            /* Rate-limit the console getty. agetty exits immediately when it
+             * reads EOF (a serial console with no input, or `</dev/null`), and
+             * without a floor here PID 1 respawns it in a tight loop, burning a
+             * core and filling the console with RESPAWN messages. Two seconds
+             * is far below the notice threshold for a real logout/login cycle
+             * and completely hides a spin. */
+            if (getty_spawned_at) {
+                time_t now = time(NULL);
+                if (now - getty_spawned_at < 2) {
+                    sleep(1);
+                }
+            }
             shell_pid = spawn_console("/dev/ttyS0");
+            getty_spawned_at = time(NULL);
             if (shell_pid < 0) {
                 printf("init: fork failed (%s), retrying\n", strerror(errno));
                 sleep(1); /* avoid a busy loop if fork keeps failing */
             }
+        }
+
+        /* Start the graphical session on tty1, once. clay-session-run does its
+         * own bounded wait for rc.boot's mounts, so there is no ordering race
+         * with the boot script above. Only attempt it if the launcher is
+         * actually installed: on an image without a GPU stack (or a kernel
+         * build with no VT) this must be a no-op, not a respawn loop. */
+        if (session_pid < 0 && !session_done && autostart_enabled &&
+            access("/usr/bin/clay-session-run", X_OK) == 0 &&
+            access(session_tty, F_OK) == 0) {
+            session_pid = spawn_session();
+            if (session_pid > 0)
+                printf("init: graphical session on %s (pid %d)\n",
+                       session_tty, (int)session_pid);
         }
 
         sigsuspend(&base);

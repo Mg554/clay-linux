@@ -301,6 +301,19 @@ Phase 18 (stretch): Rust → Firefox · Xwayland
   `XDG_RUNTIME_DIR` (mode 0700), `XDG_SESSION_TYPE=wayland`, and
   `LIBSEAT_BACKEND` set. **Shipped** as `rootfs/usr/bin/clay-session`, installed
   by `mkunion.sh` (not a package — it is site policy, like `rc.boot`).
+  `clay-session-run` is its tty1 supervisor: it waits for `rc.boot`'s mounts,
+  reports `CLAY-SESSION-READY` / `CLAY-SESSION-NOT-READY` on **both** consoles,
+  and drops to a shell if the session cannot start. `clay-init` execs it on
+  **tty1**, deliberately leaving the `ttyS0` getty alone so a broken compositor
+  always has a text-mode recovery console. `clay.autostart=0` and
+  `clay.session=ttyN` on the kernel command line are the documented overrides.
+- **`spawn_console()` in PID 1 must keep its `setsid()` + `TIOCSCTTY`.** Not
+  cosmetic: `login` opens `/dev/tty` to read the password, which resolves
+  through the controlling terminal. Without it every login fails as
+  `Login incorrect` with no `Password:` prompt — a symptom that points at
+  authentication rather than at terminals. The same function must also not be
+  refactored into a shared argv helper; doing so makes agetty exit `1`
+  silently. Both traps were hit and are recorded in the code.
 - **`/dev/pts` and `/dev/shm` must be mounted by `rc.boot`, not by `clay-init`.**
   This is not a style preference. `rc.boot` re-mounts devtmpfs on `/dev`, so a
   devpts superblock created earlier registers its `ptmx` device against a `/dev`

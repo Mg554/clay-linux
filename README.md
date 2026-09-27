@@ -158,6 +158,7 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 - [x] Pin expansion — 86 → **90 verified sha256 sources**, all re-fetched and verified.
 - [x] **Phase 13 packaging + verification** — **82 `.clay` + 82 `.sig`**, all verified to decompress cleanly. `pkg-closure.sh` → *dependency closure holds over 82 packages*; `verify-repo.sh` → **13 passed, 0 failed**.
 - [x] **QEMU session verification (2026-09-27)** — the installed system boots with `-device virtio-gpu-pci` and runs a **real Wayland session**: `seatd` → `sway 1.11` → `swaybar` + `swaybg`, with `foot 1.28.0` attaching as a genuine Wayland client (`swaymsg -t get_tree` shows `app_id: "foot"` on workspace 1). `XDG_RUNTIME_DIR` is mode 0700, the IPC socket answers `get_outputs`/`get_seats`/`get_version`, and the session log has **0 errors**. Verified **9/9** on the final run.
+- [x] **Session autostart (2026-09-27)** — CLAY now boots **straight into the desktop with no login and nothing typed**. `clay-init` starts `clay-session-run` on `tty1`; the serial console on `ttyS0` keeps its own getty, so a crashed compositor always has a working text-mode root shell. Verified by booting with `stdin=/dev/null` (login is impossible) and getting `CLAY-SESSION-READY` on the serial log. `clay.autostart=0` on the kernel command line skips the session for recovery; `clay.session=ttyN` moves it.
 
 ### What the session test actually exposed
 
@@ -170,6 +171,20 @@ Booting the built image was worth far more than the packaging checks — every o
 5. **`LIBSEAT_BACKEND=seatd-builtin` is not a backend name.** libseat 0.9 renamed `builtin` to `seatd`; an unknown name makes wlroots abort with `No backend matched name`.
 6. **`swaybg` is a separate repo**, not part of the sway release tarball, and a config with `output … bg …` makes sway spawn it — without it the session is torn down.
 7. **The stock sway config was unusable as shipped**: it referenced a wallpaper that `-Ddefault-wallpaper=false` never installs, bound keys to `wmenu`/`grim`/`pactl`/`brightnessctl` (none built), and `include`d a `config.d` directory that did not exist (sway fails to parse an include glob that matches nothing).
+8. **`/etc/issue` never reached the image.** `init-etc.sh` generates it, and even self-checks it, but `mkunion.sh` copies a fixed list of `/etc` files that omitted it — so agetty printed `(none)` instead of the banner. Found only because the serial console was being used as a recovery channel.
+
+### PID 1: what autostart cost, and one trap worth remembering
+
+Bringing the session up at boot meant touching the one piece of code that has no test coverage and cannot be refactored safely.
+
+- **`TIOCSCTTY` is load-bearing.** I refactored agetty's spawn into a shared helper and agetty began exiting `1` immediately and *silently* — no banner, no error. Restoring the original `execl` structure fixed it, and the lesson is recorded in the code: do not "simplify" that function.
+- **A controlling terminal is what `login` needs.** In chasing the above I briefly removed the `setsid()`/`TIOCSCTTY` along with the refactor. agetty then ran fine and even printed the prompt, but **every** login failed with `Login incorrect` and no `Password:` prompt, because `login` opens `/dev/tty` to read the password and there was no controlling terminal to resolve it through. The symptom pointed at authentication, not at terminals.
+- **agetty hot-looped.** It exits at once on EOF, and PID 1 respawned it in a tight loop, burning a core. Respawns are now rate-limited to one per 2 s.
+- PID 1 now reports *why* each supervised console exited (signal vs. exit code). A bare "respawned" line hid a "dies instantly, every time" bug behind the ordinary "someone logged out" case.
+
+### What booting straight into the desktop does *not* fix
+
+The session still runs as **root**. A compositor holding DRM master and the input devices as root is a real deviation from every mainstream distro. It is not a quick fix, and the reason is worth recording: `seatd`'s socket is `srwxr-xr-x`, and **connecting to a unix socket requires write permission**, so an unprivileged compositor is refused outright (`Could not connect to socket /run/seatd.sock: Permission denied`). Making it world-writable would hand every local user the keyboard and mouse. The real fix is the one a login manager does — per-user `XDG_RUNTIME_DIR`, device group ownership, and a seatd socket policy — which belongs with Phase 14's bus work, not here.
 
 New in this phase: `rootfs/usr/bin/clay-session` (the session launcher the roadmap called for — `XDG_RUNTIME_DIR` at 0700, `XDG_SESSION_TYPE`, `LIBSEAT_BACKEND`, seatd-then-sway ordering), plus a `--gpu` flag on `run-qemu.sh`. `mkunion.sh` also had a latent bug: its manifest reader split on whitespace, so setuptools' vendored `Lorem ipsum.txt` broke the install.
 

@@ -148,7 +148,7 @@ done < "$tmp/order.txt"
 # fstab/resolv/ld.so.conf/profile + hostname/rc.boot/udhcpc for boot+net).
 mkdir -p "$stage/etc"
 for f in passwd group shadow nsswitch.conf hosts fstab resolv.conf ld.so.conf \
-         profile login.defs shells securetty hostname rc.boot mtab; do
+         profile login.defs shells securetty hostname rc.boot mtab issue; do
     cp -Pf "$project_root/rootfs/etc/$f" "$stage/etc/$f"
 done
 mkdir -p "$stage/etc/default"
@@ -174,6 +174,15 @@ if [ -f "$project_root/rootfs/usr/bin/clay-session" ]; then
     mkdir -p "$stage/usr/bin"
     install -m 755 "$project_root/rootfs/usr/bin/clay-session" \
         "$stage/usr/bin/clay-session"
+fi
+# clay-session-run is the tty1 supervisor clay-init execs to start the session
+# at boot. Installed with the same reasoning (site policy, not a package) and
+# the same mode requirement: clay-init gates on access(X_OK), so a non-
+# executable supervisor means the session silently never starts.
+if [ -f "$project_root/rootfs/usr/bin/clay-session-run" ]; then
+    mkdir -p "$stage/usr/bin"
+    install -m 755 "$project_root/rootfs/usr/bin/clay-session-run" \
+        "$stage/usr/bin/clay-session-run"
 fi
 mkdir -p "$stage/etc/sway/config.d"
 # The sway config `include`s /etc/sway/config.d/*, and sway fails to parse a
