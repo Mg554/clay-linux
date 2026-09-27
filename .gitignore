@@ -9,6 +9,15 @@
 # silently changes behaviour.
 /!sources/*.patch
 /toolchain/
+# rootfs/ is mostly BUILD OUTPUT: the driver live-installs every package into it,
+# so it holds thousands of files (vim syntax, wayland-protocols XML, binutils'
+# own ld scripts under usr/x86_64-*/). None of that belongs in the repo.
+#
+# But rootfs/ also holds hand-written site policy that the repo genuinely needs
+# and cannot regenerate: clay-session / clay-session-run, the sway config, the
+# D-Bus bus policy, and the repos.conf placeholders. Those are force-added (see
+# the commit for Phase 14); git cannot re-include them through an ignored
+# directory, so the ignore stays and the files are tracked explicitly.
 /rootfs/
 /packages/
 /rehearsal-v0.1.0/

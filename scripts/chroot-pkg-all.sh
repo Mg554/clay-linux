@@ -580,6 +580,14 @@ make -j "$jobs" > make.log 2>&1
 make install DESTDIR="$STAGE/libxcrypt" > install.log 2>&1
 [ -e "$STAGE/libxcrypt/usr/lib64/libcrypt.so.1" ] \
     || { echo "FAIL: libxcrypt libcrypt.so.1 missing" >&2; exit 1; }
+# Live-install from Phase 14 onwards. systemd's meson.build has an unconditional
+# `error()` on a missing crypt(3) (meson.build:1068) and no option to skip it, so
+# any meson project that wants libcrypt needs libcrypt.pc on the default
+# pkg-config path. Before this, shadow had to reach libxcrypt through an
+# explicit CPPFLAGS/LDFLAGS/LD_LIBRARY_PATH sysroot hack; a real live install is
+# simpler and available to every later package.
+cp -a "$STAGE/libxcrypt/." /
+ldconfig 2>/dev/null || true
 printf "libxcrypt|4.5.2|glibc\n" >> "$BUILT"
 fi
 
@@ -1259,6 +1267,171 @@ meson_ mesa 23.3.6 mesa-23.3.6.tar.xz "libdrm,libglvnd,wayland,wayland-protocols
     -Dgles2=enabled \
     -Dshared-glapi=enabled \
     -Dglvnd=true
+fi
+
+# --- Phase 14: D-Bus (system + session bus, no systemd) -----------------------
+# Order matters: every one of these is a build- or run-time prerequisite of the
+# next, and the chroot is hermetic (no wrap downloads), so each has to be a real
+# pinned package.
+#
+# The bus itself is dbus-broker. It cannot start itself -- it is a pure message
+# bus with no ability to create a socket -- and the shipped dbus-broker-launch
+# needs systemd for two things we replace:
+#   * sd_listen_fds() for socket activation  -> clay-busd (in-tree) emulates the
+#     LISTEN_FDS/LISTEN_PID convention, so the upstream launcher runs unmodified.
+#   * the journald log and a systemd Subscribe -> both made optional by
+#     sources/dbus-broker-optional-journal.patch.
+# See src/clay-busd/clay-busd.c for the full rationale.
+
+# libcap -- systemd's meson.build has an unconditional `error()` when
+# sys/capability.h is missing (meson.build:761), and there is no option to skip
+# it. Plain hand-written Makefile, not autotools: it ships no ./configure.
+if want libcap; then
+echo "== pkg: libcap 2.78 =="
+cd /build
+unpack libcap-2.78.tar.xz
+cd libcap-2.78
+# GOLANG=no skips the Go tools; PAM_CAP=no skips the PAM module (CLAY has no PAM).
+# SHARED=yes is what puts capability syscalls in libcap instead of the kernel.
+make prefix=/usr lib=lib64 INCLUDE=/usr/include GOLANG=no PAM_CAP=no SHARED=yes -j "$jobs" \
+    > make.log 2>&1
+make prefix=/usr lib=lib64 INCLUDE=/usr/include GOLANG=no PAM_CAP=no SHARED=yes \
+    install DESTDIR="$STAGE/libcap" > install.log 2>&1
+[ -e "$STAGE/libcap/usr/lib64/libcap.so" ] \
+    || { echo "FAIL: libcap shared library missing" >&2; exit 1; }
+[ -e "$STAGE/libcap/usr/include/sys/capability.h" ] \
+    || { echo "FAIL: libcap headers missing (systemd requires them)" >&2; exit 1; }
+cp -a "$STAGE/libcap/." /
+ldconfig 2>/dev/null || true
+printf "libcap|2.78|glibc\n" >> "$BUILT"
+fi
+
+# The bus1 "c-util" chain. dbus-broker declares all seven as meson wrap-git
+# subprojects, which cannot work here (meson would try to download them and the
+# chroot has no network), so they are real packages. They are tiny header-heavy
+# C libraries and the build order is a DAG: cstdaux and cutf8 are leaves.
+if want cstdaux; then
+meson_ cstdaux 1.6.0 cutil-c-stdaux-v1.6.0.tar.gz glibc c-stdaux-1.6.0 \
+    -Dversion-scripts=auto
+fi
+if want cutf8; then
+meson_ cutf8 1.1.0 cutil-c-utf8-v1.1.0.tar.gz "glibc,cstdaux" c-utf8-1.1.0
+fi
+if want clist; then
+meson_ clist 3.1.0 cutil-c-list-v3.1.0.tar.gz "glibc,cstdaux,cutf8" c-list-3.1.0
+fi
+if want crbtree; then
+meson_ crbtree 3.2.0 cutil-c-rbtree-v3.2.0.tar.gz "glibc,cstdaux" c-rbtree-3.2.0 \
+    -Dptrace=false
+fi
+if want cshquote; then
+meson_ cshquote 1.1.0 cutil-c-shquote-v1.1.0.tar.gz "glibc,cstdaux" c-shquote-1.1.0 \
+    -Dreference-test=false
+fi
+if want cini; then
+meson_ cini 1.1.0 cutil-c-ini-v1.1.0.tar.gz "glibc,cstdaux,cutf8,clist,crbtree" c-ini-1.1.0
+fi
+if want cdvar; then
+meson_ cdvar 1.2.0 cutil-c-dvar-v1.2.0.tar.gz "glibc,cstdaux,cutf8" c-dvar-1.2.0
+fi
+
+# jinja2 -- a BUILD-ONLY dependency of systemd (it renders units/sysusers/sysctl
+# data files). Pure Python, and its own dependency MarkupSafe 3.0.3 is already a
+# Phase 13 package. It is a real package rather than a patch that skips it,
+# because patching a 16 MB upstream build to omit a dependency is a worse trade
+# than building one small pure-Python package.
+if want jinja2; then
+echo "== pkg: jinja2 3.1.6 (pure Python) =="
+cd /build
+unpack jinja2-3.1.6.tar.gz
+cd jinja2-3.1.6
+mkdir -p "$STAGE/jinja2/usr/lib/python3.12/site-packages"
+# Same shape as the other pure-Python packages (mako, packaging, pyyaml): copy
+# the importable package, not the sdist's build system.
+cp -a src/jinja2 "$STAGE/jinja2/usr/lib/python3.12/site-packages/"
+cp -a "$STAGE/jinja2/." /
+printf "jinja2|3.1.6|python,markupsafe\n" >> "$BUILT"
+fi
+
+# sd-bus -- libpipewire links libsystemd in the NEXT step of this phase, and
+# dbus-broker-launch needs it too, so sd-bus is required either way.
+#
+# Only the LIBRARY is packaged: libsystemd.so, its headers, libsystemd.pc and
+# (because dbus-broker's meson reads systemuidmax from it) systemd.pc. systemd's
+# ~200 binaries, units, sysusers and tmpfiles are all discarded -- we want a
+# D-Bus client library, not an init system.
+if want sd-bus; then
+echo "== pkg: sd-bus (libsystemd from systemd 257.13) =="
+cd /build
+unpack systemd-257.13.tar.gz
+cd systemd-257.13
+# kernel-install and analyze are the only two options that default to true.
+meson setup build --prefix=/usr --libdir=/usr/lib64 \
+    -Dkernel-install=false -Danalyze=false > configure.log 2>&1
+ninja -C build -j "$jobs" > make.log 2>&1
+# Install into a scratch root first, then keep ONLY the library surface.
+_scratch=/build/sd-scratch
+rm -rf "$_scratch"
+DESTDIR="$_scratch" ninja -C build install > install.log 2>&1
+mkdir -p "$STAGE/sd-bus/usr/lib64/pkgconfig" "$STAGE/sd-bus/usr/include"
+cp -a "$_scratch"/usr/lib64/libsystemd.so* "$STAGE/sd-bus/usr/lib64/"
+cp -a "$_scratch"/usr/lib64/pkgconfig/libsystemd.pc "$STAGE/sd-bus/usr/lib64/pkgconfig/"
+cp -a "$_scratch"/usr/include/systemd "$STAGE/sd-bus/usr/include/"
+# systemd.pc is generated by src/core and installed under the 'devel' tag, so it
+# is not in the scratch tree; take it from the build dir. dbus-broker reads
+# `systemuidmax` from it (its meson errors out without the dependency).
+cp -a build/src/core/systemd.pc "$STAGE/sd-bus/usr/lib64/pkgconfig/"
+[ -e "$STAGE/sd-bus/usr/lib64/libsystemd.so.0" ] \
+    || { echo "FAIL: libsystemd.so not produced" >&2; exit 1; }
+[ -e "$STAGE/sd-bus/usr/include/systemd/sd-bus.h" ] \
+    || { echo "FAIL: sd-bus.h not installed" >&2; exit 1; }
+cp -a "$STAGE/sd-bus/." /
+ldconfig 2>/dev/null || true
+printf "sd-bus|257.13|glibc,libcap,libxcrypt\n" >> "$BUILT"
+fi
+
+# dbus -- the client library (libdbus-1) plus the command line tools CLAY uses to
+# verify a bus (dbus-send, dbus-monitor, dbus-uuidgen). The daemon is explicitly
+# NOT built (-Dmessage_bus=false): dbus-broker replaces it, and shipping
+# dbus-daemon next to a broker invites the wrong one being started.
+if want dbus; then
+meson_ dbus 1.16.2 dbus-1.16.2.tar.xz "glibc,expat" dbus-1.16.2 \
+    -Dsystemd=disabled -Dselinux=disabled -Dapparmor=disabled -Dlibaudit=disabled \
+    -Dx11_autolaunch=disabled -Dlaunchd=disabled \
+    -Dxml_docs=disabled -Ddoxygen_docs=disabled -Dducktype_docs=disabled \
+    -Dmessage_bus=false -Dtools=true \
+    -Dmodular_tests=disabled -Dinstalled_tests=false -Dchecks=false \
+    -Dintrusive_tests=false -Dstats=false \
+    -Dtraditional_activation=false -Duser_session=false \
+    -Dsystem_socket=/run/dbus/system_bus_socket \
+    -Dsession_socket_dir=/run/user
+fi
+
+# dbus-broker -- the bus daemon plus its launcher. The launcher IS enabled here
+# (it is the thing that knows how to read a .conf and build a policy); what CLAY
+# replaces is systemd, not the launcher. The patch makes the journald log and
+# the systemd unit-change Subscribe optional, because upstream treats both as
+# fatal and CLAY has neither.
+if want dbus-broker; then
+meson_patch=/sources/dbus-broker-optional-journal.patch
+meson_ dbus-broker 37 dbus-broker-37.tar.gz \
+    "cstdaux,cutf8,clist,crbtree,cshquote,cini,cdvar,expat,sd-bus" dbus-broker-37 \
+    -Dapparmor=false -Daudit=false -Ddocs=false \
+    -Dlauncher=true -Dreference-test=false -Dselinux=false -Dtests=false
+fi
+
+# clay-busd -- CLAY's socket-activation shim for dbus-broker-launch, in-tree like
+# clay-init (it is our code, not a package). Links only libc: it creates the
+# socket and execs the launcher.
+if want clay-busd; then
+echo "== pkg: clay-busd 1.0 (in-tree source, no tarball) =="
+rm -rf "$STAGE/clay-busd"
+mkdir -p "$STAGE/clay-busd/usr/bin"
+gcc -O2 -Wall -Wextra -o "$STAGE/clay-busd/usr/bin/clay-busd" \
+    /src/clay-busd/clay-busd.c > clay-busd-build.log 2>&1 \
+    || { echo "FAIL: clay-busd compile — see clay-busd-build.log" >&2; exit 1; }
+cp -a "$STAGE/clay-busd/." /
+printf "clay-busd|1.0|\n" >> "$BUILT"
 fi
 
 echo "== stages built =="

@@ -278,6 +278,17 @@ for loc in en_US.UTF-8 C.UTF-8; do
     fi
 done
 
+# --- Phase 14 D-Bus: the bus configuration is site policy ---------------------
+# dbus-broker-launch reads dbus-daemon-format XML, and the *policy* inside it is
+# exactly the kind of thing that must not live in a relocatable package: it is
+# what decides who may talk to the bus. So it ships from rootfs/ like rc.boot,
+# and lands where the launcher's default search looks for it.
+if [ -d "$project_root/rootfs/usr/share/dbus-1" ]; then
+    mkdir -p "$stage/usr/share/dbus-1"
+    cp -f "$project_root/rootfs/usr/share/dbus-1/"*.conf "$stage/usr/share/dbus-1/"
+    chmod 644 "$stage/usr/share/dbus-1/"*.conf
+fi
+
 # --- size + partitioning + GRUB (Phase 7: GPT + BIOS/UEFI dual-boot) --------------------
 # Strategy: build ESP and root filesystems as separate files, then combine
 # into final GPT image. Avoids host loop device dependency.

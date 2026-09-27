@@ -1,0 +1,129 @@
+#!/bin/sh
+# clay-session — start a CLAY Wayland session (Phase 13).
+#
+# There is no display manager and no logind, so nothing else establishes the
+# per-session environment that every Wayland client assumes exists. This script
+# is that missing piece; it is what a future .desktop Exec= line must call.
+#
+# Order matters:
+#   1. XDG_RUNTIME_DIR must exist and be mode 0700 and owned by us *before*
+#      seatd or sway start. Both refuse to run if it is missing or if another
+#      user can read it, and both put their sockets inside it. Wayland's
+#      security model treats a world-readable runtime dir as fatal because
+#      $WAYLAND_DISPLAY is then an unauthenticated control channel.
+#   2. seatd must own the logind-independent seat *before* sway starts, because
+#      wlroots opens input devices through libseat and fails outright if no
+#      seat is available. seatd's builtin backend is the only one CLAY has:
+#      there is no systemd-logind to talk to the logind backend.
+#   3. Only then exec sway, replacing this shell so sway is the session leader
+#      and signals reach it directly.
+#
+# Root is required: a real session needs the DRM render node and the input
+# devices, which are root:input mode 0660. Running as the unprivileged `clay`
+# user yields no seat and therefore no session at all.
+
+set -eu
+
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "clay-session: must run as root (needs the DRM and input devices)" >&2
+    exit 1
+fi
+
+uid=$(id -u)
+runtime=${XDG_RUNTIME_DIR:-/run/user/$uid}
+
+# --- 1. XDG_RUNTIME_DIR, mode 0700, ours --------------------------------------
+# /run is a tmpfs mounted by clay-init, so this directory is per-boot state and
+# must be created here rather than shipped in the image.
+mkdir -p "$runtime"
+chmod 700 "$runtime"
+chown "$uid:$uid" "$runtime" 2>/dev/null || :
+export XDG_RUNTIME_DIR="$runtime"
+
+# --- 2. session identity -------------------------------------------------------
+export XDG_SESSION_TYPE=wayland
+export XDG_SESSION_CLASS=user
+export XDG_CURRENT_DESKTOP=sway
+export XDG_SESSION_DESKTOP=sway
+
+# seatd's built-in backend: talk to seatd over /run/seatd.sock. This is the only
+# usable backend -- the logind one needs systemd-logind, which CLAY does not
+# have. The name is exactly "seatd": libseat 0.9 renamed the old "builtin"
+# backend to "seatd", and an unrecognised name makes wlroots abort with
+# "No backend matched name" rather than falling back.
+export LIBSEAT_BACKEND=seatd
+
+# wlroots picks the DRM backend automatically on a real seat; this is set
+# explicitly so a headless/VM run cannot silently fall back to the Wayland
+# backend, which would need another compositor to talk to.
+export WLR_BACKENDS=drm
+
+# Renderer: pixman (CPU) by default, NOT gles2.
+#
+# gles2 is the better renderer and will become the default as soon as Mesa has a
+# usable GL driver, but it cannot work yet: CLAY's Mesa is built
+# -Dllvm=disabled, so llvmpipe is absent and the only gallium driver is
+# softpipe. wlroots 0.19's GLES2 renderer segfaults during start-up on softpipe
+# (verified in QEMU: sway exits 139 a few seconds in, after creating
+# wayland-1 and its IPC socket). pixman is wlroots' own pure-CPU renderer, needs
+# no GL driver at all, and runs the full session.
+#
+# Override with WLR_RENDERER=gles2 once Mesa gains llvmpipe. If you do, also
+# expect the driver override below to matter.
+export WLR_RENDERER=${WLR_RENDERER:-pixman}
+
+# Mesa driver override. Only consulted when a GL renderer is in use, but it is
+# set unconditionally so that switching WLR_RENDERER does not also require
+# editing this script.
+#
+# The name must be "kms_swrast", not "swrast": the plain swrast_dri.so is a
+# non-KMS driver and cannot back the GBM/DRM screen wlroots always uses, and it
+# fails with the more confusing "did not find extension DRI_IMAGE_DRIVER
+# version 1". Likewise do NOT use LIBGL_ALWAYS_SOFTWARE=1 here -- Mesa refuses it
+# once the API has selected a hardware device ("Not allowed to force software
+# rendering when API explicitly selects a hardware device").
+export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
+
+# --- 3. session D-Bus bus ------------------------------------------------------
+# One bus per session, inside the 0700 XDG_RUNTIME_DIR rather than a
+# world-writable /tmp path, so the kernel's directory permissions (not the bus
+# policy) stop another local user pre-creating the socket and impersonating the
+# bus. The listen path depends on the uid, so the config is rewritten per session
+# rather than used as shipped.
+#
+# Optional: without clay-busd or dbus-broker-launch the session still starts,
+# just with no bus.
+if [ -x /usr/bin/clay-busd ] && [ -x /usr/bin/dbus-broker-launch ] && [ -s /etc/machine-id ]; then
+    sed "s|^<listen>.*</listen>$|<listen>unix:path=$XDG_RUNTIME_DIR/bus</listen>|" \
+        /usr/share/dbus-1/session.conf > "$XDG_RUNTIME_DIR/session-bus.conf" 2>/dev/null || true
+    if [ -s "$XDG_RUNTIME_DIR/session-bus.conf" ]; then
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+        export DBUS_SESSION_BUS_ADDRESS
+        clay-busd --scope=user \
+            --address="$DBUS_SESSION_BUS_ADDRESS" \
+            --config="$XDG_RUNTIME_DIR/session-bus.conf" >/dev/null 2>&1 &
+        j=0
+        while [ "$j" -lt 30 ]; do
+            [ -S "$XDG_RUNTIME_DIR/bus" ] && break
+            j=$((j + 1))
+            sleep 1
+        done
+        if [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+            echo "session bus: up at $DBUS_SESSION_BUS_ADDRESS"
+        else
+            echo "session bus: FAILED to start (continuing without a bus)"
+            unset DBUS_SESSION_BUS_ADDRESS
+        fi
+    fi
+fi
+
+# --- 4. seatd, then sway --------------------------------------------------------
+# seatd backgrounds itself and reaps on exit; it is not a child we need to wait
+# for. Give it a moment to create its socket before wlroots tries to connect.
+seatd &
+sleep 1
+
+exec sway -c /etc/sway/config "$@"

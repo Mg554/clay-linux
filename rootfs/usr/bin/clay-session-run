@@ -1,0 +1,93 @@
+#!/bin/sh
+# clay-session-run — supervise the graphical session on the first virtual console.
+#
+# Exec'd by clay-init (PID 1) on /dev/tty1. The serial console getty on ttyS0 is
+# left completely untouched, so a broken or crashed graphical session always has
+# a working text-mode recovery path — that separation is the whole reason the
+# session gets its own console instead of taking over ttyS0.
+#
+# Why a supervisor and not just "exec the compositor":
+#   * rc.boot is still bringing the system up when we are spawned, and the
+#     session has hard preconditions (/dev/pts, /dev/shm, a GPU). Waiting for
+#     them here, with a bounded retry, is far more robust than guessing a
+#     sleep in PID 1.
+#   * If the compositor dies we must not leave tty1 as a dead black screen.
+#     Dropping to a shell keeps the console usable and makes the failure
+#     visible instead of silently looping.
+
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+# Report to BOTH consoles. stdout is tty1; the serial getty is on ttyS0, and a
+# headless/VM machine has no other way to learn why the session did not start.
+say() {
+    echo "clay-session-run: $*"
+    echo "clay-session-run: $*" > /dev/ttyS0 2>/dev/null || true
+}
+
+# --- wait for preconditions ----------------------------------------------------
+# Bounded: after ~30s we start anyway and let the compositor report the real
+# error, rather than hanging the console forever on a missing device.
+i=0
+while [ "$i" -lt 30 ]; do
+    ok=1
+    grep -q ' /dev/pts devpts ' /proc/mounts 2>/dev/null || ok=0
+    grep -q ' /dev/shm ' /proc/mounts 2>/dev/null || ok=0
+    [ -d /dev/dri ] || ok=0
+    [ "$ok" -eq 1 ] && break
+    i=$((i + 1))
+    sleep 1
+done
+
+if ! grep -q ' /dev/pts devpts ' /proc/mounts 2>/dev/null; then
+    say "WARNING: /dev/pts is not mounted — terminal emulators will not work"
+fi
+if [ ! -d /dev/dri ]; then
+    say "ERROR: no /dev/dri — no GPU, cannot start a Wayland session"
+    say "dropping to a shell on this console"
+    exec /bin/sh
+fi
+
+# --- run the session -----------------------------------------------------------
+say "starting clay-session on tty1"
+/usr/bin/clay-session &
+sess=$!
+
+# --- report readiness ----------------------------------------------------------
+# Waiting for the IPC socket is the honest test of "the compositor is actually
+# up": sway creates it only after the backend, renderer and outputs are all
+# initialised, so its absence means the session is failing, not merely slow.
+# Reporting this on the serial console matters because on a headless or VM
+# machine tty1 is invisible and this log is the only diagnostic available.
+ready=0
+j=0
+while [ "$j" -lt 40 ]; do
+    if ! kill -0 "$sess" 2>/dev/null; then
+        break                       # exited: fall through to the exit report
+    fi
+    if ls /run/user/0/sway-ipc.* >/dev/null 2>&1; then
+        ready=1
+        break
+    fi
+    j=$((j + 1))
+    sleep 1
+done
+
+if [ "$ready" -eq 1 ]; then
+    say "CLAY-SESSION-READY (sway IPC socket up after ${j}s)"
+else
+    say "CLAY-SESSION-NOT-READY after ${j}s — see the session log"
+fi
+
+wait "$sess"
+rc=$?
+
+# A compositor that exits is a normal event (swaymsg exit, or a crash). Either
+# way, hand the console back as a shell rather than a dead screen.
+if [ "$rc" -eq 0 ]; then
+    say "session exited cleanly"
+else
+    say "session exited with status $rc"
+fi
+say "dropping to a shell on tty1"
+exec /bin/sh

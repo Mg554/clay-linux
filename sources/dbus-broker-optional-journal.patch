@@ -1,0 +1,192 @@
+--- a/src/launch/launcher.c
++++ b/src/launch/launcher.c
+@@ -189,8 +189,32 @@
+         c_assert(log_get_fd(&launcher->log) < 0);
+ 
+         r = launcher_open_journal(&fd);
+-        if (r)
+-                return error_fold(r);
++        if (r < 0) {
++                /* The journal is OPTIONAL.
++                 *
++                 * Upstream treats a missing /run/systemd/journal/socket as
++                 * fatal, which means the bus refuses to start on any system
++                 * without journald. CLAY has no journald, and a D-Bus bus that
++                 * cannot start because it has nowhere to write a diagnostic is
++                 * strictly worse than one that starts and logs to stderr.
++                 *
++                 * Nothing else depends on the journal: the log is already lossy
++                 * (see below), so messages were being dropped anyway, and the
++                 * broker is started by CLAY's own controller rather than by
++                 * socket activation from systemd.
++                 *
++                 * log_init() (not log_init_stderr) sets the mode to
++                 * LOG_MODE_NONE, which allocates the staging buffer and then
++                 * discards every message -- a real no-op that cannot fail.
++                 * log_init_stderr() is NOT a valid fallback: that mode is really
++                 * "a SOCK_STREAM fd" and writes with sendmsg(), so handing it a
++                 * terminal fails with ENOTSOCK. Skipping log_init() entirely
++                 * fails differently, with EINVAL out of log_alloc.
++                 */
++                log_init(&launcher->log);
++                log_set_lossy(&launcher->log, true);
++                return 0;
++        }
+ 
+         log_init_journal_consume(&launcher->log, fd);
+ 
+@@ -272,31 +296,20 @@
+ 
+ static noreturn void launcher_run_child(Launcher *launcher, int fd_controller) {
+         sd_id128_t machine_id;
++        int r, fd_journal = -1;
+         char str_log[C_DECIMAL_MAX(int) + 1],
+              str_controller[C_DECIMAL_MAX(int) + 1],
+              str_machine_id[33],
+              str_max_bytes[C_DECIMAL_MAX(uint64_t)],
+              str_max_fds[C_DECIMAL_MAX(uint64_t)],
+              str_max_matches[C_DECIMAL_MAX(uint64_t)];
+-        const char * const argv[] = {
+-                "dbus-broker",
+-                "--log",
+-                str_log,
+-                "--controller",
+-                str_controller,
+-                "--machine-id",
+-                str_machine_id,
+-                "--max-bytes",
+-                str_max_bytes,
+-                "--max-fds",
+-                str_max_fds,
+-                "--max-matches",
+-                str_max_matches,
+-                launcher->audit ? "--audit" : NULL, /* note that this needs to be the last argument to work */
+-                NULL,
+-        };
+-        int r, fd_journal;
+-
++        /* Built at run time rather than as a const initialiser: execve() below
++         * takes this array verbatim and does NOT skip NULL holes, so an optional
++         * argument cannot be expressed as a NULL in the middle -- it would
++         * truncate argv and the broker would start with no arguments at all.
++         * (Upstream avoids the problem by keeping --audit last.) */
++        const char *argv[16];
++        size_t n_argv = 0;
+         if (launcher->uid != (uint32_t)-1) {
+                 r = util_audit_drop_permissions(launcher->uid, launcher->gid);
+                 if (r)
+@@ -309,22 +322,19 @@
+                 goto exit;
+         }
+ 
+-        r = launcher_open_journal(&fd_journal);
+-        if (r) {
+-                r = error_trace(r);
+-                goto exit;
+-        }
+-
+-        r = fcntl(fd_journal, F_GETFD);
+-        if (r < 0) {
+-                r = error_origin(-errno);
+-                goto exit;
+-        }
+-
+-        r = fcntl(fd_journal, F_SETFD, r & ~FD_CLOEXEC);
+-        if (r < 0) {
+-                r = error_origin(-errno);
+-                goto exit;
++        /* Best-effort, same reasoning as launcher_open_log(): without a journal
++         * the broker simply gets no --log and stays quiet. Losing diagnostics
++         * must not stop the bus from starting. */
++        if (launcher_open_journal(&fd_journal) >= 0) {
++                r = fcntl(fd_journal, F_GETFD);
++                if (r >= 0)
++                        r = fcntl(fd_journal, F_SETFD, r & ~FD_CLOEXEC);
++                if (r < 0) {
++                        r = error_origin(-errno);
++                        goto exit;
++                }
++        } else {
++                fd_journal = -1;
+         }
+ 
+         r = fcntl(fd_controller, F_GETFD);
+@@ -347,7 +357,7 @@
+ 
+         sd_id128_to_string(machine_id, str_machine_id);
+ 
+-        r = snprintf(str_log, sizeof(str_log), "%d", fd_journal);
++        r = fd_journal >= 0 ? snprintf(str_log, sizeof(str_log), "%d", fd_journal) : 0;
+         c_assert(r < (ssize_t)sizeof(str_log));
+ 
+         r = snprintf(str_controller, sizeof(str_controller), "%d", fd_controller);
+@@ -362,6 +372,24 @@
+         r = snprintf(str_max_matches, sizeof(str_max_matches), "%"PRIu64, launcher->max_matches);
+         c_assert(r < (ssize_t)sizeof(str_max_matches));
+ 
++        argv[n_argv++] = "dbus-broker";
++        /* --log is only meaningful when a journal socket was actually opened
++         * (see launcher_open_log); a broker handed a closed journal fd would
++         * log into nothing. */
++        if (fd_journal >= 0) {
++                argv[n_argv++] = "--log";
++                argv[n_argv++] = str_log;
++        }
++        argv[n_argv++] = "--controller";   argv[n_argv++] = str_controller;
++        argv[n_argv++] = "--machine-id";    argv[n_argv++] = str_machine_id;
++        argv[n_argv++] = "--max-bytes";     argv[n_argv++] = str_max_bytes;
++        argv[n_argv++] = "--max-fds";       argv[n_argv++] = str_max_fds;
++        argv[n_argv++] = "--max-matches";   argv[n_argv++] = str_max_matches;
++        if (launcher->audit)
++                argv[n_argv++] = "--audit";
++        argv[n_argv] = NULL;
++        assert(n_argv < sizeof(argv)/sizeof(argv[0]));
++
+         r = execve(main_arg_broker, (char * const *)argv, environ);
+         r = error_origin(-errno);
+ 
+@@ -1442,21 +1470,33 @@
+         if (r)
+                 return error_trace(r);
+ 
+-        r = launcher_connect(launcher);
+-        if (r)
+-                return error_trace(r);
+-
+         r = sd_bus_attach_event(launcher->bus_controller, launcher->event, SD_EVENT_PRIORITY_NORMAL);
+         if (r < 0)
+                 return error_origin(r);
+ 
+-        r = sd_bus_attach_event(launcher->bus_regular, launcher->event, SD_EVENT_PRIORITY_NORMAL);
+-        if (r < 0)
+-                return error_origin(r);
+-
+-        r = launcher_subscribe(launcher);
+-        if (r)
+-                return error_trace(r);
++        /* The systemd connection is OPTIONAL.
++         *
++         * launcher_connect() opens the system (or user) bus purely so that
++         * launcher_subscribe() can ask the service manager for unit
++         * change notifications, which exist solely to support *service
++         * activation*. CLAY has no systemd and activates nothing: it starts its
++         * daemons explicitly. Upstream treats the failure as fatal, so the
++         * session bus cannot start at all without systemd -- and even the system
++         * bus only starts if a bus happens to be listening on the standard path.
++         *
++         * Skipping it costs nothing here: without a bus_regular there are no
++         * notifications to receive, and no activation to drive.
++         */
++        if (launcher_connect(launcher) >= 0) {
++                r = sd_bus_attach_event(launcher->bus_regular, launcher->event, SD_EVENT_PRIORITY_NORMAL);
++                if (r < 0) {
++                        launcher->bus_regular = sd_bus_unref(launcher->bus_regular);
++                } else if (launcher_subscribe(launcher) < 0) {
++                        /* A bus we can reach but cannot Subscribe on (no
++                         * systemd on it) is not a reason to refuse to start. */
++                        launcher->bus_regular = sd_bus_unref(launcher->bus_regular);
++                }
++        }
+ 
+         if (launcher->uid != (uint32_t)-1) {
+                 r = util_drop_permissions(launcher->uid, launcher->gid);

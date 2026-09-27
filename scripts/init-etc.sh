@@ -288,6 +288,26 @@ shm_mb=$(awk '/^MemTotal:/{printf "%d", $2/1024/2; exit}' /proc/meminfo 2>/dev/n
 [ "$shm_mb" -ge 16 ] 2>/dev/null || shm_mb=16
 mount -t tmpfs -o "size=${shm_mb}m,mode=1777,nosuid,nodev" tmpfs /dev/shm 2>/dev/null || true
 
+# /etc/machine-id -- the D-Bus bus derives its identity from this, and
+# dbus-broker-launch will not start without it. Generated on FIRST BOOT rather
+# than baked into the image: a machine-id in the image is identical on every
+# machine cloned from it, and D-Bus treats a duplicate id as two machines being
+# the same host. /var/lib/dbus/machine-id is the historical location; keep the
+# two in step the way dbus/machine-id-setup does.
+if [ ! -s /etc/machine-id ]; then
+    if [ -x /usr/bin/dbus-uuidgen ]; then
+        /usr/bin/dbus-uuidgen > /etc/machine-id 2>/dev/null || true
+    fi
+    if [ -s /etc/machine-id ]; then
+        mkdir -p /var/lib/dbus
+        cp -f /etc/machine-id /var/lib/dbus/machine-id
+        chmod 444 /var/lib/dbus/machine-id
+        echo CLAY-MACHINEID-OK
+    else
+        echo "WARN: could not generate /etc/machine-id (dbus-uuidgen missing?)"
+    fi
+fi
+
 hostname "$(cat /etc/hostname 2>/dev/null || echo clay)"
 
 ip link set lo up
@@ -303,6 +323,44 @@ if ip -4 addr show eth0 | grep -q 'inet '; then
     echo CLAY-NET-OK
 else
     echo CLAY-NET-FAIL
+fi
+
+# --- system D-Bus bus (Phase 14) ----------------------------------------------
+# Started here, before the console login, so that anything later in the session
+# finds a bus already present. clay-busd creates the socket and hands it to
+# dbus-broker-launch using systemd's LISTEN_FDS convention; the launcher is what
+# parses /usr/share/dbus-1/system.conf and turns it into a broker policy.
+#
+# Not fatal on failure: a machine with no bus is degraded, not unbootable, and
+# this script's own console output is how a failure gets reported.
+if [ -x /usr/bin/clay-busd ] && [ -s /etc/machine-id ]; then
+    mkdir -p /run/dbus
+    /usr/bin/clay-busd --scope=system \
+        --address=unix:path=/run/dbus/system_bus_socket \
+        --config=/usr/share/dbus-1/system.conf >/dev/null 2>&1 &
+    # Wait for the socket instead of sleeping blindly: the bus is usable the
+    # moment the launcher has bound it.
+    i=0
+    while [ "$i" -lt 50 ]; do
+        [ -S /run/dbus/system_bus_socket ] && break
+        i=$((i + 1))
+        sleep 1
+    done
+    if [ -S /run/dbus/system_bus_socket ]; then
+        if DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket \
+            dbus-send --system --print-reply --reply-timeout=3000 \
+                --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+                org.freedesktop.DBus.GetId >/dev/null 2>&1
+        then
+            echo CLAY-SYSTEM-BUS-OK
+        else
+            echo "WARN: system bus socket exists but is not answering"
+        fi
+    else
+        echo "WARN: system bus did not create its socket"
+    fi
+else
+    echo "NOTE: clay-busd or /etc/machine-id missing -- no system bus"
 fi
 
 # Phase 6: as clay-init's CHILD, just return — PID 1 spawns the console

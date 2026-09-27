@@ -159,6 +159,38 @@ else
     bad "repos.conf placeholders" "missing or malformed in $conf"
 fi
 
+# --- 13) the D-Bus bus configs are well-formed XML --------------------------
+# Worth a check of its own. dbus-broker-launch parses these with expat, and the
+# two ways to break them are both invisible in a visual diff and fatal at boot:
+# a literal '<' in a comment starts a bogus element, and '--' inside a comment
+# terminates it. Either one yields "Invalid XML ... not well-formed" from the
+# launcher, which then exits and leaves a bus that looks alive (socket bound,
+# broker running) but answers nothing.
+confdir="$project_root/rootfs/usr/share/dbus-1"
+xml_ok=yes
+for c in system.conf session.conf; do
+    f="$confdir/$c"
+    if [[ ! -f "$f" ]]; then
+        xml_ok="missing $c"; break
+    fi
+    # xmllint is not guaranteed to be present; fall back to python's expat.
+    if command -v xmllint >/dev/null 2>&1; then
+        xmllint --noout "$f" 2>/dev/null || { xml_ok="not well-formed: $c"; break; }
+    else
+        python3 -c "import xml.dom.minidom,sys; xml.dom.minidom.parse(sys.argv[1])" \
+            "$f" 2>/dev/null || { xml_ok="not well-formed: $c"; break; }
+    fi
+    # The parse above is the authoritative check; it catches both failure modes
+    # (a stray '<' or a '--' inside a comment) because expat applies the same
+    # rules dbus-broker-launch will.
+    :
+done
+if [ "$xml_ok" = yes ]; then
+    ok "dbus bus configs" "system.conf + session.conf are well-formed XML"
+else
+    bad "dbus bus configs" "$xml_ok"
+fi
+
 # --- verdict ----------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] && echo "PHASE 11 REPO SERVER VERIFIED"

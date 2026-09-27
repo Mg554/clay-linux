@@ -99,6 +99,59 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 | sway | 1.11 | sway-1.11.tar.gz | 034ec4519326d6af5275814700dde46e852c5174614109affe4c86b2fbee062a | https://github.com/swaywm/sway/archive/refs/tags/1.11.tar.gz |
 | xkeyboardconfig | 2.48 | xkeyboard-config-2.48.tar.xz | b77041324f0109f77161ee43743fe04baa485866af8460d31e476ad3f7648fd5 | http://deb.debian.org/debian/pool/main/x/xkeyboard-config/xkeyboard-config_2.48.orig.tar.xz |
 | swaybg | 1.2.2 | swaybg-1.2.2.tar.xz | 5fecf4cc1d6c961d93e3d6591a6481d3cc5a3e9af411bd2edd165eb4ba80e7ea | http://deb.debian.org/debian/pool/main/s/swaybg/swaybg_1.2.2.orig.tar.xz |
+
+### Phase 14 — D-Bus (bus1 `c-util` chain + broker + client library)
+
+`dbus-broker` declares all seven `c-util` libraries as **meson wrap-git subprojects**,
+which cannot work in CLAY's hermetic chroot (meson would try to download them, and
+there is no network). They are therefore real, pinned packages here. Upstream pins
+each wrap to a *branch* (`revision = v1`/`v3`), which is not reproducible, so each is
+pinned to a release tag instead — the newest tag that satisfies dbus-broker's
+declared minimum.
+
+| package | version | filename | sha256 | url |
+|---------|---------|----------|--------|-----|
+| cstdaux | 1.6.0 | cutil-c-stdaux-v1.6.0.tar.gz | 2ee2b7604a18b919f97f4357e61219520ec0b6e73f4d64ed9902cf1b5af047df | https://github.com/c-util/c-stdaux/archive/refs/tags/v1.6.0.tar.gz |
+| cini | 1.1.0 | cutil-c-ini-v1.1.0.tar.gz | df01f3e2bd20a3857d9b9d7e4d13c6bf6cda69580ca110e7e41f14ad5423c950 | https://github.com/c-util/c-ini/archive/refs/tags/v1.1.0.tar.gz |
+| clist | 3.1.0 | cutil-c-list-v3.1.0.tar.gz | 7d5b12166859bd729404cba8da575ae47952cbb97d650c5bbe50559c03631e4b | https://github.com/c-util/c-list/archive/refs/tags/v3.1.0.tar.gz |
+| crbtree | 3.2.0 | cutil-c-rbtree-v3.2.0.tar.gz | 5440bdce011e37c63e5b8b56c1ecbefc26b08d3e83c9fa2cb94762e7a6fc8749 | https://github.com/c-util/c-rbtree/archive/refs/tags/v3.2.0.tar.gz |
+| cdvar | 1.2.0 | cutil-c-dvar-v1.2.0.tar.gz | e4b0661e29611eccccbca122f91e9c0cb161e8c44382f80a77f1b95a0007c264 | https://github.com/c-util/c-dvar/archive/refs/tags/v1.2.0.tar.gz |
+| cshquote | 1.1.0 | cutil-c-shquote-v1.1.0.tar.gz | 396fddb4ad0855ae0c68ac104b9a7efd10d92c72eac60ba29e94abdb6dca3279 | https://github.com/c-util/c-shquote/archive/refs/tags/v1.1.0.tar.gz |
+| cutf8 | 1.1.0 | cutil-c-utf8-v1.1.0.tar.gz | 8f948eaaa4ac69393adf96632fd06174ca1531bb4bb0728355281411b87bdf7d | https://github.com/c-util/c-utf8/archive/refs/tags/v1.1.0.tar.gz |
+| dbusbroker | 37 | dbus-broker-37.tar.gz | c842f844cd052ef1ffacb11da41812c5801c6d1e32450ce26410f1a5143d71bc | https://github.com/bus1/dbus-broker/archive/refs/tags/v37.tar.gz |
+| dbus | 1.16.2 | dbus-1.16.2.tar.xz | 0ba2a1a4b16afe7bceb2c07e9ce99a8c2c3508e5dec290dbb643384bd6beb7e2 | http://deb.debian.org/debian/pool/main/d/dbus/dbus_1.16.2.orig.tar.xz |
+
+### Phase 14 — sd-bus, and the packages systemd's build insists on
+
+`libpipewire` (Phase 14 Step 2) links `libsystemd` for sd-bus, and
+`dbus-broker-launch` needs it too, so CLAY needs sd-bus regardless of how the
+bus is wired. sd-bus ships only inside systemd, so systemd is configured and
+built, and **only** `libsystemd.so` + headers + `libsystemd.pc` are packaged —
+not the ~200 binaries, units, sysusers and tmpfiles.
+
+systemd's `meson.build` makes three demands unconditionally, none of which have
+a disable switch:
+
+- **`sys/capability.h`** — an unconditional `error()` at `meson.build:761`.
+  Resolved by building **libcap**.
+- **`crypt(3)`** — an `error()` at `meson.build:1068`. Resolved by
+  **libxcrypt**, which CLAY already packages; its driver block now
+  live-installs so downstream `meson` runs can find `libcrypt.pc`.
+- **python3 `jinja2`** — `find_installation('python3', modules:['jinja2'])`.
+  Resolved by building **jinja2**, whose pin already existed in the table above
+  (it was pinned but never built); its own dependency, MarkupSafe 3.0.3, is a
+  Phase 13 package.
+
+`jinja2` is only used to render *data* files (units, sysusers, sysctl, tmpfiles,
+an sshd dropin) — none of which are part of `libsystemd.so`, and all of which are
+discarded. It is still built rather than patching systemd to skip it, because
+patching a 16 MB upstream build to omit a dependency is a worse trade than
+building one small pure-Python package.
+
+| package | version | filename | sha256 | url |
+|---------|---------|----------|--------|-----|
+| libcap | 2.78 | libcap-2.78.tar.xz | 0d621e562fd932ccf67b9660fb018e468a683d7b827541df27813228c996bb11 | http://deb.debian.org/debian/pool/main/libc/libcap2/libcap2_2.78.orig.tar.xz |
+| sdlib | 257.13 | systemd-257.13.tar.gz | 1eb7d5f9ff8a426ff880a3cded9ce819613ba8003ac5ddde9eca162f14ddabe7 | http://deb.debian.org/debian/pool/main/s/systemd/systemd_257.13.orig.tar.gz |
 | tllist | 1.1.0 | tllist-1.1.0.tar.gz | 85d33ecfa67b47ddf9586fda37b74d6f09c5b630275efdda6ab9d044e5da0ac2 | http://deb.debian.org/debian/pool/main/t/tllist/tllist_1.1.0.orig.tar.gz |
 | libutf8proc | 2.11.3 | libutf8proc-2.11.3.tar.gz | abfed50b6d4da51345713661370290f4f4747263ee73dc90356299dfc7990c78 | http://deb.debian.org/debian/pool/main/u/utf8proc/utf8proc_2.11.3.orig.tar.gz |
 | scdoc | 1.11.5 | scdoc-1.11.5.tar.xz | f494b538e1d92490026a9cdd40b58e3025553e69dd524f3f12befd6fb1e3ed27 | http://deb.debian.org/debian/pool/main/s/scdoc/scdoc_1.11.5.orig.tar.xz |
