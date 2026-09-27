@@ -81,6 +81,42 @@ static void pseudo_fs(void)
      * shm, so deferring both to rc.boot costs nothing and is the only ordering
      * that works. See the devpts/shm blocks in scripts/init-etc.sh.
      */
+
+    /* /run as tmpfs. This is the one pseudo-filesystem CLAY was missing, and
+     * getting it wrong is not a tidiness problem -- it is a correctness one.
+     *
+     * /run is by definition per-boot, volatile state. Without a tmpfs, /run is
+     * an ordinary directory on the read-write root filesystem, so everything
+     * written into it SURVIVES THE REBOOT:
+     *
+     *   - a stale /run/seatd.sock whose inode still has SO_ACCEPTCON set from
+     *     the previous boot, but with no process behind it. connect(2) then
+     *     fails with ENXIO ("No such device or address") even though the file
+     *     is present and lstat says it is a socket -- which reads as a
+     *     permissions problem and sends you looking in entirely the wrong
+     *     place.
+     *   - stale sway-ipc.<uid>.<pid>.sock and *.lock files accumulate in
+     *     /run/user/1000 across boots, so a "which compositor is this?"
+     *     question has more than one answer.
+     *   - a stale dbus socket, and any other runtime state a future daemon
+     *     leaves behind.
+     *
+     * It is mounted here rather than in rc.boot because it must be in place
+     * before anything that writes to it -- including the session runtime dir
+     * and the seatd socket -- and because /run is empty in the image, so a
+     * tmpfs here shadows nothing.
+     *
+     * Mounted with nosuid and nodev: nothing under /run is meant to be
+     * executable, and no device node should appear there. Not nosuid-critical
+     * like /dev/shm, since seatd is setuid-free and fusermount3 lives in
+     * /usr/bin, but the flags cost nothing and match the other mounts above.
+     *
+     * Failure is ignored, exactly as the other mounts here are: if tmpfs is
+     * unavailable the system still boots and /run still works, just without the
+     * per-boot guarantee. clay-session checks and reports which of the two it
+     * got, so a silent fallback does not look like success.
+     */
+    mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755");
 }
 
 static void set_hostname(void)

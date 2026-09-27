@@ -28,12 +28,26 @@ say() {
 # --- wait for preconditions ----------------------------------------------------
 # Bounded: after ~30s we start anyway and let the compositor report the real
 # error, rather than hanging the console forever on a missing device.
+#
+# The machine-id is in this list for a specific reason. clay-init spawns rc.boot
+# and this supervisor as SIBLINGS and does not wait for either, so everything
+# here is a race against rc.boot. /dev/pts and /dev/shm were already in the list
+# because a session cannot start without them, but the machine-id was not, and
+# clay-session-user needs it: dbus-broker-launch refuses to start without one, so
+# a session that checked once and gave up simply had no session bus.
+#
+# That made the bus intermittent with no other change to explain it -- the
+# session came up with a bus on some boots and without one on others, depending
+# only on which of the two siblings won. The failure mode is quiet by nature: no
+# error anywhere, just a missing socket, and a session where notifications,
+# portals, media keys and anything else D-Bus based silently do nothing.
 i=0
 while [ "$i" -lt 30 ]; do
     ok=1
     grep -q ' /dev/pts devpts ' /proc/mounts 2>/dev/null || ok=0
     grep -q ' /dev/shm ' /proc/mounts 2>/dev/null || ok=0
     [ -d /dev/dri ] || ok=0
+    [ -s /etc/machine-id ] || ok=0
     [ "$ok" -eq 1 ] && break
     i=$((i + 1))
     sleep 1
@@ -41,6 +55,10 @@ done
 
 if ! grep -q ' /dev/pts devpts ' /proc/mounts 2>/dev/null; then
     say "WARNING: /dev/pts is not mounted — terminal emulators will not work"
+fi
+if [ ! -s /etc/machine-id ]; then
+    say "WARNING: /etc/machine-id is still missing after ${i}s — the session bus will not start"
+    say "WARNING: (rc.boot generates it with dbus-uuidgen; expect CLAY-MACHINEID-OK there)"
 fi
 if [ ! -d /dev/dri ]; then
     say "ERROR: no /dev/dri — no GPU, cannot start a Wayland session"
@@ -59,13 +77,22 @@ sess=$!
 # initialised, so its absence means the session is failing, not merely slow.
 # Reporting this on the serial console matters because on a headless or VM
 # machine tty1 is invisible and this log is the only diagnostic available.
+#
+# The socket lives in the SESSION USER's runtime dir, not root's. Since Phase 14
+# Step 3 the session runs unprivileged, so this used to be hardcoded to
+# /run/user/0 and would never match -- reporting NOT-READY for a session that
+# was in fact working. Resolve the uid the same way clay-session does.
+SESSION_USER=${CLAY_SESSION_USER:-clay}
+SESSION_UID=$(id -u "$SESSION_USER" 2>/dev/null || echo 0)
+RUNTIME=/run/user/$SESSION_UID
+
 ready=0
 j=0
 while [ "$j" -lt 40 ]; do
     if ! kill -0 "$sess" 2>/dev/null; then
         break                       # exited: fall through to the exit report
     fi
-    if ls /run/user/0/sway-ipc.* >/dev/null 2>&1; then
+    if ls "$RUNTIME"/sway-ipc.* >/dev/null 2>&1; then
         ready=1
         break
     fi
@@ -74,7 +101,7 @@ while [ "$j" -lt 40 ]; do
 done
 
 if [ "$ready" -eq 1 ]; then
-    say "CLAY-SESSION-READY (sway IPC socket up after ${j}s)"
+    say "CLAY-SESSION-READY (sway IPC socket up after ${j}s, as $SESSION_USER in $RUNTIME)"
 else
     say "CLAY-SESSION-NOT-READY after ${j}s — see the session log"
 fi

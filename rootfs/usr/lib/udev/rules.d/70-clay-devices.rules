@@ -1,0 +1,57 @@
+# CLAY device access rules.
+#
+# Why this file exists. The desktop session runs as the unprivileged `clay`
+# user. Most of what it touches arrives through a privileged proxy, so the rules
+# are deliberately few:
+#
+#   input devices  NOT here on purpose. seatd runs as root and opens these on the
+#                  compositor's behalf, passing the open file descriptor across
+#                  the socket (spa/plugins/alsa aside, wlroots' session support
+#                  makes libseat do this for both input and DRM). Granting the
+#                  session group access to /dev/input/* would be a much larger
+#                  privilege than the seat needs.
+#
+#   DRM nodes      wlroots also opens these through libseat, so the group is set
+#                  for correctness and for anything that reads the card
+#                  directly, but the seat itself does not depend on it.
+#
+#   sound nodes    THIS is the one that matters. PipeWire is the only component
+#                  that bypasses seatd: libasound opens /dev/snd/* itself, so the
+#                  session genuinely needs group access to the PCM, control and
+#                  card nodes. Without this, ALSA enumerates a perfectly good
+#                  card that PipeWire then cannot open.
+#
+# devtmpfs creates every node as root:root 0600, so without these rules a
+# non-root session sees no usable hardware at all. These are the standard
+# upstream-style rules; the group names must match /etc/group.
+#
+# 70- is the right band for the device-group rules: after 50-udev-default.rules
+# (which sets device permissions) and 60-*, before 78-sound-card.rules (which tags
+# the card for PipeWire's SOUND_INITIALIZED check). Ordering matters — 78- must
+# still see these nodes. The input-node policy is NOT here; see 90-clay-seat.rules.
+
+# Input: the seat proxy handles these, so the session is given no access. Note
+# that this only states MODE -- libinput's own 80-libinput-device-groups.rules
+# runs AFTER this file and sets GID=input on the same nodes, so the mode set here
+# is immediately replaced. The rule that actually enforces the seat policy is
+# 90-clay-seat.rules, which undoes that at 90-. Both files are needed and the
+# ordering is the whole point; see 90-clay-seat.rules for the full reasoning.
+KERNEL=="event*", SUBSYSTEM=="input", MODE="0600"
+KERNEL=="mice",    SUBSYSTEM=="input", MODE="0600"
+KERNEL=="js[0-9]*", SUBSYSTEM=="input", MODE="0600"
+
+# DRM: the card and render nodes. renderD* is the unprivileged-accessible one
+# and is what a compositor would normally use; card* carries modesetting.
+KERNEL=="card[0-9]*", SUBSYSTEM=="drm", GROUP="video", MODE="0660"
+KERNEL=="renderD[0-9]*", SUBSYSTEM=="drm", GROUP="video", MODE="0660"
+
+# Sound: what PipeWire/libasound opens directly.
+SUBSYSTEM=="sound", GROUP="audio", MODE="0660"
+KERNEL=="snd", SUBSYSTEM=="sound", GROUP="audio", MODE="0660"
+KERNEL=="controlC[0-9]*", SUBSYSTEM=="sound", GROUP="audio", MODE="0660"
+KERNEL=="pcmC[0-9]*[dp]", SUBSYSTEM=="sound", GROUP="audio", MODE="0660"
+KERNEL=="seq[0-9]*", SUBSYSTEM=="sound", GROUP="audio", MODE="0660"
+KERNEL=="timer[0-9]*", SUBSYSTEM=="sound", GROUP="audio", MODE="0660"
+
+# TTYs belong to tty, as everywhere else; agetty's securetty check is separate.
+SUBSYSTEM=="tty", GROUP="tty", MODE="0620"

@@ -1,0 +1,295 @@
+#!/bin/sh
+# clay-session-user — the part of a CLAY session that runs UNPRIVILEGED.
+#
+# Split out of clay-session (Phase 14 Step 3). The split exists because the two
+# halves need genuinely different privileges, and it is much easier to reason
+# about -- and to audit -- when they are two scripts rather than one with a
+# privilege drop buried in the middle:
+#
+#   clay-session      runs as root. Creates the runtime dir, starts seatd, and
+#                     re-execs this script as the session user. seatd must be
+#                     root: it opens the input and DRM devices on the
+#                     compositor's behalf and hands over the file descriptors.
+#   clay-session-user runs as `clay`. The session bus, PipeWire, WirePlumber, the
+#                     portal frontend, and sway. None of these need privilege, and
+#                     none of them should have it: a compromised Wayland client
+#                     then cannot read /etc/shadow, open /dev/input, or signal a
+#                     root-owned process.
+#
+# Do not run this as root. If you do, the socket and runtime directory below will
+# be root-owned, every session file lands in root's runtime dir, and the
+# isolation this script exists to provide is silently absent.
+
+set -eu
+
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+# --- diagnostics ---------------------------------------------------------------
+# Every message goes to the console AND to $CLAY_SESSION_LOG, which clay-session
+# creates and chowns to the session user before dropping privileges.
+#
+# This exists because the console is not always available: on a headless or VM
+# machine tty1 is invisible, this script's own output is the only description of
+# what the session did, and it describes it in the past tense -- by the time
+# anyone can see a black screen, the messages that explain why are gone. Writing
+# them down is what turns "the desktop did not come up" into a diagnosis.
+#
+# A function rather than a pipe, because POSIX sh has no process substitution: a
+# `exec > >(tee -a ...)` would silently do nothing under /bin/sh. Subshells
+# inherit this function, so the background audio and portal blocks log too.
+note() {
+    echo "$*"
+    if [ -n "${CLAY_SESSION_LOG:-}" ] && [ -w "$CLAY_SESSION_LOG" ]; then
+        echo "$(date '+%H:%M:%S') $*" >> "$CLAY_SESSION_LOG" 2>/dev/null || true
+    fi
+}
+
+if [ "$(id -u)" -eq 0 ]; then
+    echo "clay-session-user: refusing to run as root (clay-session drops privileges first)" >&2
+    exit 1
+fi
+
+# --- 1. XDG_RUNTIME_DIR ---------------------------------------------------------
+# Already created and chowned by clay-session, but verify rather than assume: a
+# wrong owner here is not a cosmetic problem. Wayland treats a world-readable
+# runtime directory as fatal because $WAYLAND_DISPLAY is then an
+# unauthenticated control channel, and PipeWire puts its socket in here too.
+runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+if [ ! -d "$runtime" ]; then
+    echo "clay-session-user: FATAL: $runtime does not exist (clay-session must create it)" >&2
+    exit 1
+fi
+chmod 700 "$runtime" 2>/dev/null || :
+export XDG_RUNTIME_DIR="$runtime"
+
+# --- 2. session identity --------------------------------------------------------
+export XDG_SESSION_TYPE=wayland
+export XDG_SESSION_CLASS=user
+export XDG_CURRENT_DESKTOP=sway
+export XDG_SESSION_DESKTOP=sway
+export XDG_SESSION_ID=${XDG_SESSION_ID:-clay-$(id -u)}
+export USER=${USER:-clay}
+export HOME=${HOME:-/home/clay}
+
+# seatd's D-Bus backend. There is no systemd-logind, so `logind` and `libelogind`
+# are both unusable; the name must be exactly "seatd" (libseat 0.9 renamed the
+# old "builtin" backend to this) because an unrecognised name makes wlroots abort
+# with "No backend matched name" rather than falling back.
+export LIBSEAT_BACKEND=seatd
+
+# DRM backend, explicitly, so a headless run cannot silently fall back to the
+# Wayland backend (which would need another compositor to talk to).
+export WLR_BACKENDS=drm
+
+# Renderer: pixman (CPU) by default, NOT gles2.
+#
+# CLAY's Mesa is -Dllvm=disabled, so llvmpipe is absent and the only gallium
+# driver is softpipe. wlroots 0.19's GLES2 renderer segfaults on softpipe during
+# start-up (verified in QEMU: sway exits 139 a few seconds in, after creating
+# wayland-1). pixman is wlroots' own pure-CPU renderer and runs the full session.
+# Override with WLR_RENDERER=gles2 once Mesa gains llvmpipe.
+export WLR_RENDERER=${WLR_RENDERER:-pixman}
+
+# Only consulted by a GL renderer, but set unconditionally so switching
+# WLR_RENDERER does not also mean editing this file.
+#
+# The name must be "kms_swrast", not "swrast": the plain swrast_dri.so is a
+# non-KMS driver and cannot back the GBM/DRM screen wlroots always uses, failing
+# with the confusing "did not find extension DRI_IMAGE_DRIVER version 1". And do
+# NOT set LIBGL_ALWAYS_SOFTWARE=1 — Mesa refuses it once the API has selected a
+# hardware device.
+export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
+
+note "session: unprivileged half starting as $(id -un) (uid $(id -u)), groups $(id -Gn)"
+note "session: XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR, log=${CLAY_SESSION_LOG:-none}"
+
+# --- 3. session D-Bus bus -------------------------------------------------------
+# Per session, inside the 0700 runtime dir rather than a world-writable /tmp path:
+# the kernel's directory permissions, not the bus policy, are what stop another
+# local user pre-creating the socket and impersonating the bus. The listen path
+# depends on the uid, so the config is rewritten per session.
+#
+# The sed below tolerates leading whitespace on purpose. session.conf indents its
+# <listen> element by two spaces (it is nested inside <busconfig>), so the obvious
+# `s|^<listen>...|...|` never matches -- it exits 0 having changed nothing, and
+# the bus then silently falls back to the uid-0 path baked into the shipped file.
+# That fallback is normally masked, because clay-busd hands dbus-broker a socket
+# by activation and the config line is only a fallback, which is exactly why the
+# bug survived two phases: it is invisible until the activation path stops working.
+# Hence the explicit grep afterwards, which is the only thing that makes a silent
+# non-substitution an error.
+busconf_src=/usr/share/dbus-1/session.conf
+# dbus-broker-launch refuses to start without a machine-id, and rc.boot generates
+# one on first boot. clay-session-run already waits for it, so this is normally
+# satisfied on arrival -- but clay-session can also be started directly (by hand,
+# or by a future display manager), and then rc.boot may still be running.
+#
+# Checked with a bounded wait rather than once, because a single check converts a
+# startup race into a permanently missing bus, and the symptom is silent: no
+# error anywhere, just no session bus, and every D-Bus based feature -- portal
+# calls, media keys, notifications -- quietly doing nothing.
+mid=0
+while [ "$mid" -lt 20 ] && [ ! -s /etc/machine-id ]; do
+    mid=$((mid + 1))
+    sleep 1
+done
+[ -s /etc/machine-id ] || note "session bus: /etc/machine-id never appeared (waited ${mid}s)"
+
+if [ -x /usr/bin/clay-busd ] && [ -x /usr/bin/dbus-broker-launch ] \
+   && [ -s /etc/machine-id ] && [ -r "$busconf_src" ]; then
+    busconf="$XDG_RUNTIME_DIR/session-bus.conf"
+    sed -e "s|^[[:space:]]*<listen>.*</listen>[[:space:]]*$|<listen>unix:path=$XDG_RUNTIME_DIR/bus</listen>|" \
+        "$busconf_src" > "$busconf" 2>/dev/null || true
+    if grep -q "unix:path=$XDG_RUNTIME_DIR/bus" "$busconf" 2>/dev/null; then
+        note "session bus: config rewritten, listen path is $XDG_RUNTIME_DIR/bus"
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+        export DBUS_SESSION_BUS_ADDRESS
+        clay-busd --scope=user \
+            --address="$DBUS_SESSION_BUS_ADDRESS" \
+            --config="$busconf" >/dev/null 2>&1 &
+        j=0
+        while [ "$j" -lt 30 ]; do
+            [ -S "$XDG_RUNTIME_DIR/bus" ] && break
+            j=$((j + 1))
+            sleep 1
+        done
+        if [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+            note "session bus: up at $DBUS_SESSION_BUS_ADDRESS (uid $(id -u))"
+        else
+            note "session bus: FAILED to start after ${j}s (continuing without a bus)"
+            unset DBUS_SESSION_BUS_ADDRESS
+        fi
+    else
+        note "session bus: FATAL could not rewrite the listen path in $busconf_src"
+        note "session bus: the file's <listen> element did not match the rewrite pattern"
+    fi
+else
+    # Name WHICH prerequisite is missing. A single "prerequisites missing" line
+    # costs an entire boot-and-inspect cycle to act on, because the reader then
+    # has to guess which of the four it was. Each condition is reported
+    # individually, and each failure says what it is about that specific thing.
+    [ -x /usr/bin/clay-busd ] || note "session bus: missing /usr/bin/clay-busd (the clay-busd package)"
+    [ -x /usr/bin/dbus-broker-launch ] || note "session bus: missing /usr/bin/dbus-broker-launch (the dbus-broker package)"
+    [ -s /etc/machine-id ] || note "session bus: /etc/machine-id is missing or empty (rc.boot generates it; look for CLAY-MACHINEID-OK)"
+    [ -r "$busconf_src" ] || note "session bus: cannot read $busconf_src as $(id -un) (check its mode and that /usr/share/dbus-1 is traversable)"
+fi
+
+# --- 4. audio: pipewire, then wireplumber --------------------------------------
+# Order is load-bearing. PipeWire is the server; WirePlumber is the session
+# manager that connects over the session bus and decides which nodes become the
+# default sink/source. Started the other way round, or with WirePlumber racing
+# PipeWire, the session manager finds no server, gives up, and the session comes
+# up silently mute.
+#
+# Background, and non-blocking on purpose: audio hardware can be slow to
+# enumerate and a user with no sound card must still get their desktop. An
+# earlier version waited here for the default sink, pushed startup past
+# clay-session-run's 40s budget, and the session was declared NOT-READY.
+(
+    PW_RUNTIME_DIR="$XDG_RUNTIME_DIR"
+    export PW_RUNTIME_DIR
+
+    if [ ! -x /usr/bin/pipewire ]; then
+        note "audio: pipewire not installed -- no audio"
+        exit 0
+    fi
+    pipewire >/dev/null 2>&1 &
+    i=0
+    while [ "$i" -lt 60 ]; do
+        [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break
+        i=$((i + 1))
+        sleep 1
+    done
+    if [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ]; then
+        note "audio: pipewire FAILED to create its socket"
+        exit 0
+    fi
+    note "audio: pipewire up (socket $XDG_RUNTIME_DIR/pipewire-0)"
+
+    if [ ! -x /usr/bin/wireplumber ]; then
+        note "audio: wireplumber not installed -- PipeWire running unmanaged"
+        exit 0
+    fi
+    wireplumber >/dev/null 2>&1 &
+    j=0
+    # "Sinks:" not "Sink:" -- wpctl prints a section header, and grepping for the
+    # singular reports "no audio" on a machine that has a perfectly good sink.
+    while [ "$j" -lt 60 ]; do
+        if wpctl status 2>/dev/null | grep -q "Sinks:"; then
+            note "audio: wireplumber up, default nodes created"
+            exit 0
+        fi
+        j=$((j + 1))
+        sleep 1
+    done
+    note "audio: wireplumber started but created no default sink (no audio device?)"
+) &
+
+# --- 5. portals: FRONTEND ONLY --------------------------------------------------
+# xdg-desktop-portal owns org.freedesktop.portal.Desktop and is the only name a
+# client ever talks to. It lives in /usr/libexec, not /usr/bin -- that is where
+# meson puts it and it is not user-invocable. Checking /usr/bin silently skips
+# the whole portal stack.
+#
+# The BACKEND (xdg-desktop-portal-wlr) is deliberately NOT started here. It is
+# exec'd from /etc/sway/config.d/50-portals.conf instead, because it is a Wayland
+# client: it connects to $WAYLAND_DISPLAY to register the screencopy protocol it
+# implements ScreenCast and Screenshot with. Started before sway, it dies with
+# "wayland: failed to connect to display", and the failure is nearly invisible
+# from the outside -- the frontend still owns the portal name, but every call
+# answers "No portal implementation". See that file for the full reasoning.
+#
+# No portals.conf is needed. The frontend scans
+# $datadir/xdg-desktop-portal/portals/*.portal and picks a backend by matching its
+# UseIn= list against $XDG_CURRENT_DESKTOP, which is set to "sway" above, and
+# wlr.portal lists "sway". portals.conf exists only to override that.
+XDP_PORTAL=/usr/libexec/xdg-desktop-portal
+
+# Started in a background subshell, and NOT waited for -- same reasoning as the
+# audio above, and the same mistake avoided twice. The readiness probe can burn
+# 30s when the portal is slow or absent, and while it does, sway has not started
+# and there is no desktop. Portals are additive: a client that needs one will
+# call it when it is ready. The one hard ordering constraint -- the backend
+# needing $WAYLAND_DISPLAY -- is satisfied by the sway config, not by this loop.
+if [ -x "$XDP_PORTAL" ]; then
+    (
+        "$XDP_PORTAL" >/dev/null 2>&1 &
+        k=0
+        while [ "$k" -lt 30 ]; do
+            if dbus-send --session --print-reply --reply-timeout=2000 \
+                    --dest=org.freedesktop.portal.Desktop \
+                    /org/freedesktop/portal/desktop \
+                    org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
+                note "portals: xdg-desktop-portal answering on the session bus"
+                exit 0
+            fi
+            k=$((k + 1))
+            sleep 1
+        done
+        note "portals: xdg-desktop-portal did not answer (continuing without portals)"
+    ) &
+    [ -f /etc/sway/config.d/50-portals.conf ] || \
+        note "WARN: sway portal-backend config missing -- no ScreenCast/Screenshot"
+else
+    note "NOTE: xdg-desktop-portal not installed -- no portals"
+fi
+
+# --- 6. sway --------------------------------------------------------------------
+# seatd is already running (started by clay-session as root). Wait for its socket
+# rather than sleeping blind: wlroots fails outright if no seat is available, and
+# that failure is much easier to read from a log than from a missing desktop.
+i=0
+while [ "$i" -lt 30 ]; do
+    [ -S /run/seatd.sock ] && break
+    i=$((i + 1))
+    sleep 1
+done
+if [ -S /run/seatd.sock ]; then
+    note "seat: /run/seatd.sock present ($(ls -l /run/seatd.sock | cut -c1-10))"
+else
+    note "WARN: /run/seatd.sock never appeared -- sway will likely fail to get a seat"
+fi
+
+note "session: starting sway as $(id -un) (uid $(id -u), groups: $(id -Gn))"
+exec sway -c /etc/sway/config "$@"

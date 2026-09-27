@@ -126,6 +126,36 @@ wl-clipboard 0.2.x
 wlsunset 1.1.x
 ```
 
+**Status: complete in three steps** (100 → 108 packages, 112 source pins). See
+`docs/decisions/0005-unprivileged-session.md` for Step 3.
+
+| step | what it added | notes |
+|---|---|---|
+| 1 — D-Bus | `clay-busd`, `dbus-broker`, `sdlib`, and the `c-util` chain systemd insists on | 95 pkgs; `sources/dbus-broker-optional-journal.patch` makes the journald log optional |
+| 2 — Audio | `pipewire`, `wireplumber`, `alsa-lib`, `lua`, `udev` | 100 pkgs; `-Dsession-managers=[]` so PipeWire does not bundle WirePlumber |
+| 3 — Unprivileged | `xdg-desktop-portal{,-wlr}`, `inih`, `bubblewrap`, `fuse3`, `gdk-pixbuf`, `json-glib`, `clay-privdrop` | sway runs as `clay`, not root; `CONFIG_FUSE_FS` added to the kernel |
+
+Two deviations from the list above, both deliberate and both documented in
+`0005`:
+
+- **`grim` and `slurp` are still absent.** Both need `libpng` for encoding, and
+  they are held for the same reason as `pw-cat`: they are only meaningful once
+  there is a screenshot toolchain to drive, and Phase 15 brings GTK.
+- **`wl-clipboard` and `wlsunset` are still absent.** Same reasoning, and the
+  portal stack now covers the D-Bus use cases they would have duplicated.
+
+**Deferred to Phase 15, and why:**
+
+- `xdg-desktop-portal-gtk` (+ `gtk3`, `graphene`). Required for
+  `portal.Screenshot`: `xdg-desktop-portal` exports that interface only if a
+  backend also implements `org.freedesktop.impl.portal.Access` — the permission
+  prompt — and only the gtk/kde/gnome portals do. `ScreenCast` needs no `Access`
+  backend and already works. This is a missing feature, not a bug, so the `if`
+  was not patched: a desktop needs *someone* to ask the user, and faking it would
+  be worse than having no screenshot portal.
+- `mako` still needs sd-bus, and its only remaining path is `basu`.
+- `pw-cat` still needs CMake-only `libsndfile`, i.e. CMake.
+
 **Why D-Bus leads this phase**: PipeWire's entire IPC model is
 `org.freedesktop.PipeWire` on the session bus — without a bus, pipewire and
 wireplumber build but expose no sinks. D-Bus is also a hard dependency of

@@ -1,0 +1,56 @@
+# CLAY seat policy: input devices belong to root, not to the session.
+#
+# This file exists to UNDO one specific upstream rule, and it runs at 90-
+# deliberately.
+#
+# What happens without it. libinput ships
+# /usr/lib/udev/rules.d/80-libinput-device-groups.rules, whose only job is to
+# make /dev/input/event* group-accessible to the `input` group:
+#
+#     KERNEL=="event[0-9]*", IMPORT{program}="/usr/lib/udev/libinput-device-group"
+#
+# which sets GID=input MODE=0660. That is correct for a normal distribution,
+# where the compositor or a desktop portal is what opens these nodes. In CLAY it
+# is wrong, and not harmlessly wrong:
+#
+#   * seatd is the device proxy. It runs as root, opens the input devices on the
+#     compositor's behalf and passes the file descriptors across
+#     /run/seatd.sock. wlroots does not need node access at all -- its DRM and
+#     libinput backends both *require* session support, so every device it uses
+#     already comes through libseat.
+#   * So the group grant buys the session nothing, and costs real isolation.
+#     With 80-libinput-device-groups.rules in force, /dev/input/event0 is
+#     root:input 0660 and `clay` is a member of `input`, so ANY process in the
+#     session -- foot, swaybar, a browser -- can open every event node on the
+#     machine and read every keystroke from every keyboard, not just the ones
+#     belonging to its own seat, and can write to them to inject input. Running
+#     sway as an unprivileged user was the point of this phase; leaving a
+#     root-session-equivalent read path on the input devices would give most of
+#     that privilege straight back.
+#
+# devtmpfs already creates these as root:root 0600, so this rule restores the
+# kernel default rather than inventing a policy. It is written explicitly anyway
+# (both GROUP and MODE) so the intent survives any future upstream default change
+# and so the file says what it is for.
+#
+# Ordering: 90- is after libinput's 80-, and later rules win for GROUP and MODE.
+# Nothing between 80- and 90- touches input permissions.
+KERNEL=="event[0-9]*", SUBSYSTEM=="input", GROUP="root", MODE="0600"
+KERNEL=="mice",         SUBSYSTEM=="input", GROUP="root", MODE="0600"
+KERNEL=="js[0-9]*",     SUBSYSTEM=="input", GROUP="root", MODE="0600"
+
+# By contrast, the DRM nodes and the sound nodes ARE handed to the session, and
+# that is load-bearing rather than a convenience:
+#   * /dev/dri/* is group:video. wlroots opens the card through seatd, but the
+#     render node is the normal unprivileged entry point and anything else that
+#     wants a GPU (a future Phase 15 GL tool, a screenshot helper) needs it.
+#   * /dev/snd/* is group:audio, and this one is not optional at all: PipeWire is
+#     the single component that does NOT go through seatd. libasound opens the
+#     PCM and control nodes itself, so without the audio group the session
+#     enumerates a perfectly good sound card it then cannot open, and comes up
+#     silently mute.
+# These repeat what 70-clay-devices.rules sets, in order to state the seat policy
+# in one place; 70- runs first and these confirm it after libinput's 80-.
+KERNEL=="card[0-9]*",   SUBSYSTEM=="drm",   GROUP="video", MODE="0660"
+KERNEL=="renderD[0-9]*",SUBSYSTEM=="drm",   GROUP="video", MODE="0660"
+SUBSYSTEM=="sound",                       GROUP="audio", MODE="0660"

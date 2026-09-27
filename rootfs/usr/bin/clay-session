@@ -1,26 +1,36 @@
 #!/bin/sh
-# clay-session — start a CLAY Wayland session (Phase 13).
+# clay-session — privileged half of a CLAY Wayland session (Phase 14 Step 3).
 #
 # There is no display manager and no logind, so nothing else establishes the
 # per-session environment that every Wayland client assumes exists. This script
-# is that missing piece; it is what a future .desktop Exec= line must call.
+# is that missing piece.
 #
-# Order matters:
-#   1. XDG_RUNTIME_DIR must exist and be mode 0700 and owned by us *before*
-#      seatd or sway start. Both refuse to run if it is missing or if another
-#      user can read it, and both put their sockets inside it. Wayland's
-#      security model treats a world-readable runtime dir as fatal because
-#      $WAYLAND_DISPLAY is then an unauthenticated control channel.
-#   2. seatd must own the logind-independent seat *before* sway starts, because
-#      wlroots opens input devices through libseat and fails outright if no
-#      seat is available. seatd's builtin backend is the only one CLAY has:
-#      there is no systemd-logind to talk to the logind backend.
-#   3. Only then exec sway, replacing this shell so sway is the session leader
-#      and signals reach it directly.
+# It does only the things that genuinely require privilege, and then hands the
+# session to clay-session-user as an unprivileged user:
 #
-# Root is required: a real session needs the DRM render node and the input
-# devices, which are root:input mode 0660. Running as the unprivileged `clay`
-# user yields no seat and therefore no session at all.
+#   1. Create $XDG_RUNTIME_DIR, mode 0700, owned by the session user. It must
+#      exist before anything else starts: seatd, sway and PipeWire all put
+#      sockets inside it, and Wayland's security model treats a world-readable
+#      runtime dir as fatal because $WAYLAND_DISPLAY is then an unauthenticated
+#      control channel.
+#   2. Start seatd. This is the reason the compositor does not need to be root
+#      and does not need device permissions: seatd runs as root and OPENS the
+#      input and DRM devices on the client's behalf, passing the file descriptor
+#      across the socket. wlroots' DRM backend *requires* session support
+#      (its meson hard-errors without it), so every device access already goes
+#      through this proxy.
+#   3. Re-exec as the session user.
+#
+# Why the session is unprivileged
+# -------------------------------
+# Running sway as root means every Wayland client -- a browser, a file manager,
+# anything that can open a window -- runs as root, can read /etc/shadow, can open
+# /dev/input directly, and can signal any root-owned process on the machine. The
+# seatd proxy makes root unnecessary: the compositor never opens a device, it
+# asks seatd to. What is left needing privilege is only what this script does.
+#
+# Recovery: a crashed compositor must never remove the only way back in. This
+# script does not remove clay-session-run, and ttyS0 keeps a getty.
 
 set -eu
 
@@ -28,162 +38,148 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 
 if [ "$(id -u)" -ne 0 ]; then
-    echo "clay-session: must run as root (needs the DRM and input devices)" >&2
+    echo "clay-session: must run as root (it starts seatd and drops privileges)" >&2
     exit 1
 fi
 
-uid=$(id -u)
-runtime=${XDG_RUNTIME_DIR:-/run/user/$uid}
+# The session user and its uid. Overridable via the kernel command line for
+# testing (clay.sessionuser=<name>), but the default is the account Phase 8 made.
+SESSION_USER=${CLAY_SESSION_USER:-clay}
+if ! SESSION_UID=$(id -u "$SESSION_USER" 2>/dev/null); then
+    echo "clay-session: session user '$SESSION_USER' does not exist; cannot unprivilege" >&2
+    exit 1
+fi
+SESSION_GID=$(id -g "$SESSION_USER")
 
-# --- 1. XDG_RUNTIME_DIR, mode 0700, ours --------------------------------------
-# /run is a tmpfs mounted by clay-init, so this directory is per-boot state and
-# must be created here rather than shipped in the image.
+# --- 1. XDG_RUNTIME_DIR, mode 0700, owned by the session user -------------------
+# /run is a tmpfs mounted by clay-init, so this is per-boot state and cannot be
+# shipped in the image. That is now true, but it was not: /run used to be an
+# ordinary directory on the read-write root, so this directory and its sockets
+# survived every reboot. The check below is not ceremony -- it is how a silent
+# fallback to a persistent /run becomes visible instead of looking healthy.
+if grep -q " /run .*tmpfs" /proc/mounts 2>/dev/null; then
+    run_tmpfs=yes
+else
+    run_tmpfs=no
+    echo "session: WARN /run is NOT a tmpfs (see clay-init pseudo_fs) -- runtime state will persist across boots"
+    # Best-effort cleanup of the previous boot's leftovers for this user. A stale
+    # sway-ipc.<uid>.<pid>.sock is the common case; a stale socket file whose
+    # inode still advertises SO_ACCEPTCON is the nasty one, because connect(2)
+    # then fails with ENXIO and looks like a permissions problem.
+    rm -f /run/user/$SESSION_UID/sway-ipc.*.sock /run/user/$SESSION_UID/*.lock 2>/dev/null || :
+fi
+runtime=/run/user/$SESSION_UID
 mkdir -p "$runtime"
 chmod 700 "$runtime"
-chown "$uid:$uid" "$runtime" 2>/dev/null || :
+chown "$SESSION_UID:$SESSION_GID" "$runtime"
 export XDG_RUNTIME_DIR="$runtime"
 
-# --- 2. session identity -------------------------------------------------------
-export XDG_SESSION_TYPE=wayland
-export XDG_SESSION_CLASS=user
-export XDG_CURRENT_DESKTOP=sway
-export XDG_SESSION_DESKTOP=sway
+# The environment the unprivileged half inherits. Exported here because exec
+# keeps the environment, and these are exactly the values that must be identical
+# on both sides of the privilege drop -- if clay-session computed a different
+# XDG_RUNTIME_DIR than clay-session-user, every socket would land in the wrong
+# place and the failure would look like "the compositor started but nothing
+# connected".
+export XDG_RUNTIME_DIR
+export CLAY_SESSION_USER="$SESSION_USER"
 
-# seatd's built-in backend: talk to seatd over /run/seatd.sock. This is the only
-# usable backend -- the logind one needs systemd-logind, which CLAY does not
-# have. The name is exactly "seatd": libseat 0.9 renamed the old "builtin"
-# backend to "seatd", and an unrecognised name makes wlroots abort with
-# "No backend matched name" rather than falling back.
-export LIBSEAT_BACKEND=seatd
-
-# wlroots picks the DRM backend automatically on a real seat; this is set
-# explicitly so a headless/VM run cannot silently fall back to the Wayland
-# backend, which would need another compositor to talk to.
-export WLR_BACKENDS=drm
-
-# Renderer: pixman (CPU) by default, NOT gles2.
+# The session log. Created HERE, as root, and chowned to the session user, because
+# clay-session-user cannot create a file in /var/log and needs somewhere to
+# record what the session did.
 #
-# gles2 is the better renderer and will become the default as soon as Mesa has a
-# usable GL driver, but it cannot work yet: CLAY's Mesa is built
-# -Dllvm=disabled, so llvmpipe is absent and the only gallium driver is
-# softpipe. wlroots 0.19's GLES2 renderer segfaults during start-up on softpipe
-# (verified in QEMU: sway exits 139 a few seconds in, after creating
-# wayland-1 and its IPC socket). pixman is wlroots' own pure-CPU renderer, needs
-# no GL driver at all, and runs the full session.
-#
-# Override with WLR_RENDERER=gles2 once Mesa gains llvmpipe. If you do, also
-# expect the driver override below to matter.
-export WLR_RENDERER=${WLR_RENDERER:-pixman}
-
-# Mesa driver override. Only consulted when a GL renderer is in use, but it is
-# set unconditionally so that switching WLR_RENDERER does not also require
-# editing this script.
-#
-# The name must be "kms_swrast", not "swrast": the plain swrast_dri.so is a
-# non-KMS driver and cannot back the GBM/DRM screen wlroots always uses, and it
-# fails with the more confusing "did not find extension DRI_IMAGE_DRIVER
-# version 1". Likewise do NOT use LIBGL_ALWAYS_SOFTWARE=1 here -- Mesa refuses it
-# once the API has selected a hardware device ("Not allowed to force software
-# rendering when API explicitly selects a hardware device").
-export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
-
-# --- 3. session D-Bus bus ------------------------------------------------------
-# One bus per session, inside the 0700 XDG_RUNTIME_DIR rather than a
-# world-writable /tmp path, so the kernel's directory permissions (not the bus
-# policy) stop another local user pre-creating the socket and impersonating the
-# bus. The listen path depends on the uid, so the config is rewritten per session
-# rather than used as shipped.
-#
-# Optional: without clay-busd or dbus-broker-launch the session still starts,
-# just with no bus.
-if [ -x /usr/bin/clay-busd ] && [ -x /usr/bin/dbus-broker-launch ] && [ -s /etc/machine-id ]; then
-    sed "s|^<listen>.*</listen>$|<listen>unix:path=$XDG_RUNTIME_DIR/bus</listen>|" \
-        /usr/share/dbus-1/session.conf > "$XDG_RUNTIME_DIR/session-bus.conf" 2>/dev/null || true
-    if [ -s "$XDG_RUNTIME_DIR/session-bus.conf" ]; then
-        DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-        export DBUS_SESSION_BUS_ADDRESS
-        clay-busd --scope=user \
-            --address="$DBUS_SESSION_BUS_ADDRESS" \
-            --config="$XDG_RUNTIME_DIR/session-bus.conf" >/dev/null 2>&1 &
-        j=0
-        while [ "$j" -lt 30 ]; do
-            [ -S "$XDG_RUNTIME_DIR/bus" ] && break
-            j=$((j + 1))
-            sleep 1
-        done
-        if [ -S "$XDG_RUNTIME_DIR/bus" ]; then
-            echo "session bus: up at $DBUS_SESSION_BUS_ADDRESS"
-        else
-            echo "session bus: FAILED to start (continuing without a bus)"
-            unset DBUS_SESSION_BUS_ADDRESS
-        fi
+# This is the only durable record of the unprivileged half. Its output goes to
+# tty1, which is invisible on a headless or VM machine, and by the time a missing
+# desktop is noticed the messages that would explain it have scrolled away. It is
+# truncated per boot rather than appended: a session log that grows across boots
+# makes the current failure harder to find, not easier.
+SESSION_LOG=
+# /var/log is not in the image -- mkunion does not create it, and no package has
+# needed it until now -- so create it here rather than assuming it. /run is the
+# fallback: it is per-boot state by construction, whereas a log under a read-only
+# or remounted root would vanish, and this file's whole job is to survive until
+# someone looks.
+for d in /var/log /run; do
+    if mkdir -p "$d" 2>/dev/null && : > "$d/clay-session.log" 2>/dev/null; then
+        SESSION_LOG="$d/clay-session.log"
+        break
     fi
+done
+if [ -n "$SESSION_LOG" ]; then
+    chown "$SESSION_UID:$SESSION_GID" "$SESSION_LOG" 2>/dev/null || :
+    chmod 600 "$SESSION_LOG" 2>/dev/null || :
+    export CLAY_SESSION_LOG="$SESSION_LOG"
+else
+    echo "session: WARN could not create $SESSION_LOG; the session will log to the console only"
 fi
 
-# --- 4. audio: pipewire, then wireplumber --------------------------------------
-# Order is load-bearing. PipeWire is the server; WirePlumber is the session
-# manager that connects to it over the session bus and decides which nodes
-# become the default sink/source. Started the other way round -- or with
-# WirePlumber racing PipeWire -- the session manager finds no server, gives up,
-# and the session comes up silently mute with no way to fix it short of a
-# restart. So: wait for the bus, wait for PipeWire's socket, then start
-# WirePlumber and wait for it to report a default sink.
+# --- 2. seatd -------------------------------------------------------------------
+# Started as root, before the privilege drop, because it is the only component
+# that opens hardware.
 #
-# This runs in the BACKGROUND and does not block the session. That is deliberate:
-# audio hardware can be slow to enumerate, and a user with no sound card must
-# still get their desktop. An earlier version waited here for the default sink,
-# which pushed startup past clay-session-run's 40s budget and the session was
-# declared NOT-READY -- a GUI that never appears is a far worse failure than a
-# desktop that appears a few seconds before its mixer.
+# -g input: the socket is created mode 0770 owned by (uid, gid). Connecting to a
+# unix socket requires WRITE permission on the socket inode, so 0770 group-write
+# is what lets the session user connect. This is the whole reason `clay` is a
+# member of `input` in /etc/group. The alternative -- mode 0666/0777 -- would
+# give every local user the keyboard and mouse, which is strictly worse than the
+# root session this replaces.
 #
-# Both daemons are optional; the outcome goes to the session log either way.
-(
-    PW_RUNTIME_DIR="$XDG_RUNTIME_DIR"
-    export PW_RUNTIME_DIR
-
-    if [ ! -x /usr/bin/pipewire ]; then
-        echo "audio: pipewire not installed -- no audio"
-        exit 0
-    fi
-    pipewire >/dev/null 2>&1 &
-    # Wait for the socket rather than sleeping blind: the server accepts
-    # connections the moment it has bound it.
-    i=0
-    while [ "$i" -lt 60 ]; do
-        [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break
-        i=$((i + 1))
-        sleep 1
-    done
-    if [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ]; then
-        echo "audio: pipewire FAILED to create its socket"
-        exit 0
-    fi
-    echo "audio: pipewire up (socket $XDG_RUNTIME_DIR/pipewire-0)"
-
-    if [ ! -x /usr/bin/wireplumber ]; then
-        echo "audio: wireplumber not installed -- PipeWire running unmanaged"
-        exit 0
-    fi
-    wireplumber >/dev/null 2>&1 &
-    # WirePlumber connects asynchronously and creates default nodes a moment
-    # later, so wait for the actual outcome (a default sink named) rather than
-    # merely for the process to exist.
-    j=0
-    while [ "$j" -lt 60 ]; do
-        if wpctl status 2>/dev/null | grep -q "Sink:"; then
-            echo "audio: wireplumber up, default nodes created"
-            exit 0
+# -l silent: seatd's own logging is not useful here and its default level spams
+# the console. The compositor's stderr still goes to the session log.
+#
+# Note the socket is /run/seatd.sock, a system-wide path, NOT inside the
+# unprivileged user's runtime dir -- it must exist and be reachable *before* the
+# user phase starts.
+if [ -x /usr/bin/seatd ]; then
+    if [ -S /run/seatd.sock ] && pgrep -x seatd >/dev/null 2>&1; then
+        echo "seat: seatd already running, reusing it"
+    else
+        rm -f /run/seatd.sock
+        seatd -g input -l silent &
+        i=0
+        while [ "$i" -lt 30 ]; do
+            [ -S /run/seatd.sock ] && break
+            i=$((i + 1))
+            sleep 1
+        done
+        if [ -S /run/seatd.sock ]; then
+            echo "seat: seatd up, /run/seatd.sock $(ls -l /run/seatd.sock | cut -c1-10)"
+        else
+            # Not fatal here: the session is still worth attempting, and
+            # clay-session-user will report the consequence on the console.
+            echo "WARN: seatd did not create /run/seatd.sock; sway may get no seat"
         fi
-        j=$((j + 1))
-        sleep 1
-    done
-    echo "audio: wireplumber started but created no default sink (no audio device?)"
-) &
+    fi
+else
+    echo "NOTE: seatd not installed -- sway will not get a seat"
+fi
 
-# --- 5. seatd, then sway --------------------------------------------------------
-# seatd backgrounds itself and reaps on exit; it is not a child we need to wait
-# for. Give it a moment to create its socket before wlroots tries to connect.
-seatd &
-sleep 1
+# --- 3. drop privileges ---------------------------------------------------------
+# clay-privdrop, our own helper, because nothing installed does this correctly:
+#
+#   busybox su     "Cannot drop the controlling terminal" without a tty
+#   busybox chpst  -u sets uid+gid but NOT supplementary groups -- the one thing
+#                  that matters here, because the seatd socket is root:input 0770
+#   setpriv        /usr/bin/setpriv is a busybox symlink; busybox's setpriv has
+#                  no --reuid/--regid/--init-groups at all
+#   runuser        util-linux's is not installed
+#
+# It reads the supplementary groups from /etc/group itself, so the group that
+# grants seat access, the group that grants sound access, and the group seatd
+# chowns its socket to are all changed in one place.
+if [ -x /usr/bin/clay-privdrop ]; then
+    echo "session: dropping privileges to $SESSION_USER (uid $SESSION_UID)"
+    exec /usr/bin/clay-privdrop --user="$SESSION_USER" --group=input -- \
+        /usr/bin/clay-session-user "$@"
+fi
 
-exec sway -c /etc/sway/config "$@"
+# Last resort, so a missing clay-privdrop degrades rather than leaving a black
+# screen. busybox chpst will NOT give the session the input group, so the
+# compositor is expected to fail to get a seat; say so rather than let it look
+# like an unrelated crash.
+if [ -x /usr/bin/chpst ]; then
+    echo "session: clay-privdrop missing -- using chpst (session will have NO input group)"
+    exec chpst -u "$SESSION_USER" /usr/bin/clay-session-user "$@"
+fi
+
+echo "clay-session: FATAL: cannot drop privileges (clay-privdrop is missing)" >&2
+exit 1

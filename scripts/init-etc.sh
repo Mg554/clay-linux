@@ -23,6 +23,25 @@ root:x:0:0:root:/root:/bin/sh
 clay:x:1000:1000:clay:/home/clay:/bin/sh
 EOF
 
+# /etc/group. Note the member lists: from Phase 14 Step 3 the desktop session no
+# longer runs as root, so `clay` is in the three device groups it needs. The
+# numbers are the conventional ones (input 104, video 39, audio 63) so that
+# anything which hardcodes them -- a udev rule, a third-party package -- agrees
+# with /etc/group instead of silently creating a second, different group.
+#
+#   input  the seatd socket. seatd runs as root and OPENS the input devices on
+#          the compositor's behalf, passing the fd across, so the session needs
+#          no device access at all -- but it must be able to *connect* to
+#          /run/seatd.sock, and connecting to a unix socket requires WRITE
+#          permission on the socket inode. seatd creates it mode 0770 owned by
+#          (-u uid, -g gid), so `input` membership is what grants exactly that
+#          and nothing more. Making the socket world-writable instead would hand
+#          every local user the keyboard and mouse.
+#   video  the DRM render/card nodes, which wlroots opens through libseat but
+#          which udev still has to hand out to the right group.
+#   audio  /dev/snd/*. PipeWire is the one component that does NOT go through
+#          seatd: libasound opens the PCM nodes itself, so this is the one place
+#          the unprivileged session genuinely needs real device permissions.
 cat > "$rootfs/etc/group" <<'EOF'
 root:x:0:
 bin:x:1:
@@ -37,11 +56,13 @@ kmem:x:9:
 wheel:x:10:clay
 cdrom:x:11:
 dialout:x:18:
-video:x:39:
-audio:x:63:
+video:x:39:clay
+audio:x:63:clay
 usb:x:43:
+input:x:104:clay
 utmp:x:22:
 users:x:100:
+render:x:993:clay
 clay:x:1000:
 nogroup:x:65534:
 EOF

@@ -207,6 +207,56 @@ building one small pure-Python package.
 | mako | 1.11.0 | mako-1.11.0.tar.gz | e97eb5bd0dc6a9159019949f48b3db4e8781b56bd6377bd65827e1cb440a7def | https://github.com/emersion/mako/releases/download/v1.11.0/mako-1.11.0.tar.gz |
 | mesa | 23.3.6 | mesa-23.3.6.tar.xz | cd3d6c60121dea73abbae99d399dc2facaecde1a8c6bd647e6d85410ff4b577b | https://mesa.freedesktop.org/archive/mesa-23.3.6.tar.xz |
 
+### Phase 14 — portals (unprivileged session, Step 3)
+
+`xdg-desktop-portal` is the only name clients talk to
+(`org.freedesktop.portal.Desktop`); `xdg-desktop-portal-wlr` is a *backend* that
+implements the Wayland-specific interfaces (ScreenCast, Screenshot) by talking to
+sway over D-Bus. Both are required: the frontend alone names the bus object but
+fails every call, and the backend alone never owns the well-known name.
+
+**The wlr backend needs `libpipewire-0.3 >= 0.3.62`**, which the audio step already
+provides — screen capture streams into the session's PipeWire, so the two steps
+compose rather than merely coexist. It does **not** need wlroots: it is a Wayland
+*client*, and only the client half of the screencopy protocol is compiled in.
+
+**`sd-bus-provider` must be set to `libsystemd`.** The `auto` default probes
+`libsystemd`, `libelogind` and `basu` in order; CLAY has no elogind and does not
+want basu (its only upstream is Anubis-walled), so `auto` happens to land on
+libsystemd — but stating it makes the choice visible instead of incidental.
+
+**Five of the seven packages are hard dependencies of the build, not of the
+feature**, and three of those are not optional in any sense:
+
+- `inih` — `iniparser = dependency('inih')` with no `required:` override, so meson
+  aborts without it. One `.c`/`.h` pair, MIT-licensed, and not in the Debian pool
+  at all, hence the GitHub tag archive.
+- `json-glib` — declared at `meson.build:103` and then **referenced by nothing in
+  the tree**. It is a dead hard dependency upstream; it still has to exist or
+  configure fails. This is the clearest case in CLAY of a dep that is neither used
+  nor removable without patching.
+- `fuse3 >= 3.10.0` — `subdir('document-portal')` is unconditional, and that
+  subdir links `fuse3_dep`.
+- `gdk-pixbuf` — builds `xdg-desktop-portal-validate-icon`, which is
+  `install: true`.
+- `bubblewrap` — `find_program('bwrap', required: bwrap_required)` where
+  `bwrap_required = host_machine.system() in ['linux']`. Only used to record
+  sandbox info in the icon validator, but a missing program is a configure error.
+
+Debian's `+dfsg`/`+ds` repacks are deliberately **not** used for `gdk-pixbuf` and
+`json-glib`: the upstream GNOME tarballs are the same code without the repack, and
+the `+` in the version column would also leak into package filenames.
+
+| package | version | filename | sha256 | url |
+|---------|---------|----------|--------|-----|
+| inih | r62 | inih-r62.tar.gz | 9c15fa751bb8093d042dae1b9f125eb45198c32c6704cd5481ccde460d4f8151 | https://github.com/benhoyt/inih/archive/refs/tags/r62.tar.gz |
+| bubblewrap | 0.12.0 | bubblewrap-0.12.0.tar.gz | 3f66d9e3f85396f6d7d7fbd2859f277e4fd3a9303341bfe2ff325251bda65fd4 | https://github.com/containers/bubblewrap/archive/refs/tags/v0.12.0.tar.gz |
+| fuse3 | 3.17.2 | fuse-3.17.2.tar.gz | 9d34adf5bd979cd62479340d9854e6a424a7ead7ee632e4a6da104ec0796f923 | https://github.com/libfuse/libfuse/archive/refs/tags/fuse-3.17.2.tar.gz |
+| gdkpixbuf | 2.44.8 | gdk-pixbuf-2.44.8.tar.xz | 919f529512961a12e81cd4b4b466a48c3933469e7f9a310c6513cd4fb252ba3c | https://download.gnome.org/sources/gdk-pixbuf/2.44/gdk-pixbuf-2.44.8.tar.xz |
+| jsonglib | 1.10.8 | json-glib-1.10.8.tar.xz | 55c5c141a564245b8f8fbe7698663c87a45a7333c2a2c56f06f811ab73b212dd | https://download.gnome.org/sources/json-glib/1.10/json-glib-1.10.8.tar.xz |
+| xdgportal | 1.16.0 | xdg-desktop-portal-1.16.0.tar.xz | 5b41a5915c11851493d8c33b9783f147a0a6f419db80ad760e84cd3420fd8c19 | http://deb.debian.org/debian/pool/main/x/xdg-desktop-portal/xdg-desktop-portal_1.16.0.orig.tar.xz |
+| xdgportalwlr | 0.8.4 | xdg-desktop-portal-wlr-0.8.4.tar.xz | 530bc3993509bd17d061aedd04fb5a69892764c2cd1d8eb9a60963719c622b3c | http://deb.debian.org/debian/pool/main/x/xdg-desktop-portal-wlr/xdg-desktop-portal-wlr_0.8.4.orig.tar.xz |
+
 ## Phase 12 additions (pinned 2026-09-24)
 
 Graphics foundation per `docs/GUI.md` — new to CLAY:

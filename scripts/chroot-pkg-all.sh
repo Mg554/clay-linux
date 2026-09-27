@@ -1607,6 +1607,132 @@ meson_ wireplumber 0.5.17 wireplumber-0.5.17.tar.gz \
     -Dtests=false -Ddbus-tests=false
 fi
 
+# clay-privdrop -- drop root -> the session user WITH its supplementary groups.
+# In-tree (like clay-init and clay-busd) because none of the available tools is
+# correct: busybox su needs a controlling terminal, busybox chpst -u sets uid and
+# gid but NOT groups, /usr/bin/setpriv is a busybox symlink whose applet has no
+# --reuid or --init-groups at all, and util-linux's runuser is not installed.
+# Supplementary groups are the whole point: the seatd socket is root:input 0770
+# and connecting needs write permission on the inode, so without `input`
+# membership the compositor gets no seat at all.
+if want clay-privdrop; then
+echo "== pkg: clay-privdrop 1.0 (in-tree source, no tarball) =="
+rm -rf "$STAGE/clay-privdrop"
+mkdir -p "$STAGE/clay-privdrop/usr/bin"
+gcc -O2 -Wall -Wextra -o "$STAGE/clay-privdrop/usr/bin/clay-privdrop" \
+    /src/clay-privdrop/clay-privdrop.c > clay-privdrop-build.log 2>&1 \
+    || { echo "FAIL: clay-privdrop compile — see clay-privdrop-build.log" >&2; exit 1; }
+[ -x "$STAGE/clay-privdrop/usr/bin/clay-privdrop" ] \
+    || { echo "FAIL: clay-privdrop not executable" >&2; exit 1; }
+cp -a "$STAGE/clay-privdrop/." /
+printf "clay-privdrop|1.0|\n" >> "$BUILT"
+fi
+
+# --- Phase 14 Step 3: portals --------------------------------------------------
+# Five of these seven packages are hard BUILD dependencies rather than
+# dependencies of the feature, and three are not optional in any sense. See
+# docs/versions.md for the per-package justification; the short version:
+#   inih       dependency('inih') with no `required:` override
+#   jsonglib   declared at meson.build:103 and referenced by NOTHING -- a dead
+#              hard dependency upstream. Still must exist or configure fails.
+#   fuse3      subdir('document-portal') is unconditional and links fuse3
+#   gdkpixbuf  builds xdg-desktop-portal-validate-icon, which is install: true
+#   bubblewrap find_program('bwrap', required: <linux is always true>)
+# Option names, types and values below were read from each package's own
+# meson_options.txt before the first build; do not guess them.
+
+# inih r62 -- a single .c/.h INI parser, not in the Debian pool at all, hence
+# the GitHub tag archive. Generates inih.pc, which is exactly the name
+# xdg-desktop-portal-wlr asks for. Defaults are already right for a library-only
+# build; -Dtests=false because the test binary links nothing CLAY needs.
+meson_ inih r62 inih-r62.tar.gz "" inih-r62 -Dtests=false
+
+# bubblewrap 0.12.0 -- needed only so xdg-desktop-portal's find_program() finds
+# bwrap; used solely to record sandbox info in the icon validator. CLAY has no
+# SELinux, so -Dselinux=disabled, and the completions/man are dead weight.
+# NOTE the tag is "v0.12.0" upstream even though the version string is 0.12.0;
+# the tarball in sources/ is the renamed v-prefixed tag archive.
+meson_ bubblewrap 0.12.0 bubblewrap-0.12.0.tar.gz "" bubblewrap-0.12.0 \
+    -Dselinux=disabled -Dman=disabled -Dtests=false \
+    -Dbash_completion=disabled -Dzsh_completion=disabled
+
+# fuse3 3.17.2 -- libfuse3 proper, for the Document portal's FUSE mount.
+# `utils` builds fusermount3, which the mount needs at RUNTIME, so it stays on.
+# useroot=true is what installs fusermount3 setuid root; without it an
+# unprivileged Document portal cannot mount anything. No subprojects/ directory
+# in 3.17.2, so nothing is downloaded (ll-headers and libmyxml are vendored).
+# meson_patch drops upstream's static /dev/fuse device node, which cannot be
+# mknod-ed inside a user namespace and is redundant under devtmpfs anyway.
+if want fuse3; then
+meson_patch=/sources/fuse3-no-static-dev-fuse.patch
+fi
+meson_ fuse3 3.17.2 fuse-3.17.2.tar.gz "" libfuse-fuse-3.17.2 \
+    -Dexamples=false -Dtests=false -Duseroot=true -Ddisable-mtab=false
+
+# gdkpixbuf 2.44.8 -- for the portal's validate-icon helper.
+# -Dgio_sniffing=false is the load-bearing one: with it on, meson requires
+# dependency('shared-mime-info') (i.e. a whole extra package for
+# update-mime-database) purely to populate the MIME cache. libpng we already
+# have from Phase 14 audio, so the PNG loader is worth enabling; jpeg/tiff/gif
+# are not built and are therefore disabled rather than left to `auto`.
+# `glycin` is 2.44's new sandboxed image loader and is disabled: it wants
+# glycin-2 plus a flatpak/snap sandbox that CLAY has no use for.
+meson_ gdkpixbuf 2.44.8 gdk-pixbuf-2.44.8.tar.xz "glib" gdk-pixbuf-2.44.8 \
+    -Dpng=enabled -Djpeg=disabled -Dtiff=disabled -Dgif=disabled \
+    -Dglycin=disabled -Dandroid=disabled -Dothers=disabled \
+    -Dthumbnailer=disabled -Dgio_sniffing=false -Dintrospection=disabled \
+    -Ddocumentation=false -Dgtk_doc=false -Dman=false -Dtests=false \
+    -Dinstalled_tests=false -Drelocatable=false -Dnative_windows_loaders=false
+
+# jsonglib 1.10.8 -- required by xdg-desktop-portal and used by it not at all.
+# NOTE the value vocabulary: introspection/documentation/gtk_doc/nls are FEATURE
+# options here, so they take enabled|disabled|auto and reject "false" outright
+# with 'Value "false" (of type "string") for option "documentation" is not one of
+# the choices'. man/tests/installed_tests are plain booleans and do take false.
+# The two look identical in meson_options.txt next to each other, which is why
+# this is worth stating: check the TYPE per option, not the convention.
+meson_ jsonglib 1.10.8 json-glib-1.10.8.tar.xz "glib" json-glib-1.10.8 \
+    -Dintrospection=disabled -Ddocumentation=disabled -Dgtk_doc=disabled \
+    -Dman=false -Dtests=false -Dinstalled_tests=false -Dnls=disabled
+
+# xdgportal 1.16.0 -- the frontend. Owns org.freedesktop.portal.Desktop, the only
+# name a client ever talks to.
+#   -Dpipewire=enabled  ScreenCast/Screenshot stream into the session's
+#                       PipeWire, which Phase 14 audio provides. `auto` would
+#                       find it, but the dependency is load-bearing and should
+#                       not depend on probe order.
+#   -Dsystemd=disabled  no systemd, and CLAY's sdlib ships no user units.
+#   -Dlibportal=disabled and -Dgeoclue=disabled: neither package exists here and
+#                       both are pure additions with no consumer in CLAY.
+#   -Dflatpak=disabled comes from the meson_patch below, not from upstream: 1.16.0
+#                       has no such option and hard-requires flatpak on Linux.
+#   dbus-service-dir: the .service activation file. dbus-broker honours it, so
+#                       D-Bus activation works even though we also start the
+#                       daemon explicitly from clay-session-user.
+if want xdgportal; then
+meson_patch=/sources/xdgportal-flatpak-optional.patch
+fi
+meson_ xdgportal 1.16.0 xdg-desktop-portal-1.16.0.tar.xz \
+    "glib,fuse3,gdkpixbuf,jsonglib,pipewire" xdg-desktop-portal-1.16.0 \
+    -Dflatpak=disabled -Dlibportal=disabled -Dgeoclue=disabled \
+    -Dpipewire=enabled -Dsystemd=disabled -Ddocbook-docs=disabled \
+    -Dinstalled-tests=false -Ddbus-service-dir=/usr/share/dbus-1/services
+
+# xdgportalwlr 0.8.4 -- the Wayland backend (ScreenCast, Screenshot, OpenURI).
+#   -Dsd-bus-provider=libsystemd  The `auto` default probes libsystemd,
+#       libelogind, basu in order and would land on libsystemd by elimination.
+#       Stating it makes the choice explicit; CLAY has no elogind and does not
+#       want basu (sole upstream is Anubis-walled).
+#   -Dman-pages=disabled drops the scdoc dependency, which is
+#       `dependency('scdoc', required: get_option('man-pages'))`.
+#   gbm and libdrm come from Mesa and libdrm; libpipewire-0.3 >= 0.3.62 from
+#   Phase 14 audio. NO wlroots dependency: this is a Wayland *client* and only
+#   the client half of the screencopy protocol is compiled in.
+meson_ xdgportalwlr 0.8.4 xdg-desktop-portal-wlr-0.8.4.tar.xz \
+    "inih,libdrm,mesa,pipewire,wayland,wayland-protocols,sdlib" \
+    xdg-desktop-portal-wlr-0.8.4 \
+    -Dsd-bus-provider=libsystemd -Dsystemd=disabled -Dman-pages=disabled
+
 # --- end of Phase 14 audio ----------------------------------------------------
 
 # dbus -- the client library (libdbus-1) plus the command line tools CLAY uses to

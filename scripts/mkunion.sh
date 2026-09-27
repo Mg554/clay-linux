@@ -184,6 +184,29 @@ if [ -f "$project_root/rootfs/usr/bin/clay-session-run" ]; then
     install -m 755 "$project_root/rootfs/usr/bin/clay-session-run" \
         "$stage/usr/bin/clay-session-run"
 fi
+# clay-session-user is the unprivileged half of the session (Phase 14 Step 3).
+# clay-session re-execs it through setpriv, so it must be installed and
+# EXECUTABLE by the session user, not just present -- an unexecutable target
+# makes the privilege drop fail and the session never start.
+if [ -f "$project_root/rootfs/usr/bin/clay-session-user" ]; then
+    mkdir -p "$stage/usr/bin"
+    install -m 755 "$project_root/rootfs/usr/bin/clay-session-user" \
+        "$stage/usr/bin/clay-session-user"
+fi
+
+# CLAY's udev rules. Site policy, not a package: the group names here must match
+# the /etc/group that init-etc.sh writes, and a distro that changes one has to
+# change the other. 70- so it sorts after 50-udev-default.rules (which sets the
+# base permissions) and before 78-sound-card.rules, which tags the audio card
+# for PipeWire's SOUND_INITIALIZED check -- order matters, 78- must still see
+# these nodes.
+if [ -d "$project_root/rootfs/usr/lib/udev/rules.d" ]; then
+    mkdir -p "$stage/usr/lib/udev/rules.d"
+    for r in "$project_root/rootfs/usr/lib/udev/rules.d/"*.rules; do
+        [ -e "$r" ] || continue
+        install -m 644 "$r" "$stage/usr/lib/udev/rules.d/$(basename "$r")"
+    done
+fi
 mkdir -p "$stage/etc/sway/config.d"
 # The sway config `include`s /etc/sway/config.d/*, and sway fails to parse a
 # config whose include glob matches nothing -- so ship the empty directory.

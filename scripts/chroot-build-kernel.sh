@@ -77,6 +77,12 @@ echo "== kernel: defconfig + QEMU boot tuning =="
 # upstream -- but that is not a problem: the hda-duplex codec QEMU presents is a
 # Realtek ALC888, so REALTEK (+ its ANALOG part) is what binds it. The rest cover
 # the codecs real hardware actually ships, and together they are a few hundred KB.
+#
+# FUSE: defconfig does not set CONFIG_FUSE_FS, and without it there is no
+# /dev/fuse, so every FUSE mount is impossible -- including the Document portal
+# that xdg-desktop-portal unconditionally builds, and any future sandboxing of
+# untrusted applications. It is one small built-in and it is the last piece
+# needed for the portal stack to be functional rather than merely present.
 make defconfig > configure.log 2>&1
 ./scripts/config \
     --disable MODULES \
@@ -108,7 +114,8 @@ make defconfig > configure.log 2>&1
     --enable SND_HDA_CODEC_SENARYTECH \
     --enable SND_HDA_CODEC_CA0110 \
     --enable SND_HDA_CODEC_CA0132 \
-    --enable SND_HDA_CODEC_CAX0132_DSP
+    --enable SND_HDA_CODEC_CAX0132_DSP \
+    --enable FUSE_FS
 # recompute dependencies after the tweaks (defconfig->olddefconfig keeps our
 # choices, resolves the rest)
 make olddefconfig >> configure.log 2>&1
