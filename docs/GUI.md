@@ -180,7 +180,7 @@ round-trips; `grim out.png` writes a real screenshot.
 
 ---
 
-### Phase 15: GTK3 Base & Media (~17 packages)
+### Phase 15: GTK3 Base & Media — **COMPLETE** (126 packages)
 ```
 pcre2 10.4x
 glib 2.8x
@@ -217,6 +217,95 @@ Three things that were open before this step and are now settled:
   29 entries for thirteen phases, unnoticed because everything in `/usr/lib64`
   resolves through the loader's compiled-in defaults. LLVM installs to `/usr/lib`
   and exposed it.
+
+**Step 3 — the toolchain, the icon stack, and what llvmpipe costs: DONE (120 →
+126 packages). Phase 15 COMPLETE.** Rationale in
+`docs/decisions/0008-toolchain-icons-rendering.md`. `gmp` → `mpfr` → `mpc`,
+`kernelheaders`, `adwaita-icon-theme`, `hicolor-icon-theme`.
+
+The step was asked for as "ship `mpc` so GCC works", and `cc1` was in fact missing
+**three** libraries — `libgmp.so.10`, `libmpc.so.3` and `libmpfr.so.6` — because the
+loader names only the first alphabetically and that reads like the whole answer.
+Installing `mpc` alone would have left `cc1` just as broken.
+
+With those present, the next layer appeared, and it is the real finding:
+
+```
+/usr/include/bits/local_lim.h:38:10: fatal error: linux/limits.h: No such file or directory
+```
+
+**The image had no Linux UAPI headers at all.** `linux/limits.h` is the kernel's, not
+glibc's, and it arrives transitively from `gmp.h` and from all of GTK. So the image
+had a working compiler that could compile `int main(void){return 0;}` and nothing
+else — which is how it survived fifteen phases. `kernelheaders` fixes it, generated
+from CLAY's own `linux-6.12.110` tree rather than a downloaded `linux-headers`
+tarball, because the UAPI headers *are* the kernel ABI and a version skew is a
+silent-wrong-constant bug. It uses `make headers` plus `find`/`cp` rather than
+`make headers_install`, because only the copy-out half of the latter needs rsync,
+which CLAY does not have.
+
+**The build chroot compiled all of it, and that is what hid the bug.** 786 kernel
+UAPI headers had accumulated in `rootfs/usr/include/linux/` across earlier phases,
+where nobody could see them — the whole of `/rootfs/` is git-ignored because it *is*
+the chroot root, and `verify-repo` guards two directories under it. A build
+environment that is a strict superset of the shipped image will hide exactly this
+class of defect, and it hides it convincingly. A second stray was removed for the
+same reason: a hand-dropped mpc 1.4.1 in `/usr/lib` had been quietly keeping the
+chroot's own `cc1` alive for two phases. `CLAY_LIVE` for `mpfr` and `mpc` is the
+real fix.
+
+**The icon stack is two packages.** `adwaita-icon-theme`'s `index.theme` says
+`Inherits=AdwaitaLegacy,hicolor`, and `hicolor` was split out of it years ago; with
+it missing, GTK 3.24 reports precisely which piece is absent. Both themes' caches
+are now built by `mkunion.sh` — the **third** whole-image index a staging install
+drops, after `ld.so.cache` and `gschemas.compiled`. `adwaita` enforces its own
+ordering by requiring `gtk-update-icon-cache`, which CLAY gets from gtk3.
+
+**`mpc 1.3.1`, not 0.35.** 0.35 moved to Meson and requests `libmpdclient`
+*unconditionally*, with a wrap fallback and no way to disable it — a Music Player
+Daemon client library dragged into a C compiler's bignum layer, with no git in the
+chroot to fetch the wrap. The same call that chose cmake 3.31.8 over 4.x: take the
+version that builds cleanly. 1.3.1 is autotools, mentions `libmpdclient` nowhere,
+and still yields `libmpc.so.3`.
+
+**The two "Illegal instruction" failures were the emulator.** QEMU was invoked with
+no `-cpu`, so it used `qemu64` ("2.5+", a Pentium-era baseline). GMP's mpn assembly
+SIGILLed there, and so did **GCC 15.3.0 itself**, which trapped inside its optimizer
+on one line of C. The identical source built cleanly at `-O0` through `-O3` in the
+chroot on the host CPU, so this was never the image. `-cpu max` is now passed
+explicitly. **Every QEMU measurement taken before this was made on a 2.5+ virtual
+CPU and is not comparable with anything measured after.**
+
+What llvmpipe costs under TCG, from a GTK3 program built in-guest and drawing 60
+filled arcs plus text at 800×600:
+
+| measurement | value |
+|---|---|
+| 1000 frames | **39.5 fps** (25.29 ms/frame) |
+| 200 frames, cold | 24.5 fps (40.83 ms/frame) |
+| sway CPU during 1000 frames | 3.57 s CPU over 27.9 s wall (~13% of one core) |
+| `grim` full-frame capture | ~0.93 s |
+| `portal.Settings.ReadAll` | 242–602 ms |
+
+So rendering is **usable, not merely present**, and the cold/warm gap (24.5 → 39.5
+fps) is LLVM JIT warm-up rather than a steady-state difference. None of it is a claim
+about real hardware — it is a claim that the stack is correct under emulation, which
+is all `WLR_RENDERER=gles2` had ever been asserted to be. **`gles2` remains the
+default and no change was needed**: `clay-session-user` already read
+`${WLR_RENDERER:-gles2}` from Step 1, and this step tested the condition attached to
+that default rather than re-setting it. The condition holds.
+
+Two bugs of my own, recorded because a working toolchain is what made them visible:
+over-unreffing `gtk_widget_get_settings()` (a *borrowed* reference, giving
+`double free detected in tcache 2`) and `g_free()`-ing the `const char *` from
+`gtk_icon_info_get_filename()`, which GCC had already warned about with
+`-Wdiscarded-qualifiers`. In both cases the rule is the same: borrowed const data,
+owned GObject.
+
+**Verification**: 16/16 Step 3, 24/24 Phase 14 regression, 12/12 Step 2 re-confirmed
+with 23 portal interfaces intact, dependency closure over 126 packages,
+`verify-repo` 16/0, `fetch-sources` 129 verified / 0 failed, 126 packages and 126
+signatures.
 
 **Step 2 — GTK3, the gtk portal backend, and `pw-cat`: DONE (111 → 120
 packages).** Rationale in `docs/decisions/0007-gtk3-portal-stack.md`.

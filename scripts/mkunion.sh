@@ -263,6 +263,62 @@ if [ "${nxml:-0}" -gt 0 ]; then
     fi
     echo "== gschemas: image GLib reads org.gnome.desktop.interface ($(printf '%s\n' "$keys" | grep -c .) keys) =="
 fi
+
+# --- build the icon theme caches ------------------------------------------------
+# The third whole-image index, and the one the comment above predicted. It arrives by
+# a different route than the GSettings cache, which is worth recording: this is NOT a
+# bug in meson's gnome.post_install. adwaita-icon-theme knows exactly what it is
+# doing and says so --
+#     meson.add_install_script(gtk_update_icon_cache, '-qtf', ..., skip_if_destdir: true)
+# -- it declines to build the cache when DESTDIR is set, because a staging install
+# would otherwise write a cache containing the *build* tree's icon list. That is
+# correct upstream behaviour and it produces the same outcome for CLAY: no cache.
+#
+# Consequence without this block: every icon lookup falls back to scanning directory
+# trees. That is the exact slowness icon caches exist to prevent, and it is a
+# per-render cost inside GTK, so it shows up as sluggishness rather than as an error --
+# which is why nothing would have complained.
+#
+# Run with the IMAGE's own gtk-update-icon-cache, through clay_run, for the same
+# reason as the schema compile: the cache format is a private binary format owned by
+# that exact GTK version, and a cache written by a different GTK is rejected or
+# ignored. CLAY's image has /usr/bin/gtk-update-icon-cache from gtk3 (3.24.x ships it
+# unsuffixed; the -3.0 name is a later rename) and no gtk4-update-icon-cache, which
+# is also why adwaita-icon-theme has to be built after gtk3 at all -- its
+# find_program() tries the gtk4 name first and requires one of the two to exist.
+#
+#   -q  quiet
+#   -t  ignore the theme's index.theme mtime
+#   -f  FORCE, even if a cache appears current
+# -f matters here rather than being cargo cult: a package may ship a stale cache, and
+# without it a cache whose mtime is newer than the icons would be accepted and never
+# rebuilt. Rebuilding unconditionally is cheap (well under a second for adwaita) and
+# removes the question.
+n_themes=0
+for d in "$stage"/usr/share/icons/*/; do
+    [ -d "$d" ] || continue
+    [ -f "$d/index.theme" ] || continue          # not a theme, e.g. an empty hicolor
+    t=${d%/}
+    tname=$(basename "$t")
+    if ! clay_run "gtk-update-icon-cache -qtf '/build/${t#"$native_dir"/}'"; then
+        echo "FAIL mkunion: gtk-update-icon-cache failed on theme $tname" >&2
+        exit 1
+    fi
+    if [ ! -s "$t/icon-theme.cache" ]; then
+        echo "FAIL mkunion: theme $tname has no icon-theme.cache after updating" >&2
+        exit 1
+    fi
+    echo "== iconcache: $tname -> icon-theme.cache ($(stat -c%s "$t/icon-theme.cache") bytes)"
+    n_themes=$((n_themes + 1))
+done
+# Adwaita is the theme every GTK application falls back to, so a missing cache there
+# is a whole-session performance problem rather than a cosmetic one. Assert it by name
+# rather than trusting the loop to have covered it.
+if [ ! -s "$stage/usr/share/icons/Adwaita/icon-theme.cache" ]; then
+    echo "FAIL mkunion: /usr/share/icons/Adwaita has no icon-theme.cache ($n_themes theme(s) updated)" >&2
+    exit 1
+fi
+echo "== iconcache: $n_themes theme(s) cached, Adwaita included =="
 mkdir -p "$stage/etc/default"
 cp -f "$project_root/rootfs/etc/default/useradd" "$stage/etc/default/useradd"
 # clay-pkg public signing key (for on-box package verification)

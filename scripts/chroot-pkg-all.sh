@@ -536,6 +536,94 @@ cp -f /build/bzImage "$STAGE/kernel/boot/vmlinuz-6.12.110"
 printf "kernel|6.12.110|\n" >> "$BUILT"
 fi
 
+if want kernelheaders; then
+echo "== pkg: kernelheaders 6.12.110 =="
+# The image shipped NO Linux UAPI headers, and the result was that gcc could not
+# compile almost anything. Found in Phase 15 Step 3, and worth being precise about
+# because the symptom looked like a working compiler:
+#
+#   /usr/include/bits/local_lim.h:38:10: fatal error: linux/limits.h: No such file
+#      38 | #include <linux/limits.h>
+#
+# glibc's <limits.h> reaches <linux/limits.h> through bits/local_lim.h, and that
+# header belongs to the kernel's UAPI surface -- it is not glibc's. Without it, any
+# translation unit touching <limits.h> fails, and <limits.h> arrives transitively
+# from gmp.h, from most of stdio-adjacent headers, and from the whole of GTK. A
+# trivial `int main(void){return 0;}` still compiles, which is why this survived
+# fifteen phases: the toolchain was present, version-correct and able to compile a
+# hello world, and that was mistaken for a compiler that works.
+#
+# The build CHROOT compiled all of it, which hid the bug completely: 786 kernel UAPI
+# headers had accumulated in rootfs/usr/include/linux/ across earlier phases,
+# invisibly -- the whole of /rootfs/ is git-ignored and verify-repo guards only two
+# directories under it. The image is assembled purely from packages, so it never had
+# them. A build environment that is a strict superset of the image hides exactly this
+# class of bug, and that is the real lesson.
+#
+# The headers come from CLAY's OWN kernel tree rather than a separately downloaded
+# linux-headers tarball. Deliberate: the UAPI headers ARE the kernel ABI, so a version
+# mismatch is a silent-wrong-constant bug rather than a build failure. Generating them
+# from the same 6.12.110 source that produces vmlinuz makes that impossible by
+# construction, and it adds no new pin -- linux-6.12.110.tar.xz is already pinned.
+#
+# Only a CONFIGURED tree is needed, not a built one: headers_install reads .config and
+# include/generated (autoconf.h, uapi/linux/version.h) and does not need bzImage. So
+# the check is for the tree and .config rather than for /build/bzImage as the kernel
+# block above requires -- making headers wait on a multi-minute kernel build would be
+# an artificial dependency. Fail loudly, with the same instruction the kernel block
+# gives.
+KT=/build/linux-6.12.110
+if [ ! -f "$KT/.config" ] || [ ! -f "$KT/include/generated/autoconf.h" ]; then
+    echo "FATAL: $KT is missing or not configured (.config / include/generated)." >&2
+    echo "       UAPI headers are generated from the kernel tree, not downloaded." >&2
+    echo "       Run:  CLAY_JOBS=\$jobs bash scripts/chroot-build-kernel.sh" >&2
+    exit 1
+fi
+rm -rf "$STAGE/kernelheaders"
+mkdir -p "$STAGE/kernelheaders/usr/include"
+# NOT `make headers_install`. That target is two steps, and only the second one needs
+# a tool CLAY does not have:
+#     headers_install: headers
+#         cmd_headers_install = mkdir -p $(INSTALL_HDR_PATH); \
+#             rsync -mrl --include='*/' --include='*\.h' --exclude='*' \
+#             usr/include $(INSTALL_HDR_PATH)
+# `make headers` populates the objtree's usr/include from include/uapi and
+# arch/x86/include/uapi via scripts/Makefile.headersinst, which uses only install and
+# mkdir -- no rsync anywhere. The rsync is purely the copy-out. So run the correct half
+# and do the copy with find/cp, which is exactly what the rsync expressed:
+# every *.h under usr/include, preserving directory structure, nothing else.
+(cd "$KT" && make -s headers) > headers.log 2>&1 || {
+    echo "FATAL: make headers failed; see $KT/headers.log" >&2
+    tail -20 "$KT/headers.log" >&2
+    exit 1
+}
+if [ ! -d "$KT/usr/include/linux" ]; then
+    echo "FATAL: make headers left no usr/include/linux in the kernel tree" >&2
+    exit 1
+fi
+# -exec cp --parents is the rsync --include='*\.h' rule, one file at a time, so no
+# non-header file can be dragged along by a directory copy.
+(cd "$KT/usr/include" && find . -name '*.h' -exec cp --parents -t \
+    "$STAGE/kernelheaders/usr/include" {} +) >> headers.log 2>&1 || {
+    echo "FATAL: copying the installed headers into the stage failed" >&2
+    exit 1
+}
+n=$(find "$STAGE/kernelheaders/usr/include" -name '*.h' 2>/dev/null | wc -l)
+echo "   installed $n UAPI headers into the stage"
+# The one header glibc's <limits.h> actually needs is named in the failure above, so
+# assert that rather than a count: 900 headers can be present and still be the wrong
+# 900, but a tree with no linux/limits.h is precisely the bug this package fixes.
+if [ ! -f "$STAGE/kernelheaders/usr/include/linux/limits.h" ]; then
+    echo "FATAL: usr/include/linux/limits.h missing after headers_install" >&2
+    exit 1
+fi
+# Live install, unconditionally: any later package whose sources include a <linux/*.h>
+# cannot build without these visible in the chroot, and a staging-only install fails
+# with a header-not-found error that looks nothing like its real cause.
+cp -a "$STAGE/kernelheaders/." /
+printf "kernelheaders|6.12.110|kernel\n" >> "$BUILT"
+fi
+
 if want busybox; then
 echo "== pkg: busybox 1.38.0 =="
 cd /build
@@ -1882,6 +1970,144 @@ cp -a "$gstage/." /
 ldconfig 2>/dev/null || true
 printf "gettext|0.23.1|glibc\n" >> "$BUILT"
 fi
+
+# --- Phase 15 Step 3: GCC's bignum libraries, and the icon theme ----------------
+#
+# The image shipped a gcc whose compiler proper could not start. `cc1` was missing
+# THREE libraries, not one, read from the binary's own DT_NEEDED:
+#     libgmp.so.10   MISSING      libmpc.so.3   MISSING      libmpfr.so.6   MISSING
+# and the only symptom was
+#     cc1: error while loading shared libraries: libmpc.so.3: cannot open shared
+#     object file: No such file or directory
+# because libmpc is alphabetically first among the three that the loader names in
+# its error -- which is exactly why "package mpc" looks like the whole answer and is
+# not. mpc is built ON gmp and mpfr; installing it alone still leaves cc1 unable to
+# load, and would leave libmpc.so.3 itself failing on its own dependencies.
+#
+# Three build systems in one chain, and the chroot has NO autotools -- autoconf,
+# automake, autoreconf and libtoolize are all absent -- so a tarball without a
+# pre-generated `configure` is unbuildable. Which is why the three blocks below are
+# deliberately not uniform.
+
+# gmp 6.3.0 (autotools, IN-TREE) -- cannot use auto(): GMP requires the build
+# directory to be the source directory. That is not a stylistic choice, it is a
+# documented limitation of GMP's build system, and it is the one package here that
+# has to be written out longhand.
+#   --enable-cxx=no   the C++ bindings are libgmpxx/libmpcxx; the kernel of GMP is
+#                     plain C and cc1 only needs libgmp. This is the largest single
+#                     build-time saving in the chain and costs nothing here.
+#   --disable-static  GMP builds a static libgmp.a for internal use; there is no
+#                     reason for CLAY to ship it.
+#   --disable-assembly would shrink the tarball's build but would cost real
+#   multi-precision performance for the one thing this library is for, so assembly
+#   stays on (it is auto-detected, including the 6x64 asm).
+# --enable-fat is off, so libgmp.so only carries the generic mpn_* and a thin
+# dispatch layer.
+if want gmp; then
+echo "== pkg: gmp 6.3.0 =="
+gstage=$STAGE/gmp
+rm -rf "$gstage"
+cd /build
+unpack gmp-6.3.0.tar.xz
+cd gmp-6.3.0 && rm -rf build
+# In-tree: GMP does not support a separate build directory.
+./configure --prefix=/usr --libdir=/usr/lib64 \
+    --enable-cxx=no --disable-static --enable-fat=no > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+make install DESTDIR="$gstage" > install.log 2>&1
+cp -a "$gstage/." /
+ldconfig 2>/dev/null || true
+printf "gmp|6.3.0|glibc\n" >> "$BUILT"
+fi
+
+# mpfr 4.2.2 (autotools) -- VPATH-capable, so the driver's out-of-tree auto() fits.
+#   --disable-static  nothing links libmpfr.a in CLAY; the .so is what cc1 needs.
+#   --with-gmp         left unforced on purpose. mpfr searches for GMP in the
+#                      default library path, and gmp is live-installed into the
+#                      chroot root by the block above, so naming an explicit path
+#                      would only hard-code something that is already correct.
+#   --enable-quad / --with-mini-gmp stay off: both are 128-bit entry points that
+#                      nothing in a C compiler uses.
+# CLAY_LIVE IS required for mpfr, and the reason is not about mpfr's own configure --
+# it is about cc1. See the mpc block below for the full account; mpfr and mpc are the
+# two libraries GCC's compiler proper dlopen()s, so if they are staged but not
+# live-installed then the chroot's own cc1 cannot start, and nothing that follows can
+# be built. The chroot is supposed to be a faithful prefix of the image; without this
+# it silently is not.
+CLAY_LIVE=mpfr
+auto mpfr 4.2.2 mpfr-4.2.2.tar.gz gmp \
+    --disable-static
+CLAY_LIVE=
+
+# mpc 1.3.1 (autotools) -- NOT the current 0.35, deliberately.
+# mpc 0.35 moved to Meson and its meson.build:78 requests libmpdclient
+# unconditionally, with a wrap fallback and no option to disable it:
+#     ERROR: Subproject libmpdclient is buildable: NO
+#     meson.build:78:19: ERROR: Git program not found, cannot download libmpdclient.wrap via git.
+# That is a Music Player Daemon client library, being dragged unconditionally into
+# a C compiler's bignum layer. There is no flag to turn it off, and no git in the
+# chroot to fetch the wrap. Rather than patch the package or adopt that dependency,
+# take the version that builds cleanly -- the same call that chose cmake 3.31.8 over
+# 4.x. mpc 1.3.1 is autotools with a pre-generated configure, mentions
+# libmpdclient nowhere, and its -version-info 6:1:3 still yields libmpc.so.3, the
+# soname cc1 already records.
+#   --disable-static  the .so is what cc1 needs; libmpc.a has no user in CLAY.
+#   --with-gmp / --with-mpfr  left unforced: both are live-installed in the chroot
+#   root by the two blocks above and are found on the default library path, and
+#   naming explicit paths would hard-code something already correct.
+# mpc is a GNU package and is not in Debian's pool (which only has the Meson-era
+# 0.33-0.35), so the pin points at ftp.gnu.org/gnu/mpc.
+# CLAY_LIVE is required here for the same reason, and the reason is worth stating in
+# full because it is the whole reason this step existed.
+#
+# cc1 -- GCC's actual compiler, as opposed to the gcc driver -- links libgmp, libmpc
+# and libmpfr, and the image shipped none of them. So the CHROOT had the same hole: if
+# mpfr and mpc are merely staged and packed, the chroot's own cc1 cannot load and no
+# package can be built at all. The chroot in fact had a hand-dropped mpc 1.4.1 in
+# /usr/lib -- dated two phases before this step, and invisible, since /rootfs/ is
+# git-ignored and verify-repo only guards two directories under it -- which had been
+# quietly satisfying the loader and hiding the gap. That stray was removed; these two
+# CLAY_LIVE settings are the real fix, because they make the chroot match the image
+# instead of depending on a file nobody was tracking.
+#
+# mpc 1.3.1 installs no pkg-config file at all, so `pkg-config mpc` correctly reports
+# nothing in the chroot. That is not a gap to paper over: a program using mpc links
+# -lmpc, and mpc.h is on the default include path.
+CLAY_LIVE=mpc
+auto mpc 1.3.1 mpc-1.3.1.tar.gz gmp,mpfr \
+    --disable-static
+CLAY_LIVE=
+
+# adwaita-icon-theme 51.0 (meson) -- CLAY's icon theme, and the first package that
+# makes a GTK application look like anything at all; until now the image had icon
+# directories with no theme in them.
+# NO -D FLAGS: this tarball has no meson_options.txt at all, so there is nothing to
+# set and anything passed would be rejected as an unknown option.
+#
+# The build finds GTK's cache tool itself and runs it as an install script:
+#     find_program('gtk4-update-icon-cache', 'gtk-update-icon-cache', required: true)
+#     meson.add_install_script(..., skip_if_destdir: true)
+# which is the hard reason this package must come AFTER gtk3 -- gtk4's tool is tried
+# first and CLAY has none, so gtk3's is the one that satisfies required:true.
+#
+# `skip_if_destdir: true` means the icon cache is NOT built during a staging
+# install. That is upstream being deliberate rather than buggy, and it is a
+# different mechanism from Step 2's gnome.post_install (which wrote to the wrong
+# tree); the consequence is the same, so the cache is generated in mkunion.sh next to
+# the GSettings schema compile. Left to the package it would mean every icon lookup
+# scanning directories, which is exactly the slowness icon caches exist to avoid.
+meson_ adwaita-icon-theme 51.0 adwaita-icon-theme-51.0.tar.xz "gtk3" adwaita-icon-theme-51.0
+
+# hicolor-icon-theme 0.18 (meson) -- the icon stack's other half, and it is a
+# separate package for a reason: it was split out of adwaita-icon-theme years ago.
+# adwaita's index.theme says `Inherits=AdwaitaLegacy,hicolor`, so without this a
+# lookup that walks out of Adwaita lands in an empty hicolor and GTK 3.24 says so:
+#     Gtk-WARNING **: Could not find the icon 'emblem-ok'. The 'hicolor' theme
+#     was not found either, perhaps you need to install it.
+# That is only visible from a running GTK program; 4 of the 6 probe icons resolve
+# either way, so nothing looks broken from the outside.
+# Meson since 0.17, and like adwaita it has no meson_options.txt -- so no -D flags.
+meson_ hicolor-icon-theme 0.18 hicolor-icon-theme-0.18.tar.xz glib hicolor-icon-theme-0.18
 
 # grim 1.5.0 (meson) -- the capture half of portal.Screenshot. Exported by the
 # frontend and routed to xdg-desktop-portal-wlr, which implements Screenshot by

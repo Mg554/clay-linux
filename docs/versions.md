@@ -434,6 +434,162 @@ already-pinned wayland-protocols 1.49. Its build also needs a native
 grim needs no cairo: it composites the captured buffer with **pixman** directly and
 encodes with libpng.
 
+**`hicolor-icon-theme 0.18` — the icon stack is two packages, and GTK says so
+by name.** Adwaita alone is not an icon stack. `adwaita-icon-theme`'s own
+`index.theme` declares `Inherits=AdwaitaLegacy,hicolor`, and when a lookup walks
+out of Adwaita into `hicolor` and finds an empty directory, GTK 3.24 reports it
+in as many words:
+
+```
+(gtkbench:513): Gtk-WARNING **: Could not find the icon 'emblem-ok'. The
+'hicolor' theme was not found either, perhaps you need to install it.
+You can get a copy from: http://icon-theme.freedesktop.org/releases
+```
+
+which is an unusually good error message, and it was the only reason this was
+found: without a GTK program to run, a missing fallback theme is completely
+invisible — 4 of 6 probe icons still resolve, so nothing looks broken.
+
+`hicolor` was split out of `adwaita-icon-theme` years ago and is a separate
+package now. The image already had `/usr/share/icons/hicolor/` with a stray
+`48x48/` subdirectory and **no `index.theme`**, which is the specific state that
+produces the message above rather than a clean "no such theme". It is also Meson
+as of 0.17, with no `meson_options.txt` at all, so like adwaita it takes no flags.
+
+| hicoloricontheme | 0.18 | hicolor-icon-theme-0.18.tar.xz | db0e50a80aa3bf64bb45cbca5cf9f75efd9348cf2ac690b907435238c3cf81d7 | http://deb.debian.org/debian/pool/main/h/hicolor-icon-theme/hicolor-icon-theme_0.18.orig.tar.xz |
+
+**`kernelheaders` is the package this step actually needed, and it has no
+tarball.** GCC's own three bignum libraries only get you so far. With gmp, mpc and
+mpfr installed, a program that includes `<limits.h>` still fails:
+
+```
+/usr/include/bits/local_lim.h:38:10: fatal error: linux/limits.h: No such file or directory
+   38 | #include <linux/limits.h>
+```
+
+`linux/limits.h` belongs to the **kernel's UAPI surface**, not to glibc, and the
+image had no UAPI headers at all. So the compiler worked and could not compile
+almost anything: `int main(void){return 0;}` succeeds, and anything reaching
+`<limits.h>` — gmp.h, most of stdio-adjacent headers, all of GTK — does not. That is
+how it survived fifteen phases.
+
+**The build chroot compiled every one of them, which is what hid it.** 786 kernel
+UAPI headers had accumulated in `rootfs/usr/include/linux/` across earlier phases,
+where nobody could see them: the whole of `/rootfs/` is git-ignored, and
+`verify-repo` guards only two directories under it. The image is assembled purely
+from packages, so it never had them. A build environment that is a strict superset
+of the shipped image will hide exactly this class of defect, and that is the
+transferable lesson — worth more than the package.
+
+There is deliberately **no `linux-headers` tarball pin**. The UAPI headers *are* the
+kernel ABI, so a version skew between them and the running kernel is a
+silent-wrong-constant bug rather than a build failure. Generating them from
+`linux-6.12.110`'s own tree — the same source that produces `vmlinuz-6.12.110` —
+makes that impossible by construction, and adds no new pin since
+`linux-6.12.110.tar.xz` is already pinned. The `kernelheaders` entry below is
+therefore not a source pin but a build product: it has **no row in the pin table**,
+because that table is for downloaded sources whose sha256 can be verified, and there
+is nothing here to download. Writing a placeholder row would be worse than useless --
+`fetch-sources.sh` correctly rejects it (`FAIL kernelheaders bad pinned sha256`), and
+an unverifiable row in a table whose whole purpose is verification is exactly the
+thing that table exists to prevent.
+
+It also cannot use `make headers_install`, which is the obvious command and fails:
+
+```
+INSTALL /tmp/hdrtest/usr/include
+/bin/sh: line 1: rsync: command not found
+make[1]: *** [Makefile:1317: headers_install] Error 127
+```
+
+`headers_install` is two steps, and only the second needs rsync. `make headers`
+populates the objtree's `usr/include` from `include/uapi` and
+`arch/x86/include/uapi` through `scripts/Makefile.headersinst`, which uses only
+`install` and `mkdir`; the rsync is purely the copy-out. So the block runs the
+correct half and does the copy with `find -name '*.h' -exec cp --parents`, which is
+precisely what the rsync expressed — every header, preserving structure, and no
+non-header file dragged along by a directory copy. 1,000 headers result.
+
+
+### Phase 15 Step 3 — GCC's bignum libraries, and the icon theme
+
+**Shipping `mpc` alone would not have fixed `cc1`.** The image's `cc1` was
+missing **three** libraries, not one. Read from the binary's own `DT_NEEDED`:
+
+```
+libgmp.so.10    *** MISSING ***
+libmpc.so.3     *** MISSING ***
+libmpfr.so.6    *** MISSING ***
+```
+
+`mpc` is a C++ library *built on* GMP and MPFR, so the build order is
+`gmp` → `mpfr` → `mpc`, and installing only the one named would have left
+`gcc -c` failing in exactly the same way. The sonames all have to match what
+`cc1` already records, which is why the versions are not free: gmp 6.3.0 gives
+`libgmp.so.10`, mpfr 4.2.2 gives `libmpfr.so.6`, mpc 0.35 gives `libmpc.so.3`.
+
+**Three different build systems in one dependency chain**, and the chroot has no
+autotools at all — `autoconf`, `automake`, `autoreconf` and `libtoolize` are all
+absent — so any of these needing `autoreconf` would be unbuildable:
+
+- **gmp 6.3.0** — autotools, and it **cannot be built out-of-tree**. GMP's build
+  system requires the build directory to be the source directory, so the
+  driver's `auto()` (which builds in `build/`) cannot be used for it.
+- **mpfr 4.2.2** — autotools, VPATH-capable, so `auto()` fits.
+- **mpc 1.3.1, not 0.35** — and the reason is a lesson worth its own line.
+  mpc 0.35 migrated to Meson, and its `meson.build:78` asks for `libmpdclient`
+  **unconditionally**, with a wrap fallback and no option to disable it:
+
+  ```
+  Run-time dependency libmpdclient found: NO  (tried pkg-config and cmake)
+  ERROR: Subproject libmpdclient is buildable: NO
+  meson.build:78:19: ERROR: Git program not found, cannot download libmpdclient.wrap via git.
+  ```
+
+  So mpc 0.35 cannot be configured in CLAY without linking a **Music Player
+  Daemon client library** into a C compiler's bignum arithmetic layer. There is no
+  option to turn it off and no git in the chroot to fetch the wrap.
+
+  The right response is the same one that picked cmake 3.31.8 over 4.x: **take the
+  version that builds cleanly** rather than patching a package or adopting an
+  absurd dependency. mpc 1.3.1 is the long-standing GNU release, is autotools with
+  a pre-generated `configure`, and contains no reference to `libmpdclient` at all.
+  Its `-version-info 6:1:3` yields `libmpc.so.3`, which is exactly the soname
+  `cc1` already records, so the version choice costs nothing.
+
+  The tarball's top directory is `mpc-1.3.1`, matching the filename, so no srcdir
+  override is needed. Debian's pool only carries mpc 0.33–0.35 (the Meson series);
+  mpc is a GNU package, so it comes from `ftp.gnu.org/gnu/mpc`.
+
+Upstream gmp and mpfr rather than Debian's copies: Debian's gmp is a `+dfsg`
+repack, and the pool carries no mpfr at all.
+
+**adwaita-icon-theme 51.0, and why the icon cache still needs `mkunion.sh`.**
+The package declares no meson options whatsoever — there is no
+`meson_options.txt` in the tarball — so it takes no flags at all. Its build does
+find and invoke GTK's cache tool:
+
+```meson
+gtk_update_icon_cache = find_program('gtk4-update-icon-cache', 'gtk-update-icon-cache', required: true)
+meson.add_install_script(gtk_update_icon_cache, '-qtf', get_option('prefix') / adwaita_dir, skip_if_destdir: true)
+```
+
+Two things follow. First, `find_program` tries **gtk4's** `gtk4-update-icon-cache`
+before gtk3's, and requires one to exist — which is the hard reason
+`adwaita-icon-theme` must be built **after** gtk3, exactly as the Phase 15
+roadmap warned. Second, and more interestingly, `skip_if_destdir: true` means
+upstream *knowingly* declines to build the cache when `DESTDIR` is set. So this is
+not the `gnome.post_install` bug from Step 2 (which silently wrote to the build
+tree); here the skip is deliberate and documented. Either way the consequence for
+CLAY is the same, and the fix belongs in the same place: `mkunion.sh` runs
+`gtk-update-icon-cache` over every theme in the staged tree, because the icon
+cache is a whole-image index, not an artifact any one package owns.
+
+| gmp | 6.3.0 | gmp-6.3.0.tar.xz | a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898 | https://gmplib.org/download/gmp/gmp-6.3.0.tar.xz |
+| mpfr | 4.2.2 | mpfr-4.2.2.tar.xz | b67ba0383ef7e8a8563734e2e889ef5ec3c3b898a01d00fa0a6869ad81c6ce01 | https://www.mpfr.org/mpfr-4.2.2/mpfr-4.2.2.tar.xz |
+| mpc | 1.3.1 | mpc-1.3.1.tar.gz | ab642492f5cf882b74aa0cb730cd410a81edcdbec895183ce930e706c1c759b8 | https://ftp.gnu.org/gnu/mpc/mpc-1.3.1.tar.gz |
+| adwaitaicontheme | 51.0 | adwaita-icon-theme-51.0.tar.xz | ba561cf3c96305a47179fa5605856ad695c9238ea07f7093aebd9ba80c4e323b | http://deb.debian.org/debian/pool/main/a/adwaita-icon-theme/adwaita-icon-theme_51.0.orig.tar.xz |
+
 | grim | 1.5.0 | grim-1.5.0.tar.gz | 9e72a98f7621b1f5741b405b8dbd447acf7d300ddb12667ec526db1ce6154eaa | https://gitlab.freedesktop.org/emersion/grim/-/archive/v1.5.0/grim-v1.5.0.tar.gz |
 | sndfile | 1.2.2 | libsndfile-1.2.2.tar.gz | ffe12ef8add3eaca876f04087734e6e8e029350082f3251f565fa9da55b52121 | http://deb.debian.org/debian/pool/main/libs/libsndfile/libsndfile_1.2.2.orig.tar.gz |
 | graphene | 1.10.8 | graphene-1.10.8.tar.xz | a37bb0e78a419dcbeaa9c7027bcff52f5ec2367c25ec859da31dfde2928f279a | https://download.gnome.org/sources/graphene/1.10/graphene-1.10.8.tar.xz |
