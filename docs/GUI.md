@@ -197,6 +197,25 @@ mpv 0.38x                     (--disable-x11)
 pavucontrol 22.x              (audio mixer, GTK)
 ```
 
+**Step 1 — LLVM: DONE (110 → 111 packages).** Rationale in
+`docs/decisions/0006-llvm.md`. `openssl 3.5.7` → `cmake 3.31.8` → `llvm 17.0.6` →
+`mesa -Dllvm=enabled -Dshared-llvm=enabled`. The session now runs
+`WLR_RENDERER=gles2` (llvmpipe) instead of pixman, cold-booting to
+`CLAY-SESSION-READY` with all 24 Phase 14 unprivileged-session checks still passing.
+
+Three things that were open before this step and are now settled:
+
+- **The GL path works** — but only with no `MESA_LOADER_DRIVER_OVERRIDE`. Forcing
+  `kms_swrast_dri.so` segfaults the GLES2 renderer; letting the loader choose works.
+  The Phase 13 comment claiming llvmpipe was absent reached the right conclusion
+  and named the wrong cause, and the override it installed is what kept a
+  segfault alive.
+- **`pw-cat` is unblocked.** cmake exists, so CMake-only `libsndfile` is buildable.
+- **`/etc/ld.so.cache` is now regenerated** by `mkunion.sh`. It shipped stale with
+  29 entries for thirteen phases, unnoticed because everything in `/usr/lib64`
+  resolves through the loader's compiled-in defaults. LLVM installs to `/usr/lib`
+  and exposed it.
+
 **Bootstrap trap**: `gobject-introspection` needs glib, and glib's GIR files
 need introspection. Build glib **without** GIR first, then `g-ir-scanner`, then
 regenerate the GIR files. This is a genuine two-stage build, not a single

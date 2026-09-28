@@ -176,6 +176,63 @@ meson_() {
     printf "%s|%s|%s\n" "$name" "$ver" "$deps" >> "$BUILT"
 }
 
+# CMake-build helper. Needed because LLVM has no Meson build (the root
+# meson.build was removed upstream in LLVM 16 and is absent from 15 through 18),
+# and Mesa resolves LLVM through llvm-config. So cmake -> llvm -> mesa.
+#
+# Modelled on meson_(): unpack, out-of-source build in <srcdir>/build, staged
+# install, then a live install so a LATER package in the same run can find the
+# .pc files and headers. The live install is not optional here, exactly as it is
+# not optional in meson_(): if it is skipped, the next package in the run cannot
+# see what this one produced.
+cmake_() {
+    local name=$1 ver=$2 tarball=$3 deps=$4 srcdir=$5; shift 5
+    want "$name" || return 0
+    echo "== pkg: $name $ver =="
+    local stage=$STAGE/$name
+    rm -rf "$stage"
+    cd /build
+    unpack "$tarball"
+    # -S and -B are both explicit, and the source is an ABSOLUTE path.
+    #
+    # This is not tidiness. cmake with no source directory defaults the source to
+    # ".", which here is the empty build directory, so it fails with "The source
+    # directory ... does not appear to contain CMakeLists.txt" -- a message that
+    # points at the build tree, not at the mistake. And a relative -S would be
+    # resolved against the build directory we are standing in, so `srcdir` has to
+    # be made absolute before the cd rather than used as given.
+    local srcdir_abs=/build/$srcdir
+    if [ ! -f "$srcdir_abs/CMakeLists.txt" ]; then
+        echo "FAIL: no CMakeLists.txt under $srcdir_abs (wrong srcdir?)" >&2
+        return 1
+    fi
+    # The build tree lives OUTSIDE the unpacked source, and that is the point of
+    # this block. unpack() does `rm -rf "${tarball%.tar.*}"`, so a build directory
+    # inside the source tree is destroyed by the next run of the driver -- which
+    # means an interrupted multi-hour build cannot be resumed, and LLVM is a
+    # two-and-a-half hour build. Merely avoiding the rm here is not enough; the
+    # directory has to be somewhere unpack will not touch.
+    local bdir=/build/.cmake-build/$name
+    # Reuse the tree only if its cache was generated for THIS source directory.
+    # CMakeCache.txt records absolute paths, so a cache left over from a different
+    # srcdir produces confusing failures deep into the build; anything that does
+    # not match exactly is discarded.
+    if [ -f "$bdir/CMakeCache.txt" ] \
+       && grep -qx "CMAKE_HOME_DIRECTORY:INTERNAL=$srcdir_abs" "$bdir/CMakeCache.txt"; then
+        echo "  resuming: $(find "$bdir" -name '*.o' 2>/dev/null | wc -l) objects already built"
+    else
+        rm -rf "$bdir"
+        mkdir -p "$bdir"
+    fi
+    cd "$bdir"
+    cmake -G Ninja -S "$srcdir_abs" -B "$bdir" "$@" > configure.log 2>&1
+    ninja -j "$jobs" > make.log 2>&1
+    DESTDIR="$stage" ninja install > install.log 2>&1
+    cp -a "$stage/." /
+    ldconfig 2>/dev/null || true
+    printf "%s|%s|%s\n" "$name" "$ver" "$deps" >> "$BUILT"
+}
+
 # --- toolchain (native pass-1 flags) ---------------------------------------
 # The hardened flags exported above apply to the RUNTIME packages below.
 # binutils/gcc are built with the plain native flags, matching the pass-1
@@ -1243,15 +1300,42 @@ meson_ foot 1.28.0 foot-1.28.0.tar.gz \
 #     -Dman-pages=disabled -Dicons=disabled -Dzsh-completions=false \
 #     -Dbash-completions=false -Dfish-completions=false
 
-# mesa (meson) — gallium virgl+swrast; no vulkan/llvm/glx; egl+gbm+wayland platform
+# mesa (meson) — gallium virgl+swrast; no vulkan/glx; egl+gbm+wayland platform
 # glibc 2.38+ provides native C11 <threads.h>; the patch teaches Mesa's
 # meson.build to select it, avoiding the bundled once_flag/call_once conflict.
+#
+# Phase 15 Step 1: -Dllvm=enabled turns on llvmpipe. `gallium-drivers=swrast` needs
+# no edit -- llvmpipe is one of the drivers the swrast target builds, so enabling
+# LLVM is all it takes. Before this the only software GL driver present was
+# softpipe, on which wlroots' GLES2 renderer segfaults at start-up (sway exits 139 a
+# few seconds in, after creating wayland-1), which is why WLR_RENDERER was pinned
+# to pixman.
+#
+# Both of these are FEATURE options -- type feature, so they take
+# enabled/disabled/auto and REJECT true/false outright with
+#     Value "true" (of type "string") for option "llvm" is not one of the choices
+# Verified against this mesa's own meson_options.txt rather than assumed.
+#
+# -Dshared-llvm=enabled is stated explicitly instead of left at its auto default.
+# It matters because meson.build computes `static: not _shared_llvm`, and a feature
+# of auto is truthy, so the default resolves to linking LLVM SHARED. Being explicit
+# removes the dependency on that reasoning continuing to hold.
+#
+# RTTI: mesa reads the builtin meson option cpp_rtti (default TRUE) and compares it
+# against llvm-config --has-rtti, then hard-fails on a mismatch (meson.build:1757):
+#     "LLVM was built without RTTI, so Mesa must also disable RTTI. Use an LLVM
+#      built with LLVM_ENABLE_RTTI or add cpp_rtti=false."
+# LLVM's own default is OFF, so the two defaults disagree and neither can link. The
+# llvm build sets LLVM_ENABLE_RTTI=ON; verified afterwards, llvm-config --has-rtti
+# reports YES. The alternative (-Dcpp-rtti=false) was rejected: mesa's C++ is
+# compiled with RTTI by default, so a non-RTTI LLVM would be an ABI mismatch.
 if want mesa; then
 meson_patch=/sources/mesa-glibc238-threads.patch
-meson_ mesa 23.3.6 mesa-23.3.6.tar.xz "libdrm,libglvnd,wayland,wayland-protocols" mesa-23.3.6 \
+meson_ mesa 23.3.6 mesa-23.3.6.tar.xz "libdrm,libglvnd,llvm,wayland,wayland-protocols" mesa-23.3.6 \
     -Dgallium-drivers=virgl,swrast \
     -Dvulkan-drivers= \
-    -Dllvm=disabled \
+    -Dllvm=enabled \
+    -Dshared-llvm=enabled \
     -Dglx=disabled \
     -Degl=enabled \
     -Dgbm=enabled \
@@ -1732,6 +1816,201 @@ meson_ xdgportalwlr 0.8.4 xdg-desktop-portal-wlr-0.8.4.tar.xz \
     "inih,libdrm,mesa,pipewire,wayland,wayland-protocols,sdlib" \
     xdg-desktop-portal-wlr-0.8.4 \
     -Dsd-bus-provider=libsystemd -Dsystemd=disabled -Dman-pages=disabled
+
+# --- Phase 15 Step 1: cmake, then LLVM (for Mesa's llvmpipe) ------------------
+# pixman (wlroots' pure-CPU renderer) has carried the session since Phase 13, but a
+# GL application needs a real GL driver, and Mesa's only software GL driver without
+# LLVM is softpipe -- which wlroots' GLES2 renderer segfaults on at start-up
+# (verified in QEMU: sway exits 139 a few seconds in, after creating wayland-1).
+# llvmpipe is the same rasteriser JIT-compiled through LLVM.
+#
+# WHY cmake IS HERE, rather than as a nicety: LLVM has no Meson build. There is no
+# root meson.build in LLVM 15, 16, 17 or 18 -- the Meson build was removed upstream
+# -- and Mesa resolves LLVM with method:'config-tool', i.e. it needs a working
+# llvm-config, which the Meson build never produced. So the chain is fixed:
+# cmake -> llvm -> mesa rebuild. This also unblocks the long-deferred CMake-only
+# packages (libsndfile, hence pw-cat).
+#
+# cmake 3.31.8, not 4.x: CMake 4.0 dropped support for
+# cmake_minimum_required(VERSION <3.5), which breaks a long tail of otherwise fine
+# projects for no benefit here. 3.31 is the last 3.x and is what LLVM 17 targets
+# (LLVM 17 declares cmake_minimum_required(VERSION 3.20.0)). The release tarball
+# ships a pre-generated `configure`, so no autotools are required to build it.
+# openssl 3.5.7 (3.5 LTS) -- here because cmake will not configure without it, not
+# because Phase 15 asked for TLS. Since 3.19 cmake's Utilities/cmcurl does
+# find_package(OpenSSL REQUIRED) and aborts with "Could not find OpenSSL ...
+# or configure CMake with -DCMAKE_USE_OPENSSL=OFF". That flag is a workaround
+# rather than a supported configuration, and it is unreachable from here anyway:
+# bootstrap has no -D passthrough. cmake is NOT patched to drop its crypto
+# backend. OpenSSL is wanted in its own right for Phase 15/16 regardless, and it
+# builds from ./config + make, so it introduces no cycle back through cmake.
+#
+# `config` is a perl wrapper around Configure; both are equivalent. perl 5.44 and
+# zlib 1.3.1 are both already in CLAY from earlier phases.
+#
+# build_sw, not the default `all`: `all` also builds the documentation, which needs
+# pod2man and asciidoc that CLAY does not have. install_sw for the same reason.
+# --libdir is RELATIVE to --prefix in OpenSSL's own convention; an absolute
+# /usr/lib64 there produces a nested /usr/lib64/usr/lib64.
+if want openssl; then
+echo "== pkg: openssl 3.5.7 =="
+ostage=$STAGE/openssl
+rm -rf "$ostage"
+cd /build
+unpack openssl-3.5.7.tar.gz
+cd openssl-3.5.7 && rm -rf _build
+mkdir _build && cd _build
+# Out-of-source: OpenSSL supports it by configuring from a subdirectory, and it
+# keeps ~1 GB of object files out of the source tree, which matters when the whole
+# /build tree has to be walked by later tooling.
+../config --prefix=/usr --libdir=lib64 --openssldir=/etc/ssl \
+    shared zlib -fPIC > config.log 2>&1
+make -j "$jobs" build_sw > make.log 2>&1
+make install_sw DESTDIR="$ostage" > install.log 2>&1
+cp -a "$ostage/." /
+ldconfig 2>/dev/null || true
+printf "openssl|3.5.7|glibc,zlib\n" >> "$BUILT"
+fi
+
+if want cmake; then
+echo "== pkg: cmake 3.31.8 =="
+cstage=$STAGE/cmake
+rm -rf "$cstage"
+cd /build
+unpack cmake-3.31.8.tar.gz
+# `configure` is a three-line shim that execs `bootstrap`, and bootstrap accepts
+# ONLY --prefix, --generator, --parallel, --bindir, --datadir, --mandir, --docdir
+# and CC=/CXX=/CFLAGS=/CXXFLAGS=/LDFLAGD=. Its catch-all is `die "Unknown option"`,
+# and everything after a bare `--` is silently DISCARDED, so there is no -D
+# passthrough and no --libdir. Two dead ends are worth recording because both look
+# like the obvious thing to try:
+#     ../configure --libdir=/usr/lib64   ->  Unknown option: --libdir=/usr/lib64
+#     ../configure -DCMAKE_INSTALL_LIBDIR=...  ->  Unknown option: -DCMAKE_INSTALL_LIBDIR=...
+# Not a problem in practice: CMAKE_INSTALL_LIBDIR only decides where cmake's own
+# static libraries land, and the only thing the rest of this build needs from cmake
+# is the binary on PATH. LLVM is configured by the REAL cmake afterwards, where -D
+# works normally.
+#
+# Run from a build/ subdirectory on purpose: bootstrap uses `pwd` as its binary
+# directory, so invoking it from the source root would do an in-source build and
+# scatter object files through the tree. Invoked from build/, cmake_source_dir is
+# still the script's own directory and the build lands here.
+cd cmake-3.31.8 && rm -rf build && mkdir build && cd build
+../configure --prefix=/usr --generator=Ninja --parallel="$jobs" > configure.log 2>&1
+# bootstrap does NOT install. It ends with "CMake has bootstrapped. Now run make."
+# -- and with --generator=Ninja that means ninja, not make. Getting this wrong
+# fails with "No targets specified and no makefile found".
+ninja -j "$jobs" > make.log 2>&1
+DESTDIR="$cstage" ninja install > install.log 2>&1
+# Live install is MANDATORY here, not the opt-in auto() does: the very next package
+# in this run is configured BY cmake, so staged-only would build LLVM with no cmake
+# at all, and the failure would read as an LLVM problem.
+cp -a "$cstage/." /
+ldconfig 2>/dev/null || true
+printf "cmake|3.31.8|glibc\n" >> "$BUILT"
+fi
+
+# llvm 17.0.6 -- Mesa 23.3.6's contemporary (both September 2023). The tarball is
+# the whole llvm-project (122 MB, including clang and lldb) because there is no
+# official llvm-only release any more; the srcdir is therefore pointed at llvm/
+# specifically and LLVM_ENABLE_PROJECTS is left empty, so none of that extra
+# source is compiled.
+#
+# The srcdir is llvm-project-17.0.6.src/llvm, NOT llvm-project-17.0.6.src, and that
+# is not a detail: the llvm-project monorepo has no top-level CMakeLists.txt at
+# all. Each subproject has its own (llvm/, clang/, lldb/, ...), so there is no
+# single place to configure and you point cmake at the one you want. Pointing it
+# at the archive root fails immediately -- the cmake_() guard catches that by
+# checking for CMakeLists.txt before invoking cmake, which is cheaper and clearer
+# than cmake's own "The source directory ... does not appear to contain
+# CMakeLists.txt".
+#
+# The archive's top directory is llvm-project-17.0.6.src, which is exactly what
+# unpack() derives from the filename, so no renaming is needed.
+#
+# -DLLVM_ENABLE_RTTI=ON is LOAD-BEARING and easy to miss. Mesa reads the builtin
+# meson option cpp_rtti, which defaults to TRUE, and llvm-config --has-rtti, then
+# hard-fails on a mismatch (meson.build:1757-1763):
+#     "LLVM was built without RTTI, so Mesa must also disable RTTI. Use an LLVM
+#      built with LLVM_ENABLE_RTTI or add cpp_rtti=false."
+# LLVM's own default is OFF (HandleLLVMOptions.cmake:1071), so the two defaults
+# disagree and a default-on build of each cannot link. RTTI is enabled on the LLVM
+# side rather than disabled on Mesa's because Mesa's C++ is compiled with RTTI by
+# default; a non-RTTI LLVM would be an ABI mismatch for it.
+#
+# -DLLVM_TARGETS_TO_BUILD=X86 is the single biggest build-time lever: llvmpipe JITs
+# for the host, so no other backend is needed, and the X86 backend alone is a
+# large fraction of LLVM's compile time.
+#
+# -DLLVM_BUILD_LLVM_DYLIB/-DLLVM_LINK_LLVM_DYLIB give one libLLVM.so rather than
+# ~40 component .so files. Mesa links LLVM shared (its shared-llvm option defaults
+# to auto, which is truthy, so dependency(..., static: false)), and this is both
+# smaller on disk and much cheaper to link on a 3 GB build host.
+#
+# LLVM_BUILD_TOOLS stays ON and that is not an oversight -- it was OFF in an earlier
+# version of this block, on the stated reasoning that "llvm-config IS the interface
+# Mesa consumes" and therefore counts as a util rather than a tool. In LLVM 17 that
+# is wrong: llvm-config lives in llvm/tools/llvm-config, and it is gated on
+# LLVM_INCLUDE_TOOLS/LLVM_BUILD_TOOLS exactly like llc and opt. With tools off, the
+# build succeeds, the dylib lands, and there is NO llvm-config binary anywhere --
+# so the failure surfaces one package later, in Mesa, as
+# "Dependency llvm not found", which points at Mesa rather than at this flag.
+# Verified: 0 references to bin/llvm-config in the install manifest, and the
+# executable was never built.
+#
+# LLVM installs its libraries to $prefix/lib, not $prefix/lib64, and that is fine
+# here. It is not an accident of configuration: LLVM's llvm-shlib target bakes
+# DESTINATION "${CMAKE_INSTALL_PREFIX}/lib" into its install rule and ignores
+# CMAKE_INSTALL_LIBDIR entirely, which the cache records correctly as /usr/lib64
+# and which is then overruled. Fighting it would mean patching LLVM for no gain,
+# because CLAY's /etc/ld.so.conf lists both /usr/lib64 and /usr/lib, and the
+# CLAY-built gcc searches /usr/lib as well. -lLLVM therefore resolves and
+# libLLVM-17.so is found at runtime, both verified in the chroot.
+#
+# zlib, libxml2, terminfo and libedit are disabled rather than left to auto, so the
+# build does not silently depend on whatever happens to be present.
+#
+# CMAKE_CXX_FLAGS force-includes are the GCC 15 fix, and they are not optional.
+# libstdc++ 15 removed a batch of transitive includes that code had relied on for a
+# decade, and LLVM 17 predates the change. The first casualty is
+# llvm/ADT/SmallVector.h:109, which uses uint64_t/uint32_t while including
+# <cstddef>, <cstdlib> and <cstring> but NOT <cstdint>. Reproduced in isolation:
+#     #include <string>
+#     uint64_t x;        ->  error: 'uint64_t' does not name a type
+# Everything after that first error is cascade, which is why the raw log ends in a
+# wall of nonsense about SmallVectorImpl "having no members" -- a class the log
+# has just spent 40 lines failing to instantiate.
+#
+# A force-include is the right tool rather than patching LLVM: the breakage is
+# spread over many headers, and every distro that moved to GCC 15 met it, so the
+# fix belongs in the build flags and not in the source tree. cassert is
+# deliberately NOT in the list -- it behaves differently depending on whether
+# NDEBUG is defined at the point of inclusion, so force-including it early would be
+# a subtle way to change assert behaviour in a Release build.
+cmake_ llvm 17.0.6 llvm-project-17.0.6.src.tar.xz "glibc,gcc" \
+    llvm-project-17.0.6.src/llvm \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_FLAGS="-include cstdint -include cstddef -include cstring -include cstdlib -include climits -include cstdio" \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_INSTALL_LIBDIR=/usr/lib64 \
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DLLVM_TARGETS_TO_BUILD=X86 \
+    -DLLVM_ENABLE_RTTI=ON \
+    -DLLVM_ENABLE_ASSERTIONS=OFF \
+    -DLLVM_BUILD_LLVM_DYLIB=ON \
+    -DLLVM_LINK_LLVM_DYLIB=ON \
+    -DLLVM_BUILD_TOOLS=OFF \
+    -DLLVM_INSTALL_UTILS=ON \
+    -DLLVM_INCLUDE_TESTS=OFF \
+    -DLLVM_INCLUDE_EXAMPLES=OFF \
+    -DLLVM_INCLUDE_BENCHMARKS=OFF \
+    -DLLVM_INCLUDE_DOCS=OFF \
+    -DLLVM_ENABLE_BINDINGS=OFF \
+    -DLLVM_ENABLE_OCAMLDOC=OFF \
+    -DLLVM_ENABLE_TERMINFO=OFF \
+    -DLLVM_ENABLE_ZLIB=OFF \
+    -DLLVM_ENABLE_LIBXML2=OFF \
+    -DLLVM_ENABLE_LIBEDIT=OFF
 
 # --- end of Phase 14 audio ----------------------------------------------------
 

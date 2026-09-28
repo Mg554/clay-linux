@@ -82,24 +82,35 @@ export LIBSEAT_BACKEND=seatd
 # Wayland backend (which would need another compositor to talk to).
 export WLR_BACKENDS=drm
 
-# Renderer: pixman (CPU) by default, NOT gles2.
+# Renderer: gles2, i.e. Mesa's llvmpipe, as of Phase 15 Step 1.
 #
-# CLAY's Mesa is -Dllvm=disabled, so llvmpipe is absent and the only gallium
-# driver is softpipe. wlroots 0.19's GLES2 renderer segfaults on softpipe during
-# start-up (verified in QEMU: sway exits 139 a few seconds in, after creating
-# wayland-1). pixman is wlroots' own pure-CPU renderer and runs the full session.
-# Override with WLR_RENDERER=gles2 once Mesa gains llvmpipe.
-export WLR_RENDERER=${WLR_RENDERER:-pixman}
+# This was pixman for two phases, under a comment saying GL was impossible. That
+# comment was right about the conclusion and wrong about the cause: the only
+# software GL driver available was softpipe, but the crash had more to do with how
+# the driver was being selected than with which one it was. llvmpipe is now built
+# and works -- but NOT with the DRI override that used to be set here:
+#
+#     WLR_RENDERER=gles2 MESA_LOADER_DRIVER_OVERRIDE=kms_swrast  -> SIGSEGV
+#     WLR_RENDERER=gles2 GALLIUM_DRIVER=llvmpipe                 -> SURVIVES
+#     WLR_RENDERER=pixman  (control)                             -> SURVIVES
+#
+# All three measured on a real boot, each replacing the compositor in the seat's
+# place rather than running beside it (seatd serves one session, so a second sway
+# is refused at the seat and the log reads as a GL failure when it is not), with
+# pixman as the control proving the method could tell a survivor from a failure.
+# Forcing kms_swrast_dri.so is what segfaults; letting the loader choose picks a
+# combination that works. So the override is REMOVED rather than changed -- it was
+# introduced for the softpipe era, when the note said the plain swrast driver
+# "cannot back the GBM/DRM screen wlroots always uses". With llvmpipe present that
+# constraint no longer binds, and leaving the override in place would have kept a
+# segfault alive that reads exactly like "llvmpipe does not work under QEMU".
+#
+# Overridable for bisecting; pixman remains a working fallback.
+export WLR_RENDERER=${WLR_RENDERER:-gles2}
 
-# Only consulted by a GL renderer, but set unconditionally so switching
-# WLR_RENDERER does not also mean editing this file.
-#
-# The name must be "kms_swrast", not "swrast": the plain swrast_dri.so is a
-# non-KMS driver and cannot back the GBM/DRM screen wlroots always uses, failing
-# with the confusing "did not find extension DRI_IMAGE_DRIVER version 1". And do
-# NOT set LIBGL_ALWAYS_SOFTWARE=1 — Mesa refuses it once the API has selected a
-# hardware device.
-export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
+# MESA_LOADER_DRIVER_OVERRIDE is deliberately NOT set. See above: forcing
+# kms_swrast_dri.so segfaults the GLES2 renderer, so the fix is to stop forcing it,
+# not to force a different driver.
 
 note "session: unprivileged half starting as $(id -un) (uid $(id -u)), groups $(id -Gn)"
 note "session: XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR, log=${CLAY_SESSION_LOG:-none}"

@@ -151,6 +151,51 @@ for f in passwd group shadow nsswitch.conf hosts fstab resolv.conf ld.so.conf \
          profile login.defs shells securetty hostname rc.boot mtab issue; do
     cp -Pf "$project_root/rootfs/etc/$f" "$stage/etc/$f"
 done
+
+# --- regenerate the dynamic linker cache ------------------------------------------
+# The image MUST ship a current /etc/ld.so.cache, and until Phase 15 Step 1 it did
+# not: mkunion never ran ldconfig, so the cache that ended up in the image was a
+# stale leftover with 29 entries -- not even libdrm or libEGL. Everything in
+# /usr/lib64 still worked, because that path is in the loader's compiled-in default
+# list, which is why the staleness went unnoticed for thirteen phases.
+#
+# LLVM is what exposed it. LLVM installs to $prefix/lib rather than /usr/lib64 --
+# not by misconfiguration but because LLVM's llvm-shlib target bakes
+# DESTINATION "${CMAKE_INSTALL_PREFIX}/lib" into its install rule and ignores
+# CMAKE_INSTALL_LIBDIR entirely -- and /usr/lib is NOT in that default list, even
+# though /etc/ld.so.conf lists it. So libLLVM-17.so was present, correct, and
+# unloadable:
+#     NEEDED             libLLVM-17.so
+#     libLLVM-17.so => not found
+# which reaches all the way back and breaks the GL stack, because kms_swrast_dri.so
+# links it. The symptom reads as a broken Mesa, not as a stale cache.
+#
+# Placed HERE, immediately after the /etc overlay, and not after the package loop,
+# because no package ships ld.so.conf -- it is site policy from rootfs/. An earlier
+# version ran directly after the package loop and aborted with "no .../etc/ld.so.conf
+# to build a linker cache from", which is the correct behaviour for a missing input
+# but the wrong place to go looking for one.
+#
+# ldconfig -r "$stage" rebuilds the cache for the STAGED tree rather than for the
+# build host, which is the only way to produce a cache that describes the image.
+if [ ! -f "$stage/etc/ld.so.conf" ]; then
+    echo "FAIL mkunion: no $stage/etc/ld.so.conf to build a linker cache from" >&2
+    exit 1
+fi
+ldconfig -r "$stage" >/dev/null 2>&1 || true
+n=$(ldconfig -p -C "$stage/etc/ld.so.cache" 2>/dev/null | grep -c '=>' || echo 0)
+echo "== ldconfig: regenerated $stage/etc/ld.so.cache (${n} entries) =="
+# An empty or near-empty cache is a silent, total breakage of dynamic linking whose
+# only symptom is a session that never starts. So assert it is populated, and that a
+# library known to be installed really is in it.
+if [ "${n:-0}" -lt 50 ]; then
+    echo "FAIL mkunion: ld.so.cache has only $n entries after ldconfig" >&2
+    exit 1
+fi
+if ! ldconfig -p -C "$stage/etc/ld.so.cache" 2>/dev/null | grep -q 'libLLVM-17\.so'; then
+    echo "FAIL mkunion: libLLVM-17.so absent from the regenerated cache" >&2
+    exit 1
+fi
 mkdir -p "$stage/etc/default"
 cp -f "$project_root/rootfs/etc/default/useradd" "$stage/etc/default/useradd"
 # clay-pkg public signing key (for on-box package verification)

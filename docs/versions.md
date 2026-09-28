@@ -257,6 +257,73 @@ the `+` in the version column would also leak into package filenames.
 | xdgportal | 1.16.0 | xdg-desktop-portal-1.16.0.tar.xz | 5b41a5915c11851493d8c33b9783f147a0a6f419db80ad760e84cd3420fd8c19 | http://deb.debian.org/debian/pool/main/x/xdg-desktop-portal/xdg-desktop-portal_1.16.0.orig.tar.xz |
 | xdgportalwlr | 0.8.4 | xdg-desktop-portal-wlr-0.8.4.tar.xz | 530bc3993509bd17d061aedd04fb5a69892764c2cd1d8eb9a60963719c622b3c | http://deb.debian.org/debian/pool/main/x/xdg-desktop-portal-wlr/xdg-desktop-portal-wlr_0.8.4.orig.tar.xz |
 
+### Phase 15 — LLVM, for Mesa's llvmpipe
+
+`pixman` (wlroots' pure-CPU renderer) has carried the session since Phase 13, but
+GL applications need a real GL driver, and Mesa's only software GL driver without
+LLVM is **softpipe** — which wlroots' GLES2 renderer segfaults on during start-up
+(verified in QEMU: sway exits 139 a few seconds in, after creating `wayland-1`).
+**llvmpipe** is the same software rasteriser JIT-compiled through LLVM, and it is
+the driver that makes a GTK/GL session viable.
+
+**LLVM has no Meson build, so CMake is a hard prerequisite rather than a
+convenience.** There is no root `meson.build` in LLVM 15, 16, 17 or 18 — the Meson
+build was removed upstream — and Mesa resolves LLVM with
+`method: 'config-tool'`, i.e. it needs a working `llvm-config`, which the Meson
+build never produced. So the chain is `cmake` → `llvm` → mesa rebuild.
+
+**cmake 3.31.8, not 4.x.** CMake 4.0 dropped support for
+`cmake_minimum_required(VERSION <3.5)`, which breaks a long tail of otherwise
+fine projects for no benefit here. 3.31 is the last 3.x and is what LLVM 17 is
+tested against. The release tarball ships a pre-generated `configure`, so CLAY
+does not need autotools to build it.
+
+**llvm 17.0.6** is Mesa 23.3.6's contemporary — both are from September 2023.
+The tarball is the whole `llvm-project` (122 MB, including clang and lldb) because
+there is no official llvm-only release any more; CLAY configures `-DLLVM_ENABLE_PROJECTS`
+empty, so none of that extra source is compiled. Note the tarball's top directory
+is `llvm-project-17.0.6.src`, which is exactly what `unpack()` derives from the
+filename.
+
+**OpenSSL is in this list because cmake will not configure without it.** Since
+3.19 cmake's `Utilities/cmcurl` calls `find_package(OpenSSL REQUIRED)` and aborts
+with *"Could not find OpenSSL. Install an OpenSSL development package or configure
+CMake with `-DCMAKE_USE_OPENSSL=OFF`"*. That flag is a workaround, not a supported
+configuration — and it is unreachable from here anyway, because `bootstrap` has no
+`-D` passthrough (see the note in `scripts/chroot-pkg-all.sh`). cmake is not
+patched to drop its crypto backend; OpenSSL is built instead. It is wanted in its
+own right for Phase 15/16 regardless, and it builds from `./Configure` + `make`, so
+it introduces no cycle back through cmake.
+
+**openssl 3.5.7** is the 3.5 LTS line. `perl` (for `Configure`) and `zlib` are
+already in CLAY from earlier phases.
+
+**LLVM 17 does not build with GCC 15 without force-includes, and it is not
+patched.** libstdc++ 15 dropped a set of transitive includes that code had relied
+on for a decade. The first casualty is `llvm/ADT/SmallVector.h:109`, which uses
+`uint64_t`/`uint32_t` while including `<cstddef>`, `<cstdlib>` and `<cstring>` but
+**not** `<cstdint>`. The first error is `'uint64_t' was not declared in this scope`,
+and everything after it is cascade — the raw log ends in forty lines of nonsense
+about `SmallVectorImpl` "having no members", which is a class the log has just
+spent that long failing to instantiate. Reading the tail rather than the head of a
+build log is how this costs an hour instead of five minutes.
+
+The fix is in `CMAKE_CXX_FLAGS`, not in the source tree: the breakage is spread
+over many headers, and every distribution that moved to GCC 15 met it.
+`<cassert>` is deliberately excluded, because it behaves differently depending on
+whether `NDEBUG` is defined at the point of inclusion, so force-including it early
+would be a subtle way to change assert behaviour in a Release build.
+
+Mesa 23.3.6 does **not** need this. It was already building under the same GCC
+15.3.0 in Phase 12 with `-Dllvm=disabled`, so the gallivm C++ that enabling LLVM
+adds is the only newly-compiled C++ in that tree.
+
+| package | version | filename | sha256 | url |
+|---------|---------|----------|--------|-----|
+| openssl | 3.5.7 | openssl-3.5.7.tar.gz | a8c0d28a529ca480f9f36cf5792e2cd21984552a3c8e4aa11a24aa31aeac98e8 | http://deb.debian.org/debian/pool/main/o/openssl/openssl_3.5.7.orig.tar.gz |
+| cmake | 3.31.8 | cmake-3.31.8.tar.gz | e3cde3ca83dc2d3212105326b8f1b565116be808394384007e7ef1c253af6caa | https://github.com/Kitware/CMake/releases/download/v3.31.8/cmake-3.31.8.tar.gz |
+| llvm | 17.0.6 | llvm-project-17.0.6.src.tar.xz | 58a8818c60e6627064f312dbf46c02d9949956558340938b71cf731ad8bc0813 | https://github.com/llvm/llvm-project/releases/download/llvmorg-17.0.6/llvm-project-17.0.6.src.tar.xz |
+
 ## Phase 12 additions (pinned 2026-09-24)
 
 Graphics foundation per `docs/GUI.md` — new to CLAY:
