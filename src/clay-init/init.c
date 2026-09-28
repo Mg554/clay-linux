@@ -117,6 +117,31 @@ static void pseudo_fs(void)
      * got, so a silent fallback does not look like success.
      */
     mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755");
+
+    /* /tmp as tmpfs, mode 1777. Two defects fixed by one line.
+     *
+     * The MODE: /tmp was 0755 root:root, created by mkunion with the default
+     * umask. That is not a multi-user /tmp -- it is a directory only root may
+     * write -- and it produced a real, observable failure during Phase 15 Step 1,
+     * when an unprivileged probe could not write a log file there and the
+     * resulting "Permission denied" was read as a renderer crash. Every POSIX
+     * program assumes /tmp is 1777 with the sticky bit; a distro that ships 0755
+     * breaks them one at a time. The sticky bit is what makes the shared
+     * directory safe: everyone may create, nobody may delete another's.
+     *
+     * The PERSISTENCE: like /run above, /tmp is per-boot state by definition. As
+     * an ordinary directory on the read-write root it survived every reboot, so
+     * whatever a crashed session left behind was still there next boot -- and
+     * being readable by any user, that is both a stale-state problem and a small
+     * information leak. /dev/shm already set the precedent in rc.boot (tmpfs,
+     * mode=1777, nosuid, nodev); this is the same line for /tmp.
+     *
+     * nosuid and nodev for the same reason as /run: nothing under /tmp should be
+     * executable or be a device node. mkunion also chmods the image's /tmp to 1777,
+     * because between switch_root and this mount the directory from the image is
+     * what is actually there, and it should not be briefly wrong.
+     */
+    mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777");
 }
 
 static void set_hostname(void)

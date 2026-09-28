@@ -1023,8 +1023,8 @@ CLAY_LIVE=
 # here first (as this block originally did) makes pango unbuildable.
 # This replaces the Phase 12 block in a full run — do NOT ship two cairo versions.
 # -Dpng=enabled: swaybar loads its background image through cairo's PNG surface.
-meson_ cairo 1.18.6 cairo-1.18.6.tar.xz "pixman,freetype,fontconfig,libpng" cairo-1.18.6 \
-    -Dfontconfig=enabled -Dfreetype=enabled -Dpng=enabled -Dglib=disabled \
+meson_ cairo 1.18.6 cairo-1.18.6.tar.xz "pixman,freetype,fontconfig,libpng,glib" cairo-1.18.6 \
+    -Dfontconfig=enabled -Dfreetype=enabled -Dpng=enabled -Dglib=enabled \
     -Dxlib=disabled -Dxcb=disabled -Dtests=disabled -Dspectre=disabled \
     -Dquartz=disabled -Dtee=disabled -Ddwrite=disabled -Dlzo=disabled
 # cairo's Meson build emits ONLY the enabled CAIRO_HAS_* macros into the generated
@@ -1655,15 +1655,29 @@ fi
 #                          manager protocol; pipewire never links wireplumber.
 #   -Dudev=enabled         see the libudev note on the sdlib block: the ALSA
 #                          backend's only card-enumeration path is alsa-udev.c.
-#   -Dpw-cat=disabled      needs libsndfile, which is CMake-only (see versions.md).
+#   -Dpw-cat=enabled       Phase 15 Step 2. Was disabled from Phase 14 Step 2
+#                          because libsndfile was CMake-only and CLAY had no
+#                          cmake; cmake 3.31.8 exists now, so libsndfile is
+#                          buildable and the block lifts. The gate is exactly
+#                          src/tools/meson.build:40 --
+#                              if get_option('pw-cat').allowed() and sndfile_dep.found()
+#                          -- with sndfile_dep from meson.build:371
+#                              dependency('sndfile', version : '>= 1.0.20', required : get_option('sndfile'))
+#                          so BOTH options must be enabled, and it is
+#                          libsndfile's sndfile.pc that satisfies it.
+#   -Dpw-cat-ffmpeg=disabled  kept explicitly (it is the default). The ffmpeg
+#                          path in pw-cat needs libavcodec+libavformat+libavutil
+#                          (meson.build:350-353) and CLAY has none; this flag
+#                          only concerns compressed-audio INPUT, so the plain
+#                          WAV/AIFF playback pw-cat is wanted for is unaffected.
 if want pipewire; then
-meson_ pipewire 1.6.9 pipewire-1.6.9.tar.gz "glibc,sdlib,alsalib" \
+meson_ pipewire 1.6.9 pipewire-1.6.9.tar.gz "glibc,sdlib,alsalib,sndfile" \
     pipewire-1.6.9-8fa27cabdc6c0c1350c69c026af5850ef0af1e26 \
     -Dsession-managers=[] \
     -Ddbus=enabled \
     -Dalsa=enabled -Dpipewire-alsa=enabled \
     -Dudev=enabled \
-    -Dpw-cat=disabled -Dsndfile=disabled \
+    -Dpw-cat=enabled -Dsndfile=enabled -Dpw-cat-ffmpeg=disabled \
     -Dtests=disabled -Dexamples=disabled -Dinstalled_tests=disabled \
     -Dlibcamera=disabled -Decho-cancel-webrtc=disabled \
     -Dvideoconvert=disabled -Dvideotestsrc=disabled \
@@ -1816,6 +1830,207 @@ meson_ xdgportalwlr 0.8.4 xdg-desktop-portal-wlr-0.8.4.tar.xz \
     "inih,libdrm,mesa,pipewire,wayland,wayland-protocols,sdlib" \
     xdg-desktop-portal-wlr-0.8.4 \
     -Dsd-bus-provider=libsystemd -Dsystemd=disabled -Dman-pages=disabled
+
+# --- Phase 15 Step 2: GTK3, the gtk portal backend, and pw-cat -----------------
+# Order matters and it is a real dependency chain, not a preference:
+#   cairo (rebuild)  ->  gtk3        because GTK3 requires cairo-gobject
+#   graphene         ->  gtk3        the only package GTK3 actually adds
+#   sndfile          ->  pipewire    pw-cat's gate is sndfile_dep.found()
+#   gtk3             ->  xdpportalgtk
+#   wlr portal (Phase 14) + xdpportalgtk -> portal.Screenshot becomes available
+#
+# The last line is the point of the whole step. xdg-desktop-portal exports
+# portal.Screenshot only if it finds BOTH an impl.portal.Access and an
+# impl.portal.Screenshot backend (src/xdg-desktop-portal.c:281-289):
+#     implementation  = find_portal_implementation ("org.freedesktop.impl.portal.Access");
+#     implementation2 = find_portal_implementation ("org.freedesktop.impl.portal.Screenshot");
+#     if (implementation != NULL && implementation2 != NULL)
+#         export_portal_implementation (connection, screenshot_create (...));
+# wlr.portal provides Screenshot but NOT Access, and no CLAY backend did, so the
+# interface was never exported at all. xdg-desktop-portal-gtk provides exactly the
+# missing half -- its data/gtk.portal.in lists
+# org.freedesktop.impl.portal.Access -- and that is why this package, and not some
+# other portal, is the one to add.
+
+# gettext 0.23.1 (autotools) -- for msgfmt, required by xdg-desktop-portal-gtk.
+# i18n.merge_file(type: 'desktop') resolves to msgfmt at CONFIGURE time and meson
+# offers no way to skip it, so without this xdg-desktop-portal-gtk aborts with
+#   data/meson.build:82:5: ERROR: Program 'msgfmt' not found or not executable
+# The alternative -- patching the translation merge out of every GNOME package
+# that wants one -- loses i18n and needs maintaining. msgfmt is also the most
+# commonly absent build tool in a from-scratch distro, so this unblocks the class
+# of problem and not just this instance.
+#
+# The language/tool switches are the standard minimisation for a distro that is
+# English-only: no Java, C# or Emacs runtimes, and --disable-nls stops gettext
+# internationalising ITSELF, which would otherwise want /usr/share/locale to exist
+# before anything else can run. iconv is not a dependency: on glibc it is in libc.
+# The tarball ships a pre-generated configure, so no autotools are required.
+if want gettext; then
+echo "== pkg: gettext 0.23.1 =="
+gstage=$STAGE/gettext
+rm -rf "$gstage"
+cd /build
+unpack gettext-0.23.1.tar.xz
+cd gettext-0.23.1 && rm -rf build && mkdir build && cd build
+../configure --prefix=/usr --libdir=/usr/lib64 \
+    --disable-java --disable-csharp --without-emacs --disable-nls \
+    --disable-silent-rules > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+make install DESTDIR="$gstage" > install.log 2>&1
+cp -a "$gstage/." /
+ldconfig 2>/dev/null || true
+printf "gettext|0.23.1|glibc\n" >> "$BUILT"
+fi
+
+# grim 1.5.0 (meson) -- the capture half of portal.Screenshot. Exported by the
+# frontend and routed to xdg-desktop-portal-wlr, which implements Screenshot by
+# running grim; without it the interface exists and every call fails.
+#
+# The tarball's top directory is grim-v1.5.0 (it keeps the v), so srcdir is passed
+# explicitly -- unpack() derives its rm -rf target from the FILENAME and would
+# clean grim-1.5.0, which never exists, leaving the real tree to accumulate stale
+# build state between runs.
+#
+# No cairo and no wlroots-protocols: grim composites the captured buffer with
+# pixman and encodes with libpng, and it vendors wlr-screencopy-unstable-v1.xml
+# itself, so the only other protocols it wants come from the pinned
+# wayland-protocols 1.49.
+# -Djpeg=disabled is explicit because the option is a feature: there is no libjpeg
+# in CLAY, and 'auto' would resolve the same way while leaving the outcome to a
+# probe. PNG is what the wlr portal writes.
+# -Dman-pages=disabled: also a feature, and there is no doc tool in CLAY.
+meson_ grim 1.5.0 grim-1.5.0.tar.gz "libpng,pixman,wayland,wayland-protocols" grim-v1.5.0 \
+    -Djpeg=disabled -Dman-pages=disabled \
+    -Dfish-completions=false -Dbash-completions=false
+
+# atk 2.36.0 (meson) -- a HARD dependency of gtk3, not an optional one. GTK
+# 3.24.51 asks for atk >= 2.35.1 and declares it with a `fallback:` subproject and
+# no `required:` override, so it is required:true; a missing atk makes meson try to
+# download atk.wrap and fail with "Git program not found". Note the 2.x series:
+# ATK went 1.x -> 2.x, so the current release is 2.36.0 even though Debian still
+# names the source package atk1.0.
+# introspection is a plain boolean defaulting TRUE and there is no
+# gobject-introspection in CLAY, so it is off.
+meson_ atk 2.36.0 atk-2.36.0.tar.xz "glib" atk-2.36.0 \
+    -Dintrospection=false -Ddocs=false
+
+# libepoxy 1.5.10 (meson) -- the other hard GTK3 dependency, for the same reason
+# and with the same wrap-fallback failure mode. epoxy's only purpose is GL/GLES
+# symbol dispatch, which CLAY has no use for -- but "no use for" is not "optional",
+# so it is built. -Dx11=false matters: that option DEFAULTS TO TRUE, and CLAY has
+# no X11 whatsoever.
+# glx and egl are left at 'auto' rather than guessed: their underlying
+# dependencies (gl, egl) are declared `required: false`, so 'auto' correctly
+# resolves to "not found, disabled", and naming a value here would only risk
+# asserting a vocabulary that then has to be checked.
+meson_ libepoxy 1.5.10 libepoxy-1.5.10.tar.gz "glib" libepoxy-1.5.10 \
+    -Dx11=false -Dtests=false -Ddocs=false
+
+# graphene 1.10.8 (meson) -- GTK3's only new hard dependency (epoxy and atk are
+# both required:false, so they are not needed). introspection is a FEATURE option
+# and rejects "false"; there is no gobject-introspection in CLAY, so disabled.
+meson_ graphene 1.10.8 graphene-1.10.8.tar.xz "glib" graphene-1.10.8 \
+    -Dintrospection=disabled -Dtests=false -Dinstalled_tests=false -Dgtk_doc=false
+
+# gtk3 3.24.51 (meson) -- the desktop toolkit. NOTE the filename is gtk-3.24.51
+# (GNOME's own naming) even though the package is gtk3, because unpack() derives
+# the source directory from the filename and meson_ is handed srcdir explicitly.
+# The pool's 3.24.52 is a Debian repack; 3.24.51 is upstream's own tarball.
+#
+# -Dx11_backend=false is the important one: CLAY has no X11, and the X11 backend
+# is enabled BY DEFAULT, so leaving it on is not a harmless extra -- it drags in
+# xlib/xcb discovery and can fail configure outright. -Dwayland_backend=true is
+# the default and is the whole reason for building this.
+# -Dintrospection=false: boolean here (unlike graphene's feature), and there is no
+# gobject-introspection in CLAY. demos/examples/tests default TRUE and pull in
+# fixtures and extra deps, so all three are turned off explicitly.
+# colord and xinerama are COMBO options and their vocabulary is yes/no/auto, NOT
+# enabled/disabled: `colord` choices are ['yes','no','auto'] and `xinerama` is the
+# same. Passing "disabled" aborts configure with
+#   Value "disabled" (of type "string") for option "colord" is not one of the
+#   choices. Possible choices are (a...
+# which is worth stating because every other option in this project is either a
+# boolean or a feature, so "disabled" is the reflexive guess and it is wrong here.
+# Neither service exists in CLAY, so both are set to 'no' rather than left to a
+# probe. print_backends is a plain string, a comma-separated list of
+# cups,file,lpr,papi,test; only 'file' is meaningful without CUPS or lpr, so it is
+# named explicitly instead of left at 'auto' and left to a discovery that would
+# differ between build hosts.
+meson_ gtk3 3.24.51 gtk-3.24.51.tar.xz \
+    "cairo,gdkpixbuf,glib,graphene,harfbuzz,pango,pixman" gtk-3.24.51 \
+    -Dwayland_backend=true -Dx11_backend=false -Dbroadway_backend=false \
+    -Dintrospection=false -Ddemos=false -Dexamples=false -Dtests=false \
+    -Dinstalled_tests=false -Dcolord=no -Dxinerama=no -Dprint_backends=file \
+    -Dman=false -Dgtk_doc=false -Dprofiler=false -Dcloudproviders=false
+
+# gsettings-desktop-schemas 51.0 (meson) -- DATA ONLY: XML schemas plus a
+# glib-compile-schemas post-install step. It is here because the gtk portal's
+# Settings interface needs it (src/meson.build:35, a bare dependency() with no
+# required: override, so mandatory), and because org.gnome.desktop.interface is
+# where an application reads the user's colour-scheme and accent-colour from --
+# so it is a real desktop component rather than a build-time tax.
+# introspection is the only option and it defaults true; there is no
+# gobject-introspection in CLAY.
+meson_ gsettingsdesktopschemas 51.0 gsettings-desktop-schemas-51.0.tar.xz \
+    "glib" gsettings-desktop-schemas-51.0 \
+    -Dintrospection=false
+
+# xdpportalgtk 1.15.3 (meson) -- the backend that supplies impl.portal.Access, and
+# with it FileChooser, Print, Notification, Inhibit, Account, Email,
+# DynamicLauncher and the Screenshot proxy. All four feature options are left at
+# their 'auto' default, which enables them since GTK3 is present; the ones that
+# need a running service are gated at runtime, not build time.
+#
+# -Ddbus-service-dir matters: the frontend finds backends by scanning
+# $datadir/xdg-desktop-portal/portals/*.portal, but the daemon is LAUNCHED through
+# the D-Bus .service file, and dbus-broker only honours a directory that is
+# configured. Without this the backend is installed, discoverable on paper, and
+# never started.
+# All four interface groups are `feature` options, so they take
+# enabled/disabled/auto and REJECT true/false.
+#   -Dwallpaper=disabled  the only one that needs gnome-desktop-3.0
+#                         (src/meson.build:24). Setting a desktop wallpaper through
+#                         a portal is not something an application needs, and
+#                         carrying a whole GNOME library for it is not a trade
+#                         worth making. Nothing else depends on this interface.
+#   -Dsettings            left enabled: it needs gsettings-desktop-schemas and
+#                         fontconfig, both of which CLAY now has, and it is what
+#                         makes org.gnome.desktop.interface (colour scheme, accent
+#                         colour) readable by applications.
+#   -Dappchooser, -Dlockdown  left at auto: pure GTK, no extra dependency.
+meson_ xdpportalgtk 1.15.3 xdg-desktop-portal-gtk-1.15.3.tar.xz \
+    "gtk3,glib,gsettingsdesktopschemas" xdg-desktop-portal-gtk-1.15.3 \
+    -Ddbus-service-dir=/usr/share/dbus-1/services \
+    -Dwallpaper=disabled -Dsettings=enabled -Dappchooser=enabled -Dlockdown=enabled
+
+# libsndfile 1.2.2 (cmake) -- the last piece CMake was needed for, and the reason
+# pw-cat was disabled for a whole phase. Defaults verified against the package's own
+# CMakeLists.txt, not assumed:
+#   ENABLE_EXTERNAL_LIBS  ON  -> OFF   needs FLAC/Vorbis/Opus, none of which exist
+#   ENABLE_MPEG           ON  -> OFF   needs lame/mpg123, neither exists
+#   BUILD_SHARED_LIBS     OFF -> ON    a static-only libsndfile would still work but
+#                                     a shared one is smaller in the image
+#   BUILD_PROGRAMS        ON  -> OFF   sndfile-info and friends are not needed
+#   BUILD_EXAMPLES        ON  -> OFF
+#   ENABLE_CPACK          ON  -> OFF   packaging, not building
+#   ENABLE_PACKAGE_CONFIG ON  -> keep  THIS produces sndfile.pc, which is the entire
+#                                     reason this package exists here: pipewire's
+#                                     dependency('sndfile', version:'>= 1.0.20')
+#                                     resolves through pkg-config and nothing else
+#   INSTALL_PKGCONFIG_MODULE ON -> keep  same reason
+# ENABLE_EXPERIMENTAL and BUILD_REGTEST and ENABLE_BOW_DOCS are already OFF.
+# The format set therefore covers only what cairo-level CLAY can produce (WAV,
+# AIFF, AU, and the other built-ins) -- which is what pw-cat is wanted for.
+cmake_ sndfile 1.2.2 libsndfile-1.2.2.tar.gz "glibc" libsndfile-1.2.2 \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_INSTALL_LIBDIR=/usr/lib64 \
+    -DBUILD_SHARED_LIBS=ON \
+    -DENABLE_EXTERNAL_LIBS=OFF -DENABLE_MPEG=OFF \
+    -DBUILD_PROGRAMS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_REGTEST=OFF \
+    -DENABLE_CPACK=OFF -DENABLE_BOW_DOCS=OFF \
+    -DENABLE_PACKAGE_CONFIG=ON -DINSTALL_PKGCONFIG_MODULE=ON
 
 # --- Phase 15 Step 1: cmake, then LLVM (for Mesa's llvmpipe) ------------------
 # pixman (wlroots' pure-CPU renderer) has carried the session since Phase 13, but a

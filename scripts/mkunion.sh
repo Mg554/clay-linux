@@ -196,6 +196,73 @@ if ! ldconfig -p -C "$stage/etc/ld.so.cache" 2>/dev/null | grep -q 'libLLVM-17\.
     echo "FAIL mkunion: libLLVM-17.so absent from the regenerated cache" >&2
     exit 1
 fi
+
+# --- compile the GSettings schema cache ------------------------------------------
+# The same class of defect as ld.so.cache above, from the same cause, and found the
+# same way: a whole-image index that every package's build believes it produced.
+#
+# GTK3 and gsettings-desktop-schemas ship 36 schema XMLs between them, and
+# org.gnome.desktop.interface among them -- the schema GTK's own GtkSettings reads
+# gtk-theme-name, gtk-font-name and gtk-application-prefer-dark-theme from. The
+# image had every one of those XMLs and NO gschemas.compiled.
+#
+# Both packages declare gnome.post_install(glib_compile_schemas: true), so the
+# upstream build does compile the cache. It is not in the image because meson's
+# gnome module runs that hook against $meson_build_root -- the BUILD tree -- while
+# the driver installs with DESTDIR="$stage" ninja install. The hook therefore writes
+# build/usr/share/glib-2.0/schemas/gschemas.compiled and throws it away. Same for
+# the gio modules and the icon-theme cache the other post_install flags generate:
+# every whole-image index is silently skipped by a staging install. (Icon themes are
+# not affected yet -- no package ships an index.theme -- but the failure mode is
+# already established and this is where it would be fixed.)
+#
+# The symptom is a GLib FATAL error, not a graceful degradation: a process calling
+# g_settings_new() on an installed schema finds no compiled cache, and GLib aborts
+# with g_error() -- an int3 trap. It took down xdg-desktop-portal-gtk on its very
+# first run:
+#     [703] trap int3 ip:7f84ab0d02f3 ... in libglib-2.0.so.0.8400.0
+# which reads as a segfault in GLib and says nothing whatsoever about a missing
+# index. Nothing softens it: a GSettings read is how an application learns the user's
+# colour scheme, so there is no "avoid GSettings" workaround and every GTK
+# application is affected, not just the portal.
+#
+# Compiled with the IMAGE's glib, not the host's: gschemas.compiled is a binary
+# format that GLib version-checks on load and silently ignores if it does not match,
+# so using the host's copy would reproduce the same missing cache with an extra step.
+# $stage is bind-mounted at /build inside the chroot, hence the odd-looking path.
+schemadir_in_stage="/build/${stage#"$native_dir"/}/usr/share/glib-2.0/schemas"
+nxml=$(find "$stage/usr/share/glib-2.0/schemas" -name '*.xml' 2>/dev/null | wc -l)
+if [ "${nxml:-0}" -gt 0 ]; then
+    if ! clay_run "glib-compile-schemas '$schemadir_in_stage'"; then
+        echo "FAIL mkunion: glib-compile-schemas failed over $nxml schema XMLs" >&2
+        exit 1
+    fi
+    # Assert against the STAGED path, not the chroot path: that is the tree that
+    # becomes the image, and the chroot path is only where the tool was pointed.
+    if [ ! -s "$stage/usr/share/glib-2.0/schemas/gschemas.compiled" ]; then
+        echo "FAIL mkunion: $nxml schema XMLs but no gschemas.compiled was produced" >&2
+        exit 1
+    fi
+    echo "== gschemas: compiled $nxml schema XMLs -> gschemas.compiled ($(stat -c%s "$stage/usr/share/glib-2.0/schemas/gschemas.compiled") bytes) =="
+    # A file that exists is not the same as a cache GLib can read: gschemas.compiled
+    # is a versioned binary format, and glib-compile-schemas does not fail when the
+    # tree it is pointed at is the wrong one. So the assertion is a real read through
+    # the image's own GLib of the one schema whose absence is fatal for every GTK
+    # application -- not a grep over --dry-run, which only prints path deprecation
+    # warnings and never lists schemas at all.
+    #
+    # This is deliberately the same call that was aborting before: gsettings
+    # list-keys does g_settings_new() internally, so a bad or absent cache kills the
+    # process with g_error() rather than returning an error, and the check fails on
+    # the non-zero exit instead of on a message someone has to read.
+    keys=$(clay_run "GSETTINGS_SCHEMA_DIR='$schemadir_in_stage' gsettings list-keys org.gnome.desktop.interface" || true)
+    if [ -z "${keys//$'\n'/}" ] || printf '%s' "$keys" | grep -qiE 'trap int3|GLib-|not installed|aborted'; then
+        echo "FAIL mkunion: the image's GLib cannot read org.gnome.desktop.interface" >&2
+        echo "  gsettings said: ${keys:-<nothing>}" >&2
+        exit 1
+    fi
+    echo "== gschemas: image GLib reads org.gnome.desktop.interface ($(printf '%s\n' "$keys" | grep -c .) keys) =="
+fi
 mkdir -p "$stage/etc/default"
 cp -f "$project_root/rootfs/etc/default/useradd" "$stage/etc/default/useradd"
 # clay-pkg public signing key (for on-box package verification)
@@ -291,6 +358,13 @@ done
 
 # --- FHS skeleton dirs (mount points / homes; empty, like live rootfs) ---------
 mkdir -p "$stage"/{dev,proc,sys,tmp,root,mnt,home,opt,run,var}
+# /tmp is 1777 with the sticky bit, not the 0755 that mkdir's default umask gives.
+# It was 0755 until Phase 15 Step 2, which is not a multi-user /tmp: only root
+# could write, and every POSIX program that assumes otherwise fails in its own
+# confusing way. clay-init mounts a tmpfs over it at boot (like /run and
+# /dev/shm), but the image's copy is what is actually there between switch_root
+# and that mount, so it must be right too.
+chmod 1777 "$stage/tmp"
 # Account home dirs are part of the seeded state (init-etc.sh creates them
 # in rootfs/, like /etc): copy the whole /home template in. Phase 8's seeded
 # clay user lives at /home/clay (root-owned in the image; rc.boot re-assigns

@@ -66,8 +66,29 @@ export XDG_RUNTIME_DIR="$runtime"
 # --- 2. session identity --------------------------------------------------------
 export XDG_SESSION_TYPE=wayland
 export XDG_SESSION_CLASS=user
-export XDG_CURRENT_DESKTOP=sway
 export XDG_SESSION_DESKTOP=sway
+
+# XDG_CURRENT_DESKTOP carries BOTH desktop names, colon-separated, and that is the
+# mechanism which loads both portal backends.
+#
+# xdg-desktop-portal picks a backend by matching its .portal file's UseIn= list
+# against this variable, splitting on ":" and iterating (src/portal-impl.c:213):
+#
+#     gtk.portal:   UseIn=gnome
+#     wlr.portal:   UseIn=wlroots;sway;Wayfire;river;phosph;Hyprland;
+#
+# So "sway" alone loads wlr and NOT gtk -- and gtk is the one that supplies
+# org.freedesktop.impl.portal.Access, the permission-prompt half that
+# xdg-desktop-portal requires before it will export portal.Screenshot at all
+# (src/xdg-desktop-portal.c:281-289). With "sway:gnome" both match, each for the
+# interfaces it actually implements. It is a list because that is what the XDG
+# specification says the variable is.
+#
+# There is no portals.conf escape hatch to prefer instead: 1.16.0 has exactly one
+# reference to a portal directory (DATADIR "/xdg-desktop-portal/portals") and no
+# config-file support whatsoever, so this variable is the only lever there is.
+export XDG_CURRENT_DESKTOP=sway:gnome
+
 export XDG_SESSION_ID=${XDG_SESSION_ID:-clay-$(id -u)}
 export USER=${USER:-clay}
 export HOME=${HOME:-/home/clay}
@@ -253,8 +274,9 @@ fi
 #
 # No portals.conf is needed. The frontend scans
 # $datadir/xdg-desktop-portal/portals/*.portal and picks a backend by matching its
-# UseIn= list against $XDG_CURRENT_DESKTOP, which is set to "sway" above, and
-# wlr.portal lists "sway". portals.conf exists only to override that.
+# UseIn= list against $XDG_CURRENT_DESKTOP, which is set to "sway:gnome" above: wlr.portal
+# lists "sway" and gtk.portal lists "gnome". 1.16.0 has no portals.conf support at
+# all, so that variable is the only mechanism there is.
 XDP_PORTAL=/usr/libexec/xdg-desktop-portal
 
 # Started in a background subshell, and NOT waited for -- same reasoning as the

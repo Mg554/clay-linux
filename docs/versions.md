@@ -324,6 +324,122 @@ adds is the only newly-compiled C++ in that tree.
 | cmake | 3.31.8 | cmake-3.31.8.tar.gz | e3cde3ca83dc2d3212105326b8f1b565116be808394384007e7ef1c253af6caa | https://github.com/Kitware/CMake/releases/download/v3.31.8/cmake-3.31.8.tar.gz |
 | llvm | 17.0.6 | llvm-project-17.0.6.src.tar.xz | 58a8818c60e6627064f312dbf46c02d9949956558340938b71cf731ad8bc0813 | https://github.com/llvm/llvm-project/releases/download/llvmorg-17.0.6/llvm-project-17.0.6.src.tar.xz |
 
+### Phase 15 — GTK3, the gtk portal, and pw-cat
+
+**GTK3 needs one rebuild before it can be built at all.** `meson.build:397`
+requires `cairo-gobject`, and CLAY's cairo is configured `-Dglib=disabled`, so
+`cairo-gobject.pc` is never produced. The chain therefore starts with a cairo
+rebuild, not with GTK3. (`epoxy` and `atk` also appear in GTK's dependency list,
+but both are `required: false` and so genuinely optional; `graphene` is the only
+package GTK3 actually adds.)
+
+**gtk 3.24.51, from upstream GNOME rather than the Debian pool.** The pool's
+newest is 3.24.52, which is a Debian repack; GNOME's own tarball is
+`gtk-3.24.51.tar.xz`, so the pinned filename keeps the `gtk-` prefix even though
+the package name is `gtk3` — `unpack()` derives the source directory from the
+filename, and a mismatch extracts to a directory nothing then looks in.
+
+**libsndfile 1.2.2 is genuinely CMake-only**, which finally unblocks `pw-cat`.
+There is no pre-generated `configure` in the tarball, so the autotools path that
+`configure.ac` and `Makefile.am` appear to offer would need autoreconf. Two of its
+enabled-by-default options are wrong for CLAY and are turned off explicitly:
+`ENABLE_EXTERNAL_LIBS` (FLAC, Vorbis, Opus) and `ENABLE_MPEG` (lame, mpg123) —
+none of those exist here, and leaving either on is a configure failure rather than
+a silent feature loss. `BUILD_SHARED_LIBS` defaults to **OFF**, so it is turned on
+explicitly. `ENABLE_PACKAGE_CONFIG` and `INSTALL_PKGCONFIG_MODULE` produce
+`sndfile.pc` and must stay **ON**, because that `.pc` is exactly what
+`dependency('sndfile', version: '>= 1.0.20')` in PipeWire consumes.
+
+| package | version | filename | sha256 | url |
+|---------|---------|----------|--------|-----|
+**`atk` and `libepoxy` are hard dependencies of GTK3, not optional ones.** Both
+appear in GTK's `meson.build` with a `fallback:` subproject and **no `required:`
+override**, which means `required: true` — and with a fallback, a missing package
+does not fail cleanly, it tries to download a wrap:
+
+```
+Run-time dependency epoxy found: NO  (tried pkg-config and cmake)
+Looking for a fallback subproject for the dependency epoxy
+ERROR: Subproject libepoxy is buildable: NO
+meson.build:433:17: ERROR: Git program not found, cannot download libepoxy.wrap via git.
+```
+
+Reading `required: false` off a neighbouring line is an easy and total misreading
+here, and it is what made it look like GTK3 needed only graphene.
+
+**atk must be the 2.x series.** GTK 3.24.51 asks for `atk_req = '>= 2.35.1'`, and
+ATK went 1.x → 2.x, so the current release is `atk1.0_2.36.0` in Debian — the
+package is still called `atk1.0` while shipping 2.36.0. `libepoxy` wants
+`>= 1.4` and 1.5.10 satisfies it. `libepoxy`'s `x11` option defaults to **true**
+and is turned off, since CLAY has no X11 at all.
+
+**gettext 0.23.1 is here for `msgfmt`, and it is not optional.** GTK-family
+packages that ship a `.desktop` file call
+`i18n.merge_file(type: 'desktop', ...)`, and meson resolves that to `msgfmt` at
+configure time with no option to skip it:
+
+```
+data/meson.build:82:5: ERROR: Program 'msgfmt' not found or not executable
+```
+
+The only alternative is patching the translation merge out of every package that
+wants one, which silently loses i18n and means maintaining the patch. `msgfmt` is
+also the single most commonly missing build tool in a from-scratch distro, so
+building it once unblocks the whole class rather than this instance.
+0.23.1 is the current release and ships a pre-generated `configure`, so no
+autotools are needed to build it.
+
+**`gsettings-desktop-schemas` is required by the gtk portal's Settings
+interface**, which `src/meson.build:35` pulls in with a bare
+`dependency('gsettings-desktop-schemas')` — no `required:` override, so it is
+mandatory. It is a data-only package (XML plus a `glib-compile-schemas` post
+install step), so it costs almost nothing and it is a genuine desktop component:
+`org.gnome.desktop.interface` is where an app's colour-scheme and accent-colour
+come from. `introspection` is the only option and it defaults to true; there is
+no gobject-introspection in CLAY, so it is off.
+
+The one portal interface deliberately NOT enabled is **Wallpaper**, which is the
+only thing that needs `gnome-desktop-3.0`. Setting a desktop wallpaper through a
+portal is not something applications need, and it would mean carrying a whole
+GNOME library for it. `-Dwallpaper=disabled` drops that one interface and nothing
+else depends on it.
+
+| gsettingsdesktopschemas | 51.0 | gsettings-desktop-schemas-51.0.tar.xz | 1e2419a5f21d26c324b28ae1c00e29e9175e8b596fff385a04c2172b36652226 | http://deb.debian.org/debian/pool/main/g/gsettings-desktop-schemas/gsettings-desktop-schemas_51.0.orig.tar.xz |
+| gettext | 0.23.1 | gettext-0.23.1.tar.xz | c1f97a72a7385b7e71dd07b5fea6cdaf12c9b88b564976b23bd8c11857af2970 | https://ftp.gnu.org/gnu/gettext/gettext-0.23.1.tar.xz |
+| atk | 2.36.0 | atk-2.36.0.tar.xz | fb76247e369402be23f1f5c65d38a9639c1164d934e40f6a9cf3c9e96b652788 | http://deb.debian.org/debian/pool/main/a/atk1.0/atk1.0_2.36.0.orig.tar.xz |
+| libepoxy | 1.5.10 | libepoxy-1.5.10.tar.gz | a7ced37f4102b745ac86d6a70a9da399cc139ff168ba6b8002b4d8d43c900c15 | http://deb.debian.org/debian/pool/main/libe/libepoxy/libepoxy_1.5.10.orig.tar.gz |
+**grim 1.5.0 — because `portal.Screenshot` existing is not the same as working.**
+With the gtk backend supplying `Access`, the frontend now exports
+`portal.Screenshot` for the first time. Calling it then reaches
+xdg-desktop-portal-wlr, whose `Screenshot` implementation captures the frame by
+running **`grim`** — and grim was not in the image, so the call was routed
+correctly and still failed. The exported interface is real progress and it is
+also useless on its own.
+
+**grim 1.5.0, not 0.6.x.** Its GitHub mirror `emersion/grim` is *archived* and the
+API reports the live tags as `v1.5.0 … v1.0`; 0.6.x is from years ago and every
+`0.6.x`/`v0.6.x` archive URL 404s. Upstream lives at
+gitlab.freedesktop.org/emersion/grim, which is reachable and serves no Anubis
+challenge — the wall that stopped `mako` and `bemenu`/`wmenu` in earlier phases is
+not in front of this repository.
+
+**No `wlroots-protocols` package is needed**, which was the reason this looked
+awkward. grim vendors `wlr-screencopy-unstable-v1.xml` in its own `protocol/`
+directory, and the other four protocols it needs
+(`ext-foreign-toplevel-list-v1`, `ext-image-capture-source-v1`,
+`ext-image-copy-capture-v1`, `xdg-output-unstable-v1`) all ship in the
+already-pinned wayland-protocols 1.49. Its build also needs a native
+`wayland-scanner >= 1.14.91`, which wayland 1.26.0 provides.
+
+grim needs no cairo: it composites the captured buffer with **pixman** directly and
+encodes with libpng.
+
+| grim | 1.5.0 | grim-1.5.0.tar.gz | 9e72a98f7621b1f5741b405b8dbd447acf7d300ddb12667ec526db1ce6154eaa | https://gitlab.freedesktop.org/emersion/grim/-/archive/v1.5.0/grim-v1.5.0.tar.gz |
+| sndfile | 1.2.2 | libsndfile-1.2.2.tar.gz | ffe12ef8add3eaca876f04087734e6e8e029350082f3251f565fa9da55b52121 | http://deb.debian.org/debian/pool/main/libs/libsndfile/libsndfile_1.2.2.orig.tar.gz |
+| graphene | 1.10.8 | graphene-1.10.8.tar.xz | a37bb0e78a419dcbeaa9c7027bcff52f5ec2367c25ec859da31dfde2928f279a | https://download.gnome.org/sources/graphene/1.10/graphene-1.10.8.tar.xz |
+| gtk3 | 3.24.51 | gtk-3.24.51.tar.xz | 0013877c6bd23c2dbe42ad7c70a053d0e449be66736574e37867c49c5f905a4f | https://download.gnome.org/sources/gtk/3.24/gtk-3.24.51.tar.xz |
+| xdpportalgtk | 1.15.3 | xdg-desktop-portal-gtk-1.15.3.tar.xz | 47a3743d2419a8601e691db37e85bb5fac5ae4b26842177065cd5f22ada23b37 | http://deb.debian.org/debian/pool/main/x/xdg-desktop-portal-gtk/xdg-desktop-portal-gtk_1.15.3.orig.tar.xz |
+
 ## Phase 12 additions (pinned 2026-09-24)
 
 Graphics foundation per `docs/GUI.md` — new to CLAY:

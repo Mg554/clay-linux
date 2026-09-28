@@ -154,7 +154,9 @@ Two deviations from the list above, both deliberate and both documented in
   was not patched: a desktop needs *someone* to ask the user, and faking it would
   be worse than having no screenshot portal.
 - `mako` still needs sd-bus, and its only remaining path is `basu`.
-- `pw-cat` still needs CMake-only `libsndfile`, i.e. CMake.
+- ~~`pw-cat` still needs CMake-only `libsndfile`, i.e. CMake.~~ **DONE in Phase 15
+  Step 2** — cmake arrived with LLVM, and `pw-cat`/`pw-play` now play a generated
+  WAV through the sink.
 
 **Why D-Bus leads this phase**: PipeWire's entire IPC model is
 `org.freedesktop.PipeWire` on the session bus — without a bus, pipewire and
@@ -215,6 +217,54 @@ Three things that were open before this step and are now settled:
   29 entries for thirteen phases, unnoticed because everything in `/usr/lib64`
   resolves through the loader's compiled-in defaults. LLVM installs to `/usr/lib`
   and exposed it.
+
+**Step 2 — GTK3, the gtk portal backend, and `pw-cat`: DONE (111 → 120
+packages).** Rationale in `docs/decisions/0007-gtk3-portal-stack.md`.
+`cairo` (rebuild, `-Dglib=enabled`) → `graphene` → `atk` → `libepoxy` →
+`gtk3 3.24.51` → `gsettings-desktop-schemas` → `xdg-desktop-portal-gtk 1.15.3`,
+plus `gettext` for `msgfmt`, `libsndfile` for `pw-cat`, and `grim` so
+`portal.Screenshot` can actually capture. The frontend now exports **21 portal
+interfaces, up from 8** — `Screenshot`, `FileChooser`, `Settings`, `Print`,
+`Camera`, `Email`, `OpenURI`, `DynamicLauncher`, `Trash` and more — and `grim`
+writes a real PNG both directly and through the portal.
+
+Four findings worth keeping:
+
+- **`atk` and `libepoxy` are hard GTK3 dependencies, not optional ones.** Both are
+  declared with a `fallback:` subproject and no `required:` override, so they are
+  `required: true` and a missing one makes Meson try to fetch a wrap and fail with
+  `Git program not found`. `atk` must be the **2.x** series (`>= 2.35.1`) even
+  though Debian still names the source package `atk1.0`.
+- **`cairo-gobject` is required**, so the step begins with a cairo rebuild:
+  CLAY's cairo was `-Dglib=disabled` and never produced `cairo-gobject.pc`.
+- **The image shipped 36 GSettings schemas and no `gschemas.compiled`.** This is a
+  GLib *fatal* error, not a degradation — every GTK application aborts inside
+  `libglib` on its first settings read. Cause: Meson's `gnome.post_install`
+  compiles that cache against `$meson_build_root`, while the driver installs with
+  `DESTDIR="$stage"`, so it lands in the build tree and is discarded. Fixed in
+  `mkunion.sh` beside the `ldconfig` block, compiled with the image's own GLib —
+  the same class as the Step 1 linker cache, and the second whole-image index a
+  staging install silently skips (GIO modules and the icon-theme cache share the
+  fate).
+- **The gtk portal declares `UseIn=gnome`**, so `XDG_CURRENT_DESKTOP=sway` loads
+  wlr and silently ignores it. The frontend splits that variable on `:` and
+  iterates, so **`XDG_CURRENT_DESKTOP=sway:gnome`** loads both. There is no
+  `portals.conf` override in xdg-desktop-portal 1.16.0 — Phase 14's note claiming
+  one existed was wrong about the mechanism and right about the need.
+
+`pw-cat` and `pw-play` are unblocked: PipeWire's gate is
+`get_option('pw-cat').allowed() and sndfile_dep.found()` with
+`dependency('sndfile', version: '>= 1.0.20')`, satisfied by libsndfile 1.2.2's
+`sndfile.pc`. Both play a generated WAV through the sink.
+
+`/tmp` is now `1777` with the sticky bit **and a tmpfs** — it was `0755 root:root`,
+and it also persisted across reboots, so `/dev/shm` in `rc.boot` was the precedent
+for both halves of that fix.
+
+**Not done in this step**, deliberately: `adwaita-icon-theme` (needs
+`gtk-update-icon-cache` from gtk3, so it follows), `mpv`/`ffmpeg`/`libass` (a
+multi-hour sub-phase), `polkit` (still root-only by decision), and any performance
+judgement — llvmpipe under TCG is Step 3.
 
 **Bootstrap trap**: `gobject-introspection` needs glib, and glib's GIR files
 need introspection. Build glib **without** GIR first, then `g-ir-scanner`, then
