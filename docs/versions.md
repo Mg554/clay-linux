@@ -511,6 +511,72 @@ precisely what the rsync expressed — every header, preserving structure, and n
 non-header file dragged along by a directory copy. 1,000 headers result.
 
 
+### Phase 16 Step 1 — networking, utilities, and time
+
+**CLAY had a CA bundle nowhere, and curl without one cannot verify anything.** There
+is no `/etc/ssl/certs`, no `/usr/share/ca-certificates` and no
+`ca-certificates.crt`. A curl linked against the Phase 15 OpenSSL would therefore
+fail every TLS request with "unable to get local issuer certificate" unless the user
+reached for `-k`. That is a curl that looks present and does not work, which is the
+same failure shape as the compiler that could only compile `int main`.
+
+`cacert.pem` is taken from **curl.se** rather than from Debian's `ca-certificates`
+package, and curl.se **publishes a sha256 for it** which matches the download:
+
+```
+a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505  cacert.pem
+```
+
+That is a better provenance story than the Debian repack: the bundle is maintained by
+the curl project, and its integrity is verifiable the same way every other pin in
+this file is. 121 root certificates, Mozilla data current as of 2026-09-25. It is
+installed to `/etc/ssl/certs/ca-certificates.crt`, the path both OpenSSL's
+`openssl.cnf` and curl look for by default, so nothing needs a `--cacert` override.
+
+curl's own tarball does **not** ship a CA bundle — it has not since 2019, and its
+INSTALL documentation tells you to fetch one — so this cannot be taken from the
+source already in the tree.
+
+**`busybox`'s symlinks were shadowing iproute2.** `/usr/bin/ip` is a symlink to
+`busybox`, and `/usr/bin` precedes `/usr/sbin` in the session's `PATH`, so the real
+`iproute2 7.2.0` `ip` at `/usr/sbin/ip` was unreachable by default. Same for `route`.
+That is not a build error, it is a package that ships and is never used, which is why
+it went unnoticed for thirteen phases.
+
+**`pciutils 3.15.0` is a fourth build system.** No meson, no CMake, no autotools:
+a hand-written `Makefile` whose README says "Just run \"make\" to compile the
+package". It also carries **libpci** in its own `lib/` subdirectory, so one tarball
+gives both `lspci`/`setpci`/`ls-vpd` and the `libpci` library, and no separate libpci
+package is needed. It installs with `make PREFIX=... LIBDIR=... SHARED=yes
+DESTDIR=... install`, and its `LIBDIR` is a plain `$(PREFIX)/lib`, so `/usr/lib64` has
+to be named explicitly or the library lands in `/usr/lib`.
+
+**`usbutils 019` needs `libudev >= 196` and `libusb-1.0 >= 1.0.22`, and CLAY's
+in-tree `libudev-zero` reports version 257**, so that half was already satisfied.
+Note this is `libusb-1.0`, a different source package from the `libusb-0.1` in the
+pool; conflating them is an easy way to pick a ten-year-old fork.
+
+**`curl 8.22.0` is configured for exactly what exists here**: OpenSSL and zlib on,
+and every optional transport off. `--without-libpsl` matters more than it looks:
+libpsl is what gives curl Public Suffix List handling, and without it a bare hostname
+can be matched as a public suffix.
+
+**`dhcpcd 10.5.2` replaces busybox `udhcpc`** as the system DHCP client. udhcpc
+works, and CLAY has used it since Phase 12, but it is a busybox applet: no lease
+persistence, no address and route management worth the name, and it is a symlink
+rather than a daemon. dhcpcd is a real client daemon with a pidfile, a control
+socket, hook scripts, and `--runstatedir`/`--dbdir` for state outside `/var`.
+It also has a built-in `--enable-ntp`, which is a *second* route to clock sync
+alongside chrony.
+
+| cacerts | rolling | cacert.pem | a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505 | https://curl.se/ca/cacert.pem |
+| dhcpcd | 10.5.2 | dhcpcd-10.5.2.tar.xz | 3e476657fdb6eeb38b277da3a48d0ac0113ecce5858ebdcddff2b629faed52b4 | http://deb.debian.org/debian/pool/main/d/dhcpcd/dhcpcd_10.5.2.orig.tar.xz |
+| curl | 8.22.0 | curl-8.22.0.tar.xz | f7ef3ae8a22e521f289803fe93543eb64c329b58aa73a9e224dfd915a2a5f4f7 | https://curl.se/download/curl-8.22.0.tar.xz |
+| pciutils | 3.15.0 | pciutils-3.15.0.tar.gz | a42e6e3f76fb6b1f6ac2e08cdd151f6bf78bc4f6312c591f4b6ec197582ede3a | http://deb.debian.org/debian/pool/main/p/pciutils/pciutils_3.15.0.orig.tar.gz |
+| libusb | 1.0.30 | libusb-1.0.30.tar.bz2 | fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf | http://deb.debian.org/debian/pool/main/libu/libusb-1.0/libusb-1.0_1.0.30.orig.tar.bz2 |
+| usbutils | 019 | usbutils-019.tar.xz | 659f40c440e31ba865c52c818a33d3ba6a97349e3353f8b1985179cb2aa71ec5 | http://deb.debian.org/debian/pool/main/u/usbutils/usbutils_019.orig.tar.xz |
+| chrony | 4.9 | chrony-4.9.tar.gz | 4924c6f530105bcd5b9e9e33c48a2ae1bfd889222c8480bc41601110efc864d0 | http://deb.debian.org/debian/pool/main/c/chrony/chrony_4.9.orig.tar.gz |
+
 ### Phase 15 Step 3 — GCC's bignum libraries, and the icon theme
 
 **Shipping `mpc` alone would not have fixed `cc1`.** The image's `cc1` was

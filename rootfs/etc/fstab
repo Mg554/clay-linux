@@ -1,0 +1,7 @@
+# CLAY fstab — mounts for chroot/QEMU bring-up
+proc      /proc   proc      nosuid,noexec,nodev 0 0
+sysfs     /sys    sysfs     nosuid,noexec,nodev 0 0
+devtmpfs  /dev    devtmpfs  nosuid              0 0
+devpts    /dev/pts devpts   gid=5,mode=620      0 0
+tmpfs     /dev/shm tmpfs    nosuid,nodev        0 0
+tmpfs     /run    tmpfs     nosuid,nodev,mode=755 0 0

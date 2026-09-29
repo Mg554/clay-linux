@@ -1,0 +1,20 @@
+#!/bin/sh
+# udhcpc lease handler — arguments: deconfig|bound|renew|nak
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+[ -n "${1:-}" ] || { echo "udhcpc: must be called from udhcpc" >&2; exit 1; }
+IFACE=${interface:-eth0}
+case "$1" in
+  deconfig)
+    ip addr flush dev "$IFACE" 2>/dev/null || true
+    ;;
+  renew|bound)
+    ifconfig "$IFACE" "$ip" netmask "$mask" broadcast "$broadcast" up
+    [ -n "${router:-}" ] \
+        && ip route add default via "$router" dev "$IFACE" 2>/dev/null || true
+    if [ -n "${dns:-}" ]; then
+        : > /etc/resolv.conf
+        for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf; done
+    fi
+    ;;
+esac
+exit 0

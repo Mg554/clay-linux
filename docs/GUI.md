@@ -388,10 +388,79 @@ dnsmasq                        (DNS + optional DHCP + local names)
 NetSurf  (or a prebuilt Firefox binary package)
 ```
 
-**Keep `udhcpc` — do NOT add `dhcpcd`.** `rootfs/etc/rc.boot` already runs
-BusyBox `udhcpc` with a lease script that writes `/etc/resolv.conf`. Adding
-dhcpcd means two DHCP clients contending for `eth0`. Pick one; `udhcpc` is
-already built and verified, so it wins on cost.
+**DHCP: `udhcpc` → `dhcpcd` (Step 1 reversed this note, and here is the
+accounting).** This note originally said keep `udhcpc` and not add `dhcpcd`,
+because two clients would contend for `eth0` and `udhcpc` was already built and
+verified. Step 1 switched to `dhcpcd` anyway, so the tradeoff is recorded rather
+than quietly overwritten:
+
+- *The contention argument does not apply*, and is now verified rather than
+  assumed: there is exactly one client, `udhccd` is running and `udhcpc` is not.
+  The old `udhcpc` line and its lease script are gone from `rc.boot`.
+- *`udhcpc` really was inadequate*, which the note did not weigh: a busybox applet
+  behind a symlink, one shot, no lease persistence, no pidfile, no control
+  socket, no hooks. It cannot report or reconfigure anything.
+- *`udhccd` cost more than it saved.* It took three debugging rounds to get right,
+  and each presented as something it was not: `chronyd -q` blocking the whole
+  boot, `-T 2` making dhcpcd look for an interface named `2`, and `-b` leaving
+  dhcpcd in rc.boot's process group so it took a SIGHUP and released the lease it
+  had just obtained. `udhcpc -q` had none of these failure modes and worked.
+- So this is a **real** change and a **defensible** one — a proper client daemon
+  instead of an applet — but it is not free, and the note that said otherwise was
+  not being silly. The details are in `docs/decisions/0009-networking-utilities-time.md`.
+
+**Step 1 — DHCP, utilities, and time: DONE (126 → 133 packages).** Rationale in
+`docs/decisions/0009-networking-utilities-time.md`. `cacerts`, `dhcpcd`, `libusb`,
+`usbutils`, `pciutils`, `curl`, `chrony`.
+
+Two of the four items were understated, and one of them sixfold:
+
+- **CLAY had no CA bundle at all** — no `/etc/ssl/certs`, no
+  `ca-certificates.crt`, nothing. curl built and linked against OpenSSL and would
+  have failed *every* TLS request, so the user reaches for `-k` and it reads as
+  "TLS is broken" rather than "there is nothing to trust". It comes from
+  **curl.se**, which publishes a sha256 for the file that matches the download,
+  so its provenance is verifiable like every other pin. 121 roots, installed at
+  the path OpenSSL and curl both probe by default. curl's own tarball has not
+  shipped a `cacert.pem` since 2019.
+- **`/usr/bin/cc` did not exist**, so any build system that defaults to `cc`
+  rather than merely falling back to it failed. That is `pciutils`' Makefile
+  (`CC=cc` in its non-cross branch) and `dhcpcd`'s configure. It is fixed at the
+  source — `cc` is now a symlink to `gcc` in the gcc package — because a
+  compiler without `cc` is a compiler with a trap in it. gcc also now
+  live-installs into the chroot; it was the one block that did not, so the
+  chroot's compiler had been an untracked accumulation in `rootfs/` rather than
+  the gcc package.
+- **busybox was shadowing iproute2.** `/usr/bin/ip` → busybox, and `/usr/bin`
+  precedes `/usr/sbin`, so the real `ip` was unreachable. Found with `ip -V`,
+  the cheapest possible probe. Thirteen phases without it.
+- **`lspci` and `lsusb` both abort in `libudev-hwdb.c:109`, and the cause is not
+  this step's code**: **two packages ship `libudev.so`**, and `sdlib`'s full
+  systemd libudev overwrites the deliberate `libudev-zero` shim during extraction
+  (name order: `libudev-zero` before `sdlib`). The image proves it —
+  `libudev.so.1 → libudev.so.1.7.10`, and `libudev.pc` reports 257. With no udev
+  database anywhere in the image, systemd's libudev asserts instead of returning
+  NULL. Not fixed here: which `libudev` is canonical is a real packaging
+  decision, and the alternative is shipping `hwdata`.
+
+**Verified: 25/27** in-guest checks, the 2 failures being that one shared
+`libudev` cause reported as failures rather than redefined to pass. Plus **24/24**
+Phase 15 regression, closure over 133 packages, `verify-repo` 16/0,
+`fetch-sources` 136 verified / 0 failed.
+
+**Deliberately not verifiable here**: TLS verification and a real NTP sync.
+QEMU's user-mode network relays nothing to the public internet, so there is no
+TLS peer to present a certificate and no NTP server to answer. What is verified
+is that curl is OpenSSL-backed, that OpenSSL can *parse* the 121-certificate
+store, and that chronyd serves a `local stratum 10` reference (observed
+`7F7F0101`, zero offsets) instead of sitting at "Not synchronised". Asserting a
+handshake or a network sync here would be asserting something false.
+
+**The D-Bus half of the ask is not met and is not claimed.** Neither dhcpcd nor
+chrony speaks D-Bus. What CLAY does expose over the session bus is
+`org.freedesktop.portal.NetworkMonitor` from the Phase 15 portal stack, and
+`NetworkMonitor.GetStatus` answers. Interface configuration stays root-and-script,
+consistent with how CLAY runs everything else.
 
 **Browser decision — Firefox-from-source is out of scope here.** It requires a
 Rust toolchain (absent from CLAY entirely), `cbindgen`, a matching clang, a

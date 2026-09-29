@@ -1,0 +1,242 @@
+#!/bin/sh
+# rc.boot — boot logic for the installed CLAY system (child of clay-init,
+# or legacy PID-1 fallback on images without /sbin/init).
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+echo CLAY-INSTALLED-ROOT-OK
+
+# Phase 8: the image ships root-owned (the chroot userns build maps every
+# staged file to uid 0). The system is real now, so give each named user
+# their home back, per the numeric ids in /etc/passwd (chown by number:
+# no NSS ordering dependency, and this runs as root before any login).
+awk -F: '$3 >= 1000 { print $1, $3, $4 }' /etc/passwd | while read -r u u1 g; do
+    [ -d "/home/$u" ] && chown -R "$u1:$g" "/home/$u"
+done
+
+# pseudo-filesystems for the real root: sanity mounts (clay-init already
+# mounted these; on the legacy PID-1 path they are needed). /dev via
+# devtmpfs so console/random/tty* are real devices.
+mount -t proc     proc     /proc 2>/dev/null || true
+mount -t sysfs    sysfs    /sys  2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev  2>/dev/null || true
+
+# /dev/pts and /dev/shm MUST be mounted here, after the devtmpfs remount above,
+# and not by clay-init. A devpts superblock mounted before the remount belongs
+# to the previous devtmpfs instance: its ptmx device registers against a /dev
+# that is no longer mounted, so /dev/pts/ptmx is never created and every
+# openpt() fails with ENXIO ("out of pty devices") even though /dev/ptmx exists
+# and /proc/mounts still lists devpts. init itself needs neither, so doing this
+# in rc.boot is both correct and free.
+#
+# Do not pass newinstance: this kernel lacks CONFIG_DEVPTS_MULTIPLE_INSTANCES,
+# so there is exactly one devpts superblock and asking for another detaches
+# ptmx from the one that is actually mounted.
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts -o gid=5,mode=620,ptmxmode=0666 2>/dev/null || true
+# /dev/shm: POSIX shm_open() target, and wlroots allocates a shm file per DRM
+# format for the dmabuf table -- without it wlroots logs "Failed to allocate shm
+# file for format table" and sway then segfaults during renderer setup. Half of
+# RAM, floored at 16 MiB so a small VM still fits one 1024x768 frame.
+shm_mb=$(awk '/^MemTotal:/{printf "%d", $2/1024/2; exit}' /proc/meminfo 2>/dev/null)
+[ -n "$shm_mb" ] || shm_mb=64
+[ "$shm_mb" -ge 16 ] 2>/dev/null || shm_mb=16
+mount -t tmpfs -o "size=${shm_mb}m,mode=1777,nosuid,nodev" tmpfs /dev/shm 2>/dev/null || true
+
+# --- udev --------------------------------------------------------------------
+# Started here because PipeWire's ALSA backend is otherwise blind to hardware.
+# spa/plugins/alsa/alsa-udev.c enumerates sound devices through libudev and
+# discards any that lack the SOUND_INITIALIZED property, which is written by
+# udevd's rules and by nothing else. Device NODES come from devtmpfs; this is
+# about the PROPERTIES the audio stack reads. Verified below rather than assumed,
+# because the failure mode with udevd missing is completely silent: ALSA shows a
+# working card, PipeWire shows none.
+if [ -x /usr/lib/systemd/systemd-udevd ] && [ -x /usr/bin/udevadm ]; then
+    mkdir -p /run/udev
+    /usr/lib/systemd/systemd-udevd --daemon >/dev/null 2>&1
+    # Replay 'add' for everything already present (devtmpfs created the nodes
+    # before udevd started), then wait for the queue to drain. Bounded, because
+    # a hang here would be indistinguishable from a missing udevd.
+    udevadm trigger --action=add >/dev/null 2>&1
+    udevadm settle --timeout=15 >/dev/null 2>&1
+    if [ -d /run/udev/data ] && [ -n "$(ls -A /run/udev/data 2>/dev/null)" ]; then
+        echo CLAY-UDEV-OK
+    else
+        echo "WARN: udevd started but /run/udev/data is empty (PipeWire will not see sound cards)"
+    fi
+else
+    echo "NOTE: udevd not installed -- PipeWire will not enumerate ALSA hardware"
+fi
+
+# /etc/machine-id -- the D-Bus bus derives its identity from this, and
+# dbus-broker-launch will not start without it. Generated on FIRST BOOT rather
+# than baked into the image: a machine-id in the image is identical on every
+# machine cloned from it, and D-Bus treats a duplicate id as two machines being
+# the same host. /var/lib/dbus/machine-id is the historical location; keep the
+# two in step the way dbus/machine-id-setup does.
+if [ ! -s /etc/machine-id ]; then
+    if [ -x /usr/bin/dbus-uuidgen ]; then
+        /usr/bin/dbus-uuidgen > /etc/machine-id 2>/dev/null || true
+    fi
+    if [ -s /etc/machine-id ]; then
+        mkdir -p /var/lib/dbus
+        cp -f /etc/machine-id /var/lib/dbus/machine-id
+        chmod 444 /var/lib/dbus/machine-id
+        echo CLAY-MACHINEID-OK
+    else
+        echo "WARN: could not generate /etc/machine-id (dbus-uuidgen missing?)"
+    fi
+fi
+
+hostname "$(cat /etc/hostname 2>/dev/null || echo clay)"
+
+ip link set lo up
+ip link set eth0 up
+
+# DHCP (QEMU user net serves 10.0.2.0/24).
+#
+# dhcpcd, not busybox udhcpc. udhcpc was fine for what it did, and it did it, but it
+# is a busybox applet behind a symlink: one shot, no lease persistence, no pidfile, no
+# hooks, and it exits when it is done. dhcpcd is a client daemon that stays running,
+# renews, and can be told to reconfigure.
+#
+# dhcpcd does not run a lease SCRIPT; it runs HOOKS named for what just happened, in
+# /etc/dhcpcd-hooks/. The bounds are deliberate, and they are the reason this is not
+# simply `dhcpcd eth0`:
+#   -b     fork into the background, so rc.boot is not blocked by the lease
+#   -4     IPv4 only. QEMU's user net serves IPv4 only, and dhcpcd's IPv6 path can sit
+#          in accept-dad on a link with no RA: a boot that hangs for seconds and then
+#          carries a link-local address. This is a bounded environment, not a general
+#          one, so IPv4 is the honest choice and saying so is better than pretending.
+#   -t 30  seconds to wait for a lease before giving up. This is the flag that keeps a
+#          dead NIC from hanging the boot, which is what the old `-t 5 -T 1` on udhcpc
+#          was for -- and it is a TIMEOUT IN SECONDS, not a retry count. dhcpcd's own
+#          default is 30, so this states the bound rather than changing it.
+#
+# NOT -T. The first attempt passed `-T 2`, and `dhcpcd --help` says:
+#     [-t, --timeout seconds]        <- a bound
+#     ...and -T appears only inside the boolean cluster [-146ABbDdEGgHJKLMNPpqTV],
+#     where it means "test the interface by sending a maximum-size discover".
+# So `-T` consumes no argument, the `2` after it became a POSITIONAL argument, and
+# dhcpcd tried to configure an interface literally named "2". The result was
+#     invalid vendor format: eth0
+# and no lease, ever. An option that silently reinterprets the next argument as an
+# interface name is worth writing down, because the error message points nowhere near
+# the cause.
+# -b RETURNS IMMEDIATELY, and that is the second trap on this line. The old client was
+# `udhcpc -q`, where -q means "quit after obtaining a lease", so it blocked until it had
+# an address and the check below could rely on one already being there. `-b` is
+# "background": dhcpcd forks and this script carries on immediately, so a straight
+# `ip -4 addr show eth0` at this point races the lease and loses. The result was
+# eth0 with no address and no route, while dhcpcd went on to get a lease a second later.
+#
+# So: wait for the lease, bounded, rather than assuming one. 30s is generous for a
+# server on the local segment and still bounded, so a dead NIC cannot hang the boot --
+# which was the whole point of the retry and backoff flags above.
+# setsid, and it is load-bearing. -b forks but does NOT create a new session, so
+# dhcpcd stayed in rc.boot's process group with the console as its controlling
+# terminal. rc.boot ends with `exit 0`, that session's leader goes away, and the
+# terminal hangup reached dhcpcd as SIGHUP. dhcpcd shut down, and a DHCP client
+# releasing on exit takes its address and route with it.
+#
+# The symptom was thoroughly misleading, because the lease had clearly been obtained:
+#     /etc/resolv.conf:  nameserver 10.0.2.3     <- written from the lease
+#     ip -4 addr show eth0:                        <- nothing
+# so the hook had run, the lease had been accepted, and the interface was still
+# unconfigured. A missing address with a lease-derived resolv.conf is a daemon that
+# ran and then died, not a DHCP failure.
+#
+# setsid puts dhcpcd in its own session with no controlling terminal, so nothing later
+# in the boot can hang it up. chronyd does not need this: it double-forks to daemonise,
+# which is why CLAY-CHRONY-OK survives while dhcpcd did not.
+setsid dhcpcd -b -4 -t 30 eth0 >/dev/null 2>&1 || true
+i=0
+while [ $i -lt 30 ]; do
+    ip -4 addr show eth0 2>/dev/null | grep -q 'inet ' && break
+    i=$((i + 1))
+    sleep 1
+done
+
+# Time. chronyd synchronises against the NTP servers listed in /etc/chrony.conf and
+# then SETS the system clock, which matters now that CLAY has a TLS stack: a clock that
+# is whatever the RTC happened to say makes certificate validity checks meaningless.
+# The RTC read is left to chrony itself via the `rtcsync` directive, so there is no
+# second mechanism here competing with it.
+#
+# NO FLAG, and the flags are the trap here. From chronyd -h:
+#     -q  Set clock and exit
+#     -n  Don't run as daemon
+#     -d  Don't run as daemon and log to stderr
+# `-q` reads like "quiet", "quick" or "daemonise" and is none of them: it makes chronyd
+# do ONE synchronisation attempt and exit, and it BLOCKS until that attempt finishes.
+# On a network that cannot reach any NTP server it waits out its whole retry schedule --
+# and because this is rc.boot, nothing after it ever runs. The symptom was not a chrony
+# failure at all:
+#     CLAY-CHRONY-START          <- the last boot marker, and then nothing
+#     clay-session-run: CLAY-SESSION-NOT-READY after 11s
+#     clay-session-run: session exited with status 1
+# The NETWORK check below it never printed and the session was never launched, which
+# reads as a broken compositor and is really a blocking daemon in the boot script.
+# Plain `chronyd` daemonises and returns, which is what an rc script wants.
+chronyd >/dev/null 2>&1 || true
+# Bounded wait for the control socket, because "chronyd started" is a claim worth
+# checking rather than assuming. CLAY-CHRONY-OK or CLAY-CHRONY-FAIL, 60s ceiling.
+i=0
+while [ $i -lt 60 ]; do
+    chronyc tracking >/dev/null 2>&1 && break
+    i=$((i + 1))
+    sleep 1
+done
+if [ "$i" -ge 60 ]; then
+    echo CLAY-CHRONY-FAIL
+else
+    echo CLAY-CHRONY-OK
+fi
+
+if ip -4 addr show eth0 | grep -q 'inet '; then
+    ip -4 addr show eth0 | grep 'inet '
+    echo CLAY-NET-OK
+else
+    echo CLAY-NET-FAIL
+fi
+
+# --- system D-Bus bus (Phase 14) ----------------------------------------------
+# Started here, before the console login, so that anything later in the session
+# finds a bus already present. clay-busd creates the socket and hands it to
+# dbus-broker-launch using systemd's LISTEN_FDS convention; the launcher is what
+# parses /usr/share/dbus-1/system.conf and turns it into a broker policy.
+#
+# Not fatal on failure: a machine with no bus is degraded, not unbootable, and
+# this script's own console output is how a failure gets reported.
+if [ -x /usr/bin/clay-busd ] && [ -s /etc/machine-id ]; then
+    mkdir -p /run/dbus
+    /usr/bin/clay-busd --scope=system \
+        --address=unix:path=/run/dbus/system_bus_socket \
+        --config=/usr/share/dbus-1/system.conf >/dev/null 2>&1 &
+    # Wait for the socket instead of sleeping blindly: the bus is usable the
+    # moment the launcher has bound it.
+    i=0
+    while [ "$i" -lt 50 ]; do
+        [ -S /run/dbus/system_bus_socket ] && break
+        i=$((i + 1))
+        sleep 1
+    done
+    if [ -S /run/dbus/system_bus_socket ]; then
+        if DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket \
+            dbus-send --system --print-reply --reply-timeout=3000 \
+                --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+                org.freedesktop.DBus.GetId >/dev/null 2>&1
+        then
+            echo CLAY-SYSTEM-BUS-OK
+        else
+            echo "WARN: system bus socket exists but is not answering"
+        fi
+    else
+        echo "WARN: system bus did not create its socket"
+    fi
+else
+    echo "NOTE: clay-busd or /etc/machine-id missing -- no system bus"
+fi
+
+# Phase 6: as clay-init's CHILD, just return — PID 1 spawns the console
+# shell. Legacy path (exec'd directly as PID 1): hand straight to the shell.
+if [ "$$" -eq 1 ]; then exec /bin/sh; fi
+exit 0

@@ -1,0 +1,19 @@
+# CLAY system profile
+export PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+export PS1='\u@\h:\w\$ '
+# UTF-8 locale. mkunion.sh compiles en_US.UTF-8 and C.UTF-8 into glibc's
+# LOCALEDIR, which for CLAY is $libdir/locale = /usr/lib64/locale (merged-usr,
+# libdir=/usr/lib64 -- NOT the conventional /usr/lib/locale). Without it
+# setlocale() can only return the built-in "C" locale, and a graphical session
+# needs a real UTF-8 one (foot refuses to start under "C": "'C' is not a UTF-8
+# locale, and failed to find a fallback"). Fall back to C.UTF-8 if en_US is
+# somehow absent, so the session still has UTF-8 semantics rather than silently
+# degrading to ASCII. Both live in the same locale-archive, so testing for the
+# uncompiled archive is not enough -- probe for the loader's own view instead.
+if locale -a 2>/dev/null | grep -qx "en_US.utf8"; then
+    export LANG=en_US.UTF-8
+else
+    export LANG=C.UTF-8
+fi
+export LC_ALL=$LANG
+umask 022

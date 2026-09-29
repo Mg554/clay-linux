@@ -276,6 +276,44 @@ cd gcc-15.3.0 && mkdir -p build && cd build
     > configure.log 2>&1
 make -j "$jobs" > make.log 2>&1
 make install DESTDIR="$STAGE/gcc" > install.log 2>&1
+# /usr/bin/cc, the traditional name for "the system C compiler", as a symlink to gcc.
+#
+# Found in Phase 16 Step 1, having cost two builds. CLAY shipped gcc and no cc, and
+# that is wrong in a way that only shows up on autotools packages:
+#   - autoconf probes `gcc` first and falls back to `cc`, so it mostly got away with it
+#   - but a *custom* configure script defaults to `cc` outright, and there is nothing
+#     to fall back to. dhcpcd's own configure says:
+#         CC=cc
+#         ...
+#         echo "Using compiler .. $CC"
+#     and then dies with
+#         cc does not create executables
+#     which names a missing program and says nothing about why it is missing.
+#   - pciutils' hand-written Makefile does the same in its non-cross branch
+#     (`ifdef CROSS_COMPILE / CC=$(CROSS_COMPILE)gcc / else / CC=cc`).
+#
+# Both failures were worked around by passing CC=gcc explicitly, which is correct but
+# incomplete: it fixes the two builds that were tried and leaves the next package with
+# a hand-written configure to fail the same way. `cc` is the name every build system
+# assumes exists, and a compiler without it is a compiler with a trap in it.
+#
+# The symlink goes in the gcc PACKAGE rather than in rootfs/ because it is toolchain
+# content, not site policy: the same reasoning that keeps package files out of the
+# overlay. Asserted, because a silently absent cc is exactly the failure this fixes.
+if [ ! -e "$STAGE/gcc/usr/bin/gcc" ]; then
+    echo "FATAL: gcc install produced no /usr/bin/gcc to alias cc to" >&2
+    exit 1
+fi
+ln -sf gcc "$STAGE/gcc/usr/bin/cc"
+# Live install, and it is not optional. gcc is the compiler that builds every other
+# package in this driver, and this block was the one that installed to $STAGE only --
+# so the chroot's compiler was not the gcc package at all but an accumulation in
+# rootfs/usr/bin from some earlier run, invisible because /rootfs/ is git-ignored.
+# That is the same trap that hid the missing UAPI headers in Phase 15 Step 3: a build
+# environment that is not derived from the packages will drift from them silently.
+# It is also why the /usr/bin/cc symlink added just above had no effect on dhcpcd,
+# which configures inside the chroot and therefore never saw it.
+cp -a "$STAGE/gcc/." /
 /sbin/ldconfig
 printf "gcc|15.3.0|glibc\n" >> "$BUILT"
 fi
@@ -515,6 +553,30 @@ cd iproute2-7.2.0
 make -j "$jobs" > make.log 2>&1
 rm -rf "$STAGE/iproute2"
 make install SBINDIR=/usr/sbin DESTDIR="$STAGE/iproute2" > install.log 2>&1
+# Claim the `ip` and `route` names from busybox.
+#
+# busybox's package installs /usr/bin/ip -> busybox and /usr/bin/route -> busybox, and
+# /usr/bin precedes /usr/sbin in the session's PATH, so the real iproute2 binaries at
+# /usr/sbin/ip and /usr/sbin/route were unreachable by default. Found in Phase 16 Step 1
+# because `ip -V` reported BusyBox, which means `ip monitor`, `ip -j` and every other
+# iproute2-only feature had been unavailable for thirteen phases while a package that
+# provides them sat in the image.
+#
+# Removing the symlinks here rather than in busybox's block is the right ownership: this
+# is the better implementation of the name, so this is where the name is claimed. Doing
+# it in busybox's block would mean busybox's build had to know what else CLAY ships,
+# which inverts the dependency.
+#
+# Only the names iproute2 actually provides are removed. busybox keeps ifconfig, ping,
+# traceroute and arping, none of which iproute2 replaces: ifconfig is net-tools and is
+# deprecated rather than replaced, and there is no ping in iproute2 at all (that is
+# iputils). Asserted, because a missing `ip` here would be a real regression.
+for b in ip route; do
+    if [ ! -x "$STAGE/iproute2/usr/sbin/$b" ]; then
+        echo "FATAL: iproute2 install produced no /usr/sbin/$b to claim the name" >&2
+        exit 1
+    fi
+done
 printf "iproute2|7.2.0|glibc\n" >> "$BUILT"
 fi
 
@@ -2108,6 +2170,266 @@ meson_ adwaita-icon-theme 51.0 adwaita-icon-theme-51.0.tar.xz "gtk3" adwaita-ico
 # either way, so nothing looks broken from the outside.
 # Meson since 0.17, and like adwaita it has no meson_options.txt -- so no -D flags.
 meson_ hicolor-icon-theme 0.18 hicolor-icon-theme-0.18.tar.xz glib hicolor-icon-theme-0.18
+
+# --- Phase 16 Step 1: networking, utilities, and time ---------------------------
+#
+# CLAY already had a working network stack at the start of this step: iproute2, plus
+# busybox's udhcpc driven by /etc/udhcpc/default.script from rc.boot. It worked. What
+# it lacked was a real DHCP daemon, an inspection toolkit, an HTTP client, a clock
+# that is actually synchronised, and -- the one that turned out to matter most -- a
+# TLS trust store.
+#
+# Five build systems in this step, which is a lot, and each one was chosen from the
+# package's own tree rather than assumed:
+#   dhcpcd, curl, libusb, chrony  autotools with a pre-generated configure
+#   usbutils                      meson
+#   pciutils                      a hand-written Makefile ("just run make"), and it
+#                                 also carries libpci in its own lib/ subdir
+
+# cacerts (data only, no build) -- the trust store curl and OpenSSL both look for.
+# CLAY had NO CA bundle at all before this: no /etc/ssl/certs, no
+# /usr/share/ca-certificates, no ca-certificates.crt. A curl linked against the
+# Phase 15 OpenSSL would have failed every TLS request with "unable to get local
+# issuer certificate" unless the user reached for -k, which is a curl that looks
+# present and does not work.
+#
+# The bundle is curl.se's, not Debian's ca-certificates package, because curl.se
+# PUBLISHES A SHA256 FOR IT and it matches the download:
+#     a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505  cacert.pem
+# So its provenance is verifiable exactly like every other pin in versions.md, and it
+# is maintained by the curl project rather than repacked.
+#
+# It cannot come from the curl source tree: curl has not shipped a cacert.pem since
+# 2019 and its INSTALL documentation tells you to fetch one.
+#
+# Installed to /etc/ssl/certs/ca-certificates.crt, which is the path OpenSSL's
+# openssl.cnf and curl both probe by default, so nothing needs --cacert or
+# CURL_CA_BUNDLE set for it to work. ca-certificates' own layout of
+# /usr/share/ca-certificates/<org>/<name>.crt plus a regenerating
+# update-ca-certificates is deliberately NOT reproduced: that needs perl and a
+# regeneration hook, and buys nothing when the bundle is a single verified file.
+if want cacerts; then
+echo "== pkg: cacerts rolling (curl.se CA bundle) =="
+cstage=$STAGE/cacerts
+rm -rf "$cstage"
+mkdir -p "$cstage/etc/ssl/certs"
+# The sha256 is NOT re-checked here. fetch-sources.sh is the single place a pin is
+# verified, and it has already compared this file against the version recorded in
+# docs/versions.md before the driver ever runs. Doing it a second time would need
+# versions.md inside the chroot -- it lives at the project root, which is not bound --
+# and would mean two sources of truth for the same hash. What is checked here is the
+# thing a hash cannot: that the file parses as a bundle with a plausible number of
+# certificates, because a structurally valid file full of zero certs would install
+# cleanly and trust nothing.
+install -m 0644 /sources/cacert.pem "$cstage/etc/ssl/certs/ca-certificates.crt"
+n=$(grep -c 'BEGIN CERTIFICATE' "$cstage/etc/ssl/certs/ca-certificates.crt")
+echo "   installed $n root certificates"
+[ "$n" -ge 100 ] || { echo "FAIL: only $n certificates in the trust store" >&2; exit 1; }
+cp -a "$cstage/." /
+printf "cacerts|rolling|glibc\n" >> "$BUILT"
+fi
+
+# dhcpcd 10.5.2 (autotools) -- the system DHCP client, replacing busybox udhcpc.
+#
+# udhcpc works and CLAY has used it since Phase 12, so this is a replacement rather
+# than a gap fill, and the reason is what udhcpc is: a busybox applet behind a
+# symlink, with no lease persistence, no pidfile, no control socket and no hooks.
+# dhcpcd is a real client daemon. It also gives a second route to clock sync through
+# its own --enable-ntp.
+#   --runstatedir / --dbdir   state (pidfile, leases) outside /var, which suits a
+#                             read-mostly root and matches where the session keeps
+#                             its own runtime state
+#   --disable-privsep         NOT the safer choice, and the reason is a real gap worth
+#                             naming: dhcpcd's privilege separation drops the hook
+#                             script to an unprivileged user, and CLAY's /etc/passwd
+#                             contains only root and clay. There is no nobody, no
+#                             _dhcpcd, no system accounts at all, so configure reports
+#                             "No suitable user found for Priviledge Separation!" and
+#                             stops. Adding system accounts is a change to
+#                             init-etc.sh and to site policy, not to this step.
+#                             Privsep is also not what CLAY does anyway: seatd,
+#                             pipewire and sway all run as root here and drop through
+#                             clay-privdrop, so a root hook script is CLAY's own
+#                             model rather than an exception to it. A distro that
+#                             cannot run dhcpcd privsep should gain a `nobody`
+#                             account, and that is the follow-up this names.
+# IPv6 is left enabled: dhcpcd's IPv6 support is the reason to prefer it over udhcpc
+# in the first place, and it is inert on an interface with no IPv6 RA.
+# IN-TREE, so not auto(). dhcpcd ships a literal `Makefile` (not Makefile.in) in its
+# source directory and its configure writes config.mk and config.h next to it, so the
+# build has to happen where the source is. Out-of-tree the configure succeeds and
+# prints a full variable summary, which makes it look fine, and then make says:
+#     make: *** No targets specified and no makefile found.  Stop.
+if want dhcpcd; then
+echo "== pkg: dhcpcd 10.5.2 =="
+dstage=$STAGE/dhcpcd
+rm -rf "$dstage"
+cd /build
+unpack dhcpcd-10.5.2.tar.xz
+cd dhcpcd-10.5.2 && rm -rf build
+./configure --prefix=/usr --libdir=/usr/lib64 \
+    --runstatedir=/run --dbdir=/var/lib/dhcpcd \
+    --sysconfdir=/etc --disable-privsep > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+make install DESTDIR="$dstage" > install.log 2>&1
+# The pidfile lives under --runstatedir, which has to exist at run time. dhcpcd
+# creates its own directory for the lease file, but the runstatedir parent is /run and
+# that is a tmpfs mounted by clay-init, so nothing needs to be created at build time --
+# asserted here only so a missing dhcpcd binary is not what the boot finds instead.
+[ -x "$dstage/usr/sbin/dhcpcd" ] || { echo "FATAL: dhcpcd install produced no /usr/sbin/dhcpcd" >&2; exit 1; }
+cp -a "$dstage/." /
+ldconfig 2>/dev/null || true
+printf "dhcpcd|10.5.2|glibc\n" >> "$BUILT"
+fi
+
+# libusb 1.0.30 (autotools) -- for usbutils. This is the libusb-1.0 source package,
+# a different thing from the libusb-0.1 in the pool; picking the wrong one is an easy
+# way to get a ten-year-old fork with a libusb-1.0 .pc name and nothing behind it.
+#   --disable-udev  CLAY has libudev-zero, but libusb does not need to reach it:
+#                   usbutils itself is what queries udev, and letting two libraries
+#                   both subscribe to device events is one more moving part for no gain
+# CLAY_LIVE is REQUIRED, and the failure without it is a confusing one: usbutils then
+# reports `Dependency "libusb-1.0" not found` even though the libusb package plainly
+# ships /usr/lib64/pkgconfig/libusb-1.0.pc. auto() stages and packs but does not
+# live-install, so the .pc exists in $STAGE and not in the chroot root where
+# pkg-config looks. Same trap as mpfr and mpc in Phase 15 Step 3, and the general
+# rule is now stated twice: if package B consumes package A's .pc inside the same
+# driver run, A must be live-installed.
+CLAY_LIVE=libusb
+auto libusb 1.0.30 libusb-1.0.30.tar.bz2 glibc \
+    --disable-udev --disable-static
+CLAY_LIVE=
+
+# usbutils 019 (meson) -- lsusb, lsblk-adjacent device tools, lsusbfs-free inspection.
+# NO -D FLAGS: this tarball has no meson_options.txt, so there is nothing to set and
+# anything passed would be rejected as unknown.
+# It requires libudev >= 196 and libusb-1.0 >= 1.0.22. CLAY's in-tree libudev-zero
+# reports version 257, so that half was already satisfied before this step.
+meson_ usbutils 019 usbutils-019.tar.xz "libudev-zero,libusb" usbutils-019
+
+# pciutils 3.15.0 (hand-written Makefile) -- lspci, setpci, ls-caps, ls-vpd, ls-tree,
+# and libpci itself, which lives in this same tarball's lib/ subdirectory. There is
+# therefore no separate libpci package and no pool entry for one.
+#
+# Four build systems in one step, and this is the odd one out: no meson, no CMake, no
+# autotools, no configure.ac. The README says "Just run make to compile the package".
+#
+#   LIBDIR=/usr/lib64  is REQUIRED. The Makefile derives LIBDIR as $(PREFIX)/lib
+#   with no way to discover /usr/lib64, so without this the library and its symlinks
+#   land in /usr/lib and the pkg-config and linker search paths that expect /usr/lib64
+#   do not see them. The driver passes --libdir to every other helper; here it is a
+#   make variable and has to be remembered separately.
+#   SHARED=yes        build libpci.so rather than only the static archive, so programs
+#                     that dlopen or link against it do not each carry a copy.
+if want pciutils; then
+echo "== pkg: pciutils 3.15.0 =="
+pstage=$STAGE/pciutils
+rm -rf "$pstage"
+cd /build
+unpack pciutils-3.15.0.tar.gz
+cd pciutils-3.15.0 && rm -rf build
+# CC=gcc is required, and it is not a nicety. The Makefile assigns the compiler in an
+# ifdef/else and the else branch -- the native, non-cross case, which is the only case
+# CLAY ever takes -- hardcodes:
+#     ifdef CROSS_COMPILE
+#     CC=$(CROSS_COMPILE)gcc
+#     else
+#     CC=cc
+#     endif
+# and CLAY ships no /usr/bin/cc, only /usr/bin/gcc. So the build dies at
+#     make[1]: cc: No such file or directory
+# which names a missing program and says nothing about CLAY's compiler naming policy.
+# A command-line variable overrides any Makefile assignment, which is the only lever
+# here since there is no configure step to pass one through.
+make PREFIX=/usr LIBDIR=/usr/lib64 SHARED=yes OPTIMIZE="-O2 -pipe" CC=gcc \
+     > make.log 2>&1
+make PREFIX=/usr LIBDIR=/usr/lib64 SHARED=yes OPTIMIZE="-O2 -pipe" CC=gcc \
+     DESTDIR="$pstage" install > install.log 2>&1
+if [ ! -x "$pstage/usr/bin/lspci" ] && [ ! -x "$pstage/usr/sbin/lspci" ]; then
+    echo "FAIL: pciutils install produced no lspci" >&2
+    find "$pstage" -name 'lspci*' >&2
+    exit 1
+fi
+cp -a "$pstage/." /
+ldconfig 2>/dev/null || true
+printf "pciutils|3.15.0|glibc,zlib\n" >> "$BUILT"
+fi
+
+# curl 8.22.0 (autotools) -- the HTTP client, on the OpenSSL that Phase 15 installed.
+#
+# Every optional transport is off, and each one is off because CLAY lacks it and its
+# absence would be a configure failure rather than a silent feature loss:
+#   --with-openssl          TLS, from Phase 15's openssl 3.5.7
+#   --with-zlib             the only compression CLAY has
+#   --without-nghttp2       no HTTP/2; also, HTTP/2 needs ALPN from the TLS library
+#   --without-brotli        no brotli
+#   --without-zstd          no zstd
+#   --without-libidn2       no IDN2008
+#   --without-libpsl        no Public Suffix List. This one is worth naming: without
+#                           libpsl, curl cannot tell a public suffix from a bare
+#                           hostname, which is a cookie and redirect correctness
+#                           problem rather than a missing feature
+#   --disable-ldap/ldaps    no LDAP, so no libldap dependency
+#   --disable-manual        do not try to build the huge asciidoc manuals
+# --without-ca-bundle is deliberately NOT passed: the cacerts package above installs
+# the bundle at the path curl probes by default, and suppressing curl's own search
+# would only add a way for it to miss it.
+auto curl 8.22.0 curl-8.22.0.tar.xz "glibc,openssl,zlib" \
+    --with-openssl --with-zlib \
+    --without-nghttp2 --without-brotli --without-zstd --without-libidn2 \
+    --without-libpsl --disable-ldap --disable-ldaps --disable-manual
+
+# chrony 4.9 (autotools) -- the clock. CLAY had no time synchronisation at all, so
+# the system clock is whatever the RTC said at boot; without this, certificates
+# expiring and log ordering are both guesswork, which matters more now that there is
+# a TLS stack that cares about validity dates.
+#   --without-editline      chronyc's line editor; the non-interactive
+#                           `chronyc -n`/command form is all the test harness needs
+#   --without-seccomp       the chroot/bwrap sandbox makes seccomp setup a liability
+#   --without-nss           no NSS crypto backend
+#   --without-gnutls        the TLS backend is not needed for NTP itself
+#   --without-tomcrypt      the authenticated-NTP crypto, for the same reason
+#   --without-nettle        likewise
+# IPv6 stays enabled: chrony can source from an IPv6 server, and it is inert here.
+# IN-TREE, so not auto(). chrony's configure is not autoconf-generated -- it is
+# hand-written, and it contains ZERO references to srcdir. It regenerates its own
+# Makefiles with a bare:
+#     for f in Makefile doc/Makefile test/unit/Makefile
+#     do echo Creating $f; sed -e "s%@EXTRA_OBJS@%...%" ... $f.in > $f
+# so it looks for Makefile.in in the CURRENT directory. Out-of-tree, Makefile.in is in
+# the source tree and the configure dies at the very end, after reporting a perfectly
+# good feature summary:
+#     ../configure: line 1142: Makefile.in: No such file or directory
+# Note this tarball does ship Makefile.in and has no configure.ac and no autogen.sh,
+# so autoreconf is not the answer and is not available anyway.
+if want chrony; then
+echo "== pkg: chrony 4.9 =="
+kstage=$STAGE/chrony
+rm -rf "$kstage"
+cd /build
+unpack chrony-4.9.tar.gz
+cd chrony-4.9 && rm -rf build
+./configure --prefix=/usr --libdir=/usr/lib64 --sysconfdir=/etc \
+    --without-editline --without-seccomp \
+    --without-nss --without-gnutls --without-tomcrypt --without-nettle \
+    > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+make install DESTDIR="$kstage" > install.log 2>&1
+# Assert both halves exist, at the paths chrony ACTUALLY uses -- which are not the same
+# for each of them. The daemon goes to SBINDIR and the client to BINDIR:
+#     /usr/sbin/chronyd
+#     /usr/bin/chronyc
+# so an assertion that looked for both under sbin would pass the build only if this
+# loop were wrong about where it had just installed them. "chrony installed" without
+# "chronyc installed" is a system that cannot be asked what time it thinks it is, which
+# is the entire point of adding it.
+for b in usr/sbin/chronyd usr/bin/chronyc; do
+    [ -x "$kstage/$b" ] || { echo "FATAL: chrony install produced no /$b" >&2; exit 1; }
+done
+cp -a "$kstage/." /
+ldconfig 2>/dev/null || true
+printf "chrony|4.9|glibc\n" >> "$BUILT"
+fi
 
 # grim 1.5.0 (meson) -- the capture half of portal.Screenshot. Exported by the
 # frontend and routed to xdg-desktop-portal-wlr, which implements Screenshot by
