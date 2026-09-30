@@ -31,6 +31,21 @@ mount -t devtmpfs devtmpfs /dev  2>/dev/null || true
 # so there is exactly one devpts superblock and asking for another detaches
 # ptmx from the one that is actually mounted.
 mkdir -p /dev/pts /dev/shm
+# An existing /dev/pts is UNMOUNTED first, because `mount -t devpts` on an
+# already-mounted directory is a silent no-op and `|| true` hides it.
+#
+# The kernel mounts devpts itself, with the defaults:
+#     devpts /dev/pts devpts rw,seclabel,nosuid,noexec,relatime,mode=620,ptmxmode=666
+# Note mode=620. So by the time this line runs there is already a devpts
+# superblock whose `mode=` is 620, a second mount of the same type over it changes
+# nothing, and the mode option on the next line is simply discarded. Which is
+# exactly what was observed: /proc/mounts on a real boot carried gid=5 and
+# ptmxmode=666 -- both from this line -- alongside mode=620, which is not.
+#
+# A lazy detach is enough and is the safe form: nothing is holding /dev/pts yet at
+# this point, so the unmount succeeds outright, and if something does hold it the
+# tree is detached anyway rather than blocking the boot.
+umount -l /dev/pts 2>/dev/null || true
 mount -t devpts devpts /dev/pts -o gid=5,mode=0666,ptmxmode=0666 2>/dev/null || true
 #
 # mode=0666, not mode=0620, and the reason is that a chmod is not sufficient on its own.

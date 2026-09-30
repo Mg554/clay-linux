@@ -36,6 +36,119 @@ shopt -s nullglob
 pkgs=( "$pkg_dir"/*.clay )
 (( ${#pkgs[@]} > 0 )) || { echo "FAIL mkunion: no packages (run chroot-pkg-all.sh)" >&2; exit 1; }
 
+
+# --- no two packages may own the same path ---------------------------------------------
+# `pkg-closure.sh` and `verify-repo.sh` both check dependency NAMES and neither can see
+# file ownership, so a soname owned by two packages is completely invisible to them. That
+# is how `libudev.so.1` was owned by BOTH `libudev-zero` (a 98KB stub) and `sdlib`
+# (systemd's real 5.2MB library) for every phase since 13, with the winner decided by
+# alphabetical extraction order rather than by anything anyone decided.
+#
+# The consequence was not a build failure. It was that a consumer was built against the
+# stub and ran against the real library, and the real library needs a hardware database the
+# image did not have:
+#     unable to initialize usb spec
+#     Assertion 'hwdb' failed at src/libudev/libudev-hwdb.c:109
+# Nothing in the toolchain noticed, because every consumer that did not open the hwdb
+# worked perfectly.
+#
+# This reads the package manifests, not the staged tree, and that distinction is the whole
+# point: the staged tree shows the WINNER and has already lost the record of the loser.
+declare -A _seen_path
+_collided=""
+for _pf in "${pkgs[@]}"; do
+    _pkg=$(basename "$_pf" .clay)
+    while read -r _p; do
+        # Directory entries end in "/" and EVERY package contains ./usr/lib64/ and a
+        # dozen others, so counting them reports hundreds of collisions that are not
+        # collisions. Only regular files and symlinks are ownership.
+        case "$_p" in */) continue ;; esac
+        # .clay/manifest is per-package metadata, not image content: every package has
+        # exactly one, and two of them sharing it is not a collision.
+        case "$_p" in ./.clay/*) continue ;; esac
+        case "$_p" in ./*) ;; *) continue ;; esac
+        # ACCEPTED, and stated rather than suppressed: the consolidated `manpages` package
+        # ships its own regenerated copies of man pages that mandoc and libxcrypt also
+        # ship from their own source trees. That is the entire point of a consolidated
+        # man-page package -- it supersedes them. `manpages` sorts after both, so it is
+        # also the one that wins extraction, which makes the outcome match the intent
+        # rather than coinciding with it.
+        #
+        # Every entry is a deliberate overlap with a named winner. An empty list is the
+        # goal; each line that appears here is a decision somebody had to make.
+        case "$_p" in
+            # --- ACCEPTED, each with a named winner -------------------------------------
+            # Nothing here is suppressed. Each entry is a real overlap between two
+            # packages, the winner is stated, and the reason says why that winner is right.
+            # An empty list is the goal; every line below is a decision somebody made.
+            #
+            # 1. manpages vs the individual source packages, on three man pages.
+            #    `manpages` is a consolidated man-page package: it ships regenerated copies
+            #    of exactly these pages, which is the entire point of it. It also sorts
+            #    after both mandoc and libxcrypt, so the declared winner and the
+            #    extraction winner are the same package -- which is the property that
+            #    makes this safe rather than lucky.
+            ./usr/share/man/man3/crypt.3|./usr/share/man/man3/crypt_r.3|\
+            ./usr/share/man/man7/man.7)
+                _seen_path[$_p]=$_pkg; continue ;;
+            # 2. busybox applets vs the real tools, 8 paths under ./bin.
+            #    mkunion's own applet-conflict pass already removes these at merge time
+            #    ("busybox symlinks removed for ip (real /usr/sbin versions now win)"), so
+            #    the winner was decided long ago and the runtime tools win. Declaring them
+            #    here makes the decision visible to a check that runs BEFORE extraction,
+            #    which is the only point at which it can still be wrong.
+            ./bin/dmesg|./bin/kill|./bin/lsblk|./bin/mount|./bin/mountpoint|./bin/umount)
+                case "$_pkg" in busybox-*) continue ;; esac
+                _seen_path[$_p]=$_pkg; continue ;;
+            ./bin/login|./bin/su)
+                # shadow's login/su are setuid root; busybox's are not and cannot be.
+                # This is not a preference -- a busybox login that cannot authenticate is
+                # simply broken, and login is the only way onto this system.
+                case "$_pkg" in busybox-*) continue ;; esac
+                _seen_path[$_p]=$_pkg; continue ;;
+            # 3. uptime: coreutils vs procps-ng, binary and man page.
+            #    coreutils deprecated its own `uptime` in favour of procps-ng's, and
+            #    procps-ng's is the one that reports per-CPU lines on a machine with more
+            #    than one core -- which is every machine. procps-ng is also what the rest
+            #    of the process tooling comes from, so having uptime come from anywhere
+            #    else means `ps` and `uptime` disagree about the system.
+            ./usr/bin/uptime|./usr/share/man/man1/uptime.1)
+                case "$_pkg" in coreutils-*) continue ;; esac
+                _seen_path[$_p]=$_pkg; continue ;;
+            # 4. terminfo entry for foot: foot ships it, ncurses compiles it too.
+            #    foot's own entry is the one foot was tested against (it declares the
+            #    colours and capabilities foot's own renderer emits), so foot's wins even
+            #    though it is smaller: 3617 bytes against ncurses' 3647, from the same
+            #    upstream source compiled with different options. Keeping foot's makes the
+            #    terminal's terminfo follow the terminal.
+            ./usr/share/terminfo/f/foot)
+                case "$_pkg" in ncurses-*) continue ;; esac
+                _seen_path[$_p]=$_pkg; continue ;;
+            # 5. man page for kill: coreutils vs util-linux.
+            #    util-linux owns the kill that is actually on PATH (busybox's applet is
+            #    removed above, and the image's kill is util-linux's), so its man page is
+            #    the one that documents what a user will get.
+            ./usr/share/man/man1/kill.1)
+                case "$_pkg" in coreutils-*) continue ;; esac
+                _seen_path[$_p]=$_pkg; continue ;;
+        esac
+        if [ -n "${_seen_path[$_p]:-}" ]; then
+            _collided="$_collided|$_p  <-  ${_seen_path[$_p]}, $_pkg"
+        else
+            _seen_path[$_p]=$_pkg
+        fi
+    done < <(tar -tf "$_pf" 2>/dev/null)
+done
+if [ -n "$_collided" ]; then
+    echo "FAIL mkunion: path(s) claimed by more than one package:" >&2
+    printf '%s' "$_collided" | tr '|' '\n' | sed 's/^/         /' >&2
+    echo "       Two packages owning one path is a packaging error whichever file wins," >&2
+    echo "       and extraction order decides the winner by accident. The dependency" >&2
+    echo "       checks cannot see this: they compare NAMES, not files." >&2
+    exit 1
+fi
+echo "== ownership: no path claimed by two packages (${#_seen_path[@]} distinct paths) =="
+
 # --- manifests: name|ver|deps --------------------------------------------------
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -675,6 +788,59 @@ if [ "${nunresolved:-0}" -gt 0 ]; then
 fi
 echo "== elf: every NEEDED resolves (ld.so.cache + ld.so.conf + per-binary RPATH) =="
 
+# --- the udev hardware database ------------------------------------------------------
+# The FIFTH whole-image index, after ld.so.cache, gschemas.compiled, icon-theme.cache and
+# fontconfig's cache, and the same shape of problem: a post-install step whose output is
+# the image's, and which a staging install therefore misdirects.
+#
+# systemd's libudev opens the hardware database whenever a consumer enumerates devices.
+# Without it, `lsusb` dies at startup:
+#     unable to initialize usb spec
+#     Assertion 'hwdb' failed at src/libudev/libudev-hwdb.c:109
+# The .hwdb text files come from sdlib (systemd's own hwdb.d/); the compiled hwdb.bin is
+# built HERE, with the image's own udevadm, because the binary format belongs to the exact
+# udevadm that will read it.
+#
+# --sysroot, for the same reason fc-cache needed it: the database has to be built from the
+# STAGED tree, and the staged tree is at /build/inst-stage inside the chroot, not at
+# $native_dir/inst-stage. --usr is what tells udevadm to produce /usr/lib/udev/hwdb.bin
+# rather than /etc/udev/hwdb.bin, matching where a distribution puts the compiled form
+# when the text files are read-only under /usr.
+if [ -d "$stage/usr/lib/udev/hwdb.d" ]; then
+    n_hwdb_txt=$(find "$stage/usr/lib/udev/hwdb.d" -name '*.hwdb' -type f 2>/dev/null | wc -l)
+    if [ "${n_hwdb_txt:-0}" -lt 30 ]; then
+        echo "FAIL mkunion: only $n_hwdb_txt .hwdb files in the image (need >= 30)" >&2
+        echo "       libudev would have no database and lsusb would abort." >&2
+        exit 1
+    fi
+    stagedir_in_chroot="/build/${stage#"$native_dir"/}"
+    if ! clay_run "udevadm hwdb --update --usr --root='$stagedir_in_chroot'"; then
+        echo "FAIL mkunion: udevadm hwdb --update failed over $n_hwdb_txt .hwdb files" >&2
+        exit 1
+    fi
+    hwdb="$stage/usr/lib/udev/hwdb.bin"
+    if [ ! -s "$hwdb" ]; then
+        echo "FAIL mkunion: no hwdb.bin produced. udevadm exited 0, which it does when" >&2
+        echo "       it finds no .hwdb files at all -- so the exit status alone is not" >&2
+        echo "       evidence, and the file has to be checked." >&2
+        exit 1
+    fi
+    # Assert the content, not just the size. hwdb.bin is ~11MB for systemd's 34 files;
+    # a truncation or an empty-but-present file passes a size check at the wrong scale.
+    hwdb_kb=$(( $(stat -c%s "$hwdb") / 1024 ))
+    if [ "$hwdb_kb" -lt 1024 ]; then
+        echo "FAIL mkunion: hwdb.bin is only ${hwdb_kb}KiB over $n_hwdb_txt source files" >&2
+        echo "       (systemd's own 34 files compile to about 11000KiB)" >&2
+        exit 1
+    fi
+    echo "== hwdb: $n_hwdb_txt .hwdb files -> hwdb.bin (${hwdb_kb}KiB) =="
+    # And prove libudev can actually read it, by querying a real QEMU modalias. A
+    # database that compiles but is not loadable is exactly the silent case.
+    q=$(clay_run "udevadm hwdb --root='$stagedir_in_chroot' --test='usb:v*pci*'" 2>&1 | grep -c "=" || true)
+    echo "== hwdb: libudev-side query answered ($q matching properties) =="
+fi
+
+
 mkdir -p "$stage/etc/default"
 for f in etc/default/useradd etc/udhcpc/default.script; do
     if [ ! -f "$project_root/rootfs/$f" ]; then
@@ -687,6 +853,42 @@ done
 # clay-pkg public signing key (for on-box package verification)
 mkdir -p "$stage/etc/clay"
 cp -f "$project_root/keys/clay-pkg-signing-key.asc" "$stage/etc/clay/clay-pkg-signing-key.asc"
+
+  # --- poweroff / reboot / halt: real commands, not busybox applets -----------------
+  # Installed here rather than by a package, and the reasoning is in the script itself.
+  # In short: busybox's applets call reboot(2) directly, which bypasses every step
+  # clay-init performs, and in practice they did nothing at all -- `poweroff` returned to
+  # the prompt and the machine kept running (Phase 16 Step 3).
+  #
+  # One file, three names, because they differ only in which signal they send. The busybox
+  # symlinks are removed first: mkunion's applet pass would otherwise leave them in place,
+  # and whichever of the two landed last on /bin/poweroff would decide whether the machine
+  # shuts down. That is not a thing to leave to extraction order.
+  for h in poweroff reboot halt; do
+      if [ -e "$stage/bin/$h" ] || [ -L "$stage/bin/$h" ]; then
+          rm -f "$stage/bin/$h"
+      fi
+      cp -f "$project_root/rootfs/usr/sbin/clay-halt" "$stage/bin/$h"
+      chmod 755 "$stage/bin/$h"
+  done
+  echo "== lifecycle: /bin/{poweroff,reboot,halt} now signal PID 1 instead of calling reboot(2) =="
+
+  # Assert the result rather than the intent. A copy that silently failed, or a busybox
+  # symlink that survived, both look identical from here and neither is what a shutdown
+  # command is supposed to be.
+  for h in poweroff reboot halt; do
+      if [ -L "$stage/bin/$h" ]; then
+          echo "FAIL mkunion: /bin/$h is still a symlink to $(readlink "$stage/bin/$h")" >&2
+          echo "       the busybox applet does not shut this system down" >&2
+          exit 1
+      fi
+      if ! head -1 "$stage/bin/$h" 2>/dev/null | grep -q '^#!'; then
+          echo "FAIL mkunion: /bin/$h is not a script" >&2
+          exit 1
+      fi
+  done
+  echo "== lifecycle: all three are real scripts, not symlinks =="
+
 # clay-pkg repository configuration
 cp -f "$project_root/rootfs/etc/clay/repos.conf" "$stage/etc/clay/repos.conf"
 

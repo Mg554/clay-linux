@@ -98,9 +98,17 @@ ensure_pty() {
         sleep 0.1
     done
     _mode=$(stat -c '%a' /dev/pts/ptmx 2>/dev/null || echo absent)
+    # Also report what the SUPERBLOCK was told, because the two can disagree: the mount
+    # options are what create a re-made node, and a chmod only fixes the node that exists.
+    # Reading both is the difference between "it is 666" and "it will be 666 again".
+    # Extract just the option, not the whole mount line: the previous sed did not match
+    # this mount's option order and fell through to the default action, printing the entire
+    # /proc/mounts entry into a boot message.
+    _opt=$(grep ' /dev/pts ' /proc/mounts 2>/dev/null \
+           | tr ',' '\n' | grep '^mode=' | head -1)
     case "$_mode" in
         666*)
-            say "PTY ready at $_lbl (/dev/pts/ptmx 0666, /dev/ptmx -> $(readlink /dev/ptmx 2>/dev/null))"
+            say "PTY ready at $_lbl (/dev/pts/ptmx 0666, superblock ${_opt:-mode=unknown}, /dev/ptmx -> $(readlink /dev/ptmx 2>/dev/null))"
             ;;
         *)
             say "WARNING: /dev/pts/ptmx is $_mode at $_lbl after $_try tries -- no terminal"

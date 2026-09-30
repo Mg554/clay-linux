@@ -546,6 +546,52 @@ check accounts for them rather than suppressing them:
 | flex | 2.6.4 | flex-2.6.4.tar.gz | e87aae032bf07c26f85ac0ed3250998c37621d95f8bd748b31f15b33c45ee995 | http://deb.debian.org/debian/pool/main/f/flex/flex_2.6.4.orig.tar.gz |
 | bison | 3.8.2 | bison-3.8.2.tar.xz | 9bba0214ccf7f1079c5d59210045227bcf619519840ebfa80cd3849cff5a5bf2 | https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz |
 
+### Phase 16 Step 3 — diagnostics, media, lifecycle, freeze
+
+**The `libudev` collision is resolved by deleting an owner, not by picking a winner.**
+`libudev-zero` (a 98KB stub) and `sdlib` (systemd's real 5.2MB `libudev`) both shipped
+`libudev.so.1`; extraction order silently overwrote the stub every time, and both
+`pkg-closure.sh` and `verify-repo.sh` compare dependency *names* and cannot see file
+ownership, so it was invisible for every phase since 13. `libudev-zero` is removed:
+`sdlib` is the sole owner, and `libinput`, `sway` and `usbutils` declare it. That fixes
+`lsusb`, which was failing not on the soname but on a hardware database that did not exist:
+
+    unable to initialize usb spec
+    Assertion 'hwdb' failed at src/libudev/libudev-hwdb.c:109
+
+`lsusb` enumerates through udev (libusb is built `--disable-udev` on purpose), and systemd's
+libudev opens the hwdb while doing it. The 34 `.hwdb` text files come from systemd's own
+`hwdb.d/`, out of the tree already unpacked for `sdlib`, and `hwdb.bin` is compiled by
+`mkunion.sh` with the image's own `udevadm hwdb --update` -- the fifth whole-image index,
+after ld.so.cache, gschemas.compiled, icon-theme.cache and fontconfig's cache.
+
+**`mkunion.sh` now fails on any path claimed by two packages**, which is the check whose
+absence let the above hide. It found a second collision one step after being introduced:
+`ncurses` and `ncursesw`, built from one tarball, claimed **3830 of the same paths** --
+the whole terminfo database, all seven programs, the man pages and the headers. The wide
+package is now pruned to the 24 files genuinely its own. Twelve further overlaps are
+declared, each with a named winner and a reason, because a check that reports collisions
+nobody intends to fix trains you to ignore it.
+
+**`poweroff`/`reboot`/`halt` did nothing.** They were busybox applets calling `reboot(2)`
+directly while `clay-init` is PID 1 and owns the orderly shutdown. `poweroff` returned to
+the prompt and the machine kept running. They are now scripts that signal PID 1 with the
+signals init handles (SIGTERM -> poweroff, SIGINT -> reboot).
+
+**And the shutdown was not clean even when it worked.** `clay-init` did `sync()` and
+`reboot(2)`; `sync()` leaves every filesystem *mounted*, so ext4 stayed dirty and the next
+boot printed `EXT4-fs (vda2): recovery complete`. It now stops the services that write,
+detaches the pseudo-filesystems in reverse mount order, and remounts `/` read-only -- the
+step that actually marks ext4 clean -- and reports whether that worked.
+
+**rc.boot's `mount -t devpts` was a silent no-op.** The kernel mounts devpts itself with
+`mode=620`; a second mount of the same type over it changes nothing, and `|| true` hid it.
+So the `mode=0666` added in Step 2 was being discarded while the chmod fixed the node that
+existed. `umount -l /dev/pts` first, and `ensure_pty` now reports the superblock's `mode=`
+beside the node's, because "it is 666" and "it will be 666 again" are different claims.
+
+See `docs/decisions/0011`.
+
 ### Phase 16 Step 2 — terminal, fonts, and the process monitor
 
 **htop 3.5.3 needs autotools, and so does a large class of packages.** Its tarball

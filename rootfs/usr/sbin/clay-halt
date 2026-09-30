@@ -1,0 +1,74 @@
+#!/bin/sh
+# Site policy for poweroff / reboot / halt. The reasoning is here because the whole thing
+# exists to replace three applets that looked right and did nothing.
+#
+# The busybox applets at /bin/poweroff, /bin/reboot and /bin/halt do NOT work in this
+# image, and the reason is not a busybox bug:
+#
+#   - busybox's poweroff/reboot/halt call reboot(2) directly. As root that succeeds --
+#     but they are not PID 1, and CLAY's PID 1 is clay-init, which is what has to do the
+#     orderly shutdown: stop the services that write, unmount, remount / read-only, and
+#     only then call reboot(2) itself.
+#   - so even a successful reboot(2) from the applet would bypass every one of those
+#     steps and leave the root filesystem dirty, which shows up as
+#         EXT4-fs (vda2): recovery complete
+#     on the next boot.
+#   - measured in Phase 16 Step 3, they did not even do that: `poweroff` returned to the
+#     prompt immediately and the machine kept running. The shell getting its prompt back
+#     is the worst part -- it looks like it worked.
+#
+# These three signal PID 1 instead, with the two signals clay-init actually handles:
+#   SIGTERM -> poweroff  (clay-init sets do_halt = 1, then reboot(RB_POWER_OFF))
+#   SIGINT  -> reboot    (clay-init sets do_halt = 2, then reboot(RB_AUTOBOOT))
+
+# $0 is the invoked name. This line is uncommented, and the first version of this script
+# had it commented out by a heredoc that joined it to the blank comment line above -- so
+# `signame` was empty, the case fell through to `*)`, and every one of the three commands
+# printed "usage:" and exited 1. A syntax check cannot see that, and a comment cannot
+# execute, so both halves of it had to be found by running the thing.
+signame=${0##*/}
+
+# An explicit first argument wins, so the script is also usable directly:
+#   /bin/poweroff halt   --   the same three actions without relying on argv[0]
+[ $# -gt 0 ] && case "$1" in
+    poweroff|halt|reboot) signame=$1 ;;
+esac
+
+case "$signame" in
+    poweroff) sig=TERM ;;
+    halt)     sig=TERM ;;
+    reboot)   sig=INT ;;
+    *)        echo "usage: poweroff | reboot | halt" >&2; exit 1 ;;
+esac
+
+# Sanity: refuse to signal a PID that is not init. Signalling the wrong process with
+# SIGTERM would kill the caller's own session, and "poweroff closed my shell" is a
+# confusing enough failure without also being a plausible one.
+init_comm=$(cat /proc/1/comm 2>/dev/null)
+case "$init_comm" in
+    init|clay-init) ;;
+    *) echo "$signame: PID 1 is '$init_comm', not init -- refusing to signal it" >&2; exit 1 ;;
+esac
+
+# `kill -s SIG` rather than `kill -TERM 1`: the name form is unambiguous about which
+# signal is meant, and `-s` is what busybox's own kill accepts.
+if ! kill -s "$sig" 1 2>/dev/null; then
+    echo "$signame: cannot signal PID 1 ($sig) -- is PID 1 really clay-init?" >&2
+    exit 1
+fi
+
+# clay-init prints "init: syncing and ...", then stops the services, unmounts, remounts /
+# read-only and calls reboot(2). Wait for the machine to go away, and say so plainly if
+# it does not -- a command that returns instantly having done nothing is the exact failure
+# mode this file exists to remove, so it must not be able to fail silently itself.
+i=0
+warned=0
+while [ "$i" -lt 30 ]; do
+    if [ "$warned" -eq 0 ] && [ "$i" -ge 10 ]; then
+        echo "$signame: still running 10s after signalling PID 1; init did not shut down" >&2
+        warned=1
+    fi
+    [ "$i" -ge 25 ] && exit 1
+    i=$((i + 1))
+    sleep 1
+done

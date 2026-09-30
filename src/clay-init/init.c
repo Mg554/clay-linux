@@ -337,6 +337,50 @@ int main(void)
             do_halt = 0;
             printf("init: syncing and %s\n", what == 2 ? "rebooting" : "powering off");
             fflush(stdout);
+            /* A clean shutdown, not just a sync().
+             *
+             * `sync()` flushes the page cache and leaves every filesystem MOUNTED, so
+             * ext4 is still marked dirty and the next boot prints:
+             *     EXT4-fs (vda2): recovery complete
+             * That message is the evidence. It was observed on a real boot in Phase 16
+             * Step 3, on a filesystem that had been synced and then rebooted, and it is
+             * what "unclean" looks like from the outside -- so a shutdown that syncs
+             * without unmounting is not a clean shutdown however carefully it syncs.
+             *
+             * The order below is the one a real init uses, and each step depends on the
+             * previous one:
+             *   1. stop the services that WRITE, or the unmount below can fail EBUSY on
+             *      a filesystem a dying daemon still has open;
+             *   2. unmount the pseudo-filesystems in reverse mount order;
+             *   3. remount / read-only, which is the step that actually marks ext4 clean;
+             *   4. sync, then reboot(2).
+             *
+             * Unmount failures are printed and ignored rather than fatal: /dev and
+             * /proc in particular can legitimately refuse if something still holds them,
+             * and a shutdown that refuses to shut down because of it is worse than one
+             * that powers off with a stale tmpfs. What matters for the clean-unmount
+             * claim is step 3, and that is reported explicitly either way. */
+            kill(-1, SIGTERM);
+            usleep(300 * 1000);
+            kill(-1, SIGKILL);
+            usleep(200 * 1000);
+
+            /* Reverse mount order: everything mounted after / comes off first. */
+            static const char *const unmounts[] = {
+                "/run/user/1000", "/dev/pts", "/run", "/dev/shm", "/boot",
+                "/sys/fs/cgroup", "/sys", "/proc", "/dev",
+            };
+            for (size_t i = 0; i < sizeof(unmounts) / sizeof(unmounts[0]); i++) {
+                if (umount2(unmounts[i], MNT_DETACH) != 0 && errno != EINVAL && errno != ENOENT)
+                    printf("init: could not detach %s: %s\n", unmounts[i], strerror(errno));
+            }
+            /* Step 3: this is the one that marks the root filesystem clean. */
+            if (mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL) == 0)
+                printf("init: root filesystem remounted read-only\n");
+            else
+                printf("init: WARNING: could not remount / read-only (%s) --"
+                       " the next boot will run ext4 recovery\n", strerror(errno));
+            fflush(stdout);
             sync();
             if (what == 2)
                 (void)reboot(RB_AUTOBOOT);

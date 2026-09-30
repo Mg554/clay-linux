@@ -513,6 +513,42 @@ of Wi-Fi requires enabling a driver in-kernel first.
 
 ---
 
+
+  ---
+  
+  ### Phase 16 Step 3: diagnostics, media, lifecycle, freeze — **PHASE 16 COMPLETE**
+  
+  ```
+  libudev collision   ->  resolved (libudev-zero removed, sdlib is sole owner)
+  udev hardware db    ->  systemd's own 34 .hwdb, compiled to hwdb.bin (11MB)
+  ownership check     ->  new gate; 12 overlaps declared with winners
+  poweroff/reboot/halt->  real scripts signalling PID 1
+  clean unmount       ->  clay-init stops writers, detaches, remounts / ro
+  bootloader          ->  GRUB 2.14, UEFI firmware boot from raw media, 6/6
+  ```
+  
+  The freeze found five defects, four of which had been decided by accident for many
+  phases: two packages owning `libudev.so.1` since Phase 13, `ncurses`/`ncursesw`
+  claiming 3830 identical paths since Step 2, three shutdown commands that did nothing at
+  all, and a `sync()`-then-`reboot` that left ext4 dirty on every boot. It also found the
+  cause of the PTY reversion that 0010 could only defend against — rc.boot's devpts mount
+  was a silent no-op, so the mode option was being discarded. All of it is in
+  `docs/decisions/0011`.
+  
+  **Final state.** `verify-repo.sh` 18/18, `pkg-closure.sh` 138 packages,
+  `fetch-sources.sh` 141 pins, `verify-signing.sh` 148/148, 7 build gates in `mkunion.sh`
+  each verified non-vacuous by breaking it on purpose. Guest suites: Step 1 27/27,
+  Step 2 34/34, Phase 15 regression 24/24. The release artefact is a GPT disk image with a
+  UEFI ESP, booted from real OVMF firmware: GRUB 2.14 → `clay-init` as PID 1 → real root on
+  `/dev/vda2` → network → login.
+  
+  **Open, and not fixed here.** `chronyd` fails to start on roughly one boot in three;
+  `rc.boot` reports it honestly as `CLAY-CHRONY-FAIL` and the suite fails 2/27 when it
+  happens, so it is visible rather than silent, but it is unfixed. A standalone ISO is not
+  what CLAY produces and is not a verification of anything -- the root is ext4 on a
+  partition, and booting one needs the initramfs to loop-mount a filesystem-in-a-file,
+  which nothing in the boot path does. `xorriso` is on the host if that is wanted next.
+
 ### Phase 17: Kernel Rebuild & Live ISO (~6 packages)
 ```
 Kernel config: CONFIG_SQUASHFS=y + CONFIG_OVERLAY_FS=y   (rebuild — blocking)

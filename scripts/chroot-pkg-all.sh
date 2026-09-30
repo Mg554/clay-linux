@@ -512,6 +512,69 @@ for l in usr/lib64/libncursesw.so.6 usr/lib64/libtinfow.so.6 usr/lib64/pkgconfig
     fi
 done
 echo "   libncursesw.so.6, libtinfow.so.6 and ncursesw.pc all present"
+
+# --- prune the wide package down to what only it should own -------------------------
+# Phase 16 Step 3. `make install` for the wide build installs EVERYTHING, so as
+# first shipped, ncursesw claimed 3830 paths that ncurses already owns: the entire
+# terminfo database (3830 files, most of them), plus tic, clear, infocmp, infotocap,
+# reset, tabs, toe, tput and the man pages. Which copy landed in the image was decided
+# by which package extracted second, which is not a decision anyone made.
+#
+# It was found by the new file-ownership check in mkunion.sh, which is the point of
+# that check: this collision was introduced in Phase 16 Step 2 and survived a full
+# step because the dependency checks compare NAMES and cannot see files.
+#
+# The two packages are built from ONE tarball, so the split has to be enforced rather
+# than assumed. What is unique to the wide build is small and enumerable: the w-
+# suffixed libraries and form/menu/panel, the wide terminfo library, the w-suffixed
+# .pc files, ncursesw.pc, and ncursesw6-config. Everything else is the same build of
+# the same source with a different library behind it, and `ncurses` is the package
+# that owns it.
+#
+# Two things the first version of this prune got wrong, both caught by the ownership
+# check still reporting 816 collisions after it:
+#   - `find -type f` skips SYMLINKS, and ncurses installs most of what it shares as
+#     symlinks -- the man pages point at the .3x sources, and tic/captoinfo/infotocap/reset
+#     point at one another. 3017 real files went and every one of the 816 survivors was a
+#     link, which is why "3017 pruned" looked like a success and was not.
+#   - usr/include/* was in the keep-list. Both builds install the same header names with
+#     different contents, so keeping them was keeping 18 more collisions. The narrow
+#     package owns the headers: the chroot compiled every consumer against those.
+#
+# Pruned by an explicit keep-list rather than by diffing against the `ncurses` package,
+# so the result does not depend on ncurses having been built in the same run -- which
+# is exactly what `CLAY_PKGS=ncursesw` does, and exactly the case in which a
+# diff-based prune would silently keep all 3830 files.
+n_pruned=0
+while IFS= read -r _f; do
+    _rel=${_f#"$wstage"/}
+    case "$_rel" in
+        usr/lib64/lib*w.so|usr/lib64/lib*w.so.*|usr/lib64/lib*w.so.*.*)  ;;
+        usr/lib64/lib*tinfow.so|usr/lib64/lib*tinfow.so.*|usr/lib64/lib*tinfow.so.*.*)  ;;
+        usr/lib64/libncurses++w.a)  ;;
+        usr/lib64/pkgconfig/*w.pc|usr/lib64/pkgconfig/ncursesw.pc)  ;;
+        usr/bin/ncursesw6-config)  ;;
+        *) rm -f "$_f"; n_pruned=$((n_pruned + 1)) ;;
+    esac
+done < <(find "$wstage" \( -type f -o -type l \) 2>/dev/null)
+echo "   pruned $n_pruned file(s) that belong to the narrow ncurses package"
+#
+# And the three things htop needs must have SURVIVED the prune. Asserting only the
+# pre-prune state would let a keep-list typo delete libncursesw and still pass.
+for l in usr/lib64/libncursesw.so.6 usr/lib64/libtinfow.so.6 usr/lib64/pkgconfig/ncursesw.pc; do
+    if [ ! -e "$wstage/$l" ]; then
+        echo "FATAL: the prune removed $l, which htop needs" >&2
+        find "$wstage" -name '*.so*' -o -name '*.pc' >&2 2>/dev/null | head -10
+        exit 1
+    fi
+done
+echo "   post-prune: libncursesw.so.6, libtinfow.so.6 and ncursesw.pc all survive"
+# And the narrow package must still be whole, or bash has no curses again.
+if [ -d "$STAGE/ncurses" ] && [ ! -e "$STAGE/ncurses/usr/lib64/libncurses.so.6" ]; then
+    echo "FATAL: the narrow ncurses package is missing libncurses.so.6" >&2
+    echo "       the image's bash records NEEDED libncurses.so.6" >&2
+    exit 1
+fi
 cp -a "$wstage/." /
 /sbin/ldconfig 2>/dev/null || true
 printf "ncursesw|6.5|glibc\n" >> "$BUILT"
@@ -997,8 +1060,28 @@ cp -a "$STAGE/libffi/." /
 ldconfig 2>/dev/null || true
 fi
 
-# libudev-zero (meson) — tiny libudev.so shim for libinput (no systemd)
-meson_ libudev-zero 1.0.5 libudev-zero-1.0.5.tar.gz glibc libudev-zero-1.0.5
+  # libudev-zero is REMOVED in Phase 16 Step 3, and this is the record of why.
+  #
+  # It was "a tiny libudev.so shim for libinput (no systemd)". By the time the sdlib
+  # block ran, systemd's real libudev also owned libudev.so.1, and the two packages
+  # extracted in name order -- libudev-zero before sdlib -- so sdlib's real library
+  # silently overwrote the shim. Two packages owning one soname is a packaging error
+  # whichever file happens to win, and it went unseen for every phase in between.
+  #
+  # Which owner to keep was settled by measurement. Everything needing libudev is:
+  #     /usr/bin/libinput  /usr/bin/lsblk  /usr/bin/sway  /usr/bin/lsusb  /usr/bin/findmnt
+  #     libinput.so.10     libpci.so.3
+  # With the real library in place, five work: the session runs (sway), input works
+  # (libinput -- which is why the Phase 15 input regression is green), lsblk and findmnt
+  # are fine. ONE fails, and not on the soname: lsusb, deeper, on the hardware database.
+  #     unable to initialize usb spec
+  #     Assertion 'hwdb' failed at src/libudev/libudev-hwdb.c:109
+  #
+  # So the shim was not solving a problem that existed -- it was a placeholder for a
+  # library that arrived later and works. Keeping it had exactly one remaining effect,
+  # the collision. sdlib is the single owner; libinput, sway and usbutils declare it.
+  # libudev-zero is gone: libinput and usbutils now declare sdlib, and mkunion.sh
+  # refuses to build an image in which two packages own one soname.
 
 # libevdev (autotools) — needed by libinput
 auto libevdev 1.13.7 libevdev-1.13.7.tar.xz glibc
@@ -1123,8 +1206,8 @@ meson_ pixman 0.46.4 pixman-0.46.4.tar.xz glibc pixman-0.46.4 \
 meson_ libxkbcommon 1.13.2 libxkbcommon-1.13.2.tar.gz glibc libxkbcommon-xkbcommon-1.13.2 \
     -Denable-x11=false -Denable-xkbregistry=false -Denable-tools=false -Denable-docs=false
 
-# libinput (meson) — needs libevdev + libudev-zero; disable libwacom/mtdev/tests
-meson_ libinput 1.32.0 libinput-1.32.0.tar.gz "libevdev,libudev-zero" libinput-1.32.0 \
+# libinput (meson) — needs libevdev + sdlib's libudev; disable libwacom/mtdev/tests
+meson_ libinput 1.32.0 libinput-1.32.0.tar.gz "libevdev,sdlib" libinput-1.32.0 \
     -Dlibwacom=false -Dmtdev=false -Dtests=false -Ddebug-gui=false -Ddocumentation=false
 
 # seatd (meson) — libseat-logind=disabled (no elogind/systemd); no man pages (no scdoc)
@@ -1354,7 +1437,8 @@ meson_ libdisplay-info 0.2.0 libdisplay-info-0.2.0.tar.gz glibc libdisplay-info-
 # have — so gbm + gles2 is the only viable pair, and swrast via Mesa EGL covers it.
 # session MUST stay enabled: backend/meson.build hard-errors with "Session support is
 # required for the DRM or libinput backends" otherwise. It needs libudev (we have
-# the libudev-zero shim) + libseat >= 0.2.0 (we have seatd 0.9.3).
+# sdlib's real libudev; the shim that used to satisfy this is gone) +
+# libseat >= 0.2.0 (we have seatd 0.9.3).
 # wlroots 0.19.0 predates libinput 1.32, which added LIBINPUT_SWITCH_KEYPAD_SLIDE.
 # wlroots 0.19's switch handler has no `default:` case and builds with -Werror=switch,
 # so the new enumerator is a hard error. The patch adds the case (mapping it to
@@ -1367,7 +1451,7 @@ if want wlroots; then
 meson_patch=/sources/wlroots-libinput-switch.patch
 fi
 meson_ wlroots 0.19.0 wlroots-0.19.0.tar.gz \
-    "libdrm,libinput,libxkbcommon,pixman,wayland,wayland-protocols,mesa,seatd,libudev-zero" \
+    "libdrm,libinput,libxkbcommon,pixman,wayland,wayland-protocols,mesa,seatd,sdlib" \
     wlroots-0.19.0 \
     -Dexamples=false -Dsession=enabled -Dxcb-errors=disabled -Dlibliftoff=disabled \
     -Dcolor-management=disabled -Drenderers=gles2 -Dbackends=drm,libinput \
@@ -1717,6 +1801,35 @@ cp -a build/src/core/systemd.pc "$STAGE/sdlib/usr/lib64/pkgconfig/"
     || { echo "FAIL: libudev.so not produced (PipeWire's ALSA enumeration needs it)" >&2; exit 1; }
 [ -e "$STAGE/sdlib/usr/lib64/pkgconfig/libudev.pc" ] \
     || { echo "FAIL: libudev.pc not installed" >&2; exit 1; }
+
+    # --- the udev hardware database, from systemd's OWN source tree -----------------
+    # libudev opens the hwdb whenever a consumer enumerates devices, and without it:
+    #     lsusb:    unable to initialize usb spec
+    #     libudev:  Assertion 'hwdb' failed at src/libudev/libudev-hwdb.c:109
+    # The 34 .hwdb text files are right here in the tree already unpacked for this
+    # package (systemd-257.13/hwdb.d/, installed by meson.build:2786 subdir('hwdb.d')),
+    # so they cost nothing to take and they are the authoritative content rather than a
+    # generated approximation.
+    #
+    # hwdb.bin itself is NOT built here. It is the same class of whole-image index as
+    # ld.so.cache, gschemas.compiled, icon-theme.cache and fontconfig's cache: the format
+    # belongs to the exact binary that will read it, so it must be compiled by the IMAGE's
+    # own udevadm against the STAGED tree. `udevadm hwdb --update --usr` does precisely
+    # that and mkunion.sh runs it; compiling it here would bake in a database produced by
+    # whatever udevadm happened to be in the build chroot.
+    #
+    # Verified before being relied on: 34 .hwdb files -> hwdb.bin, 11477601 bytes.
+    mkdir -p "$STAGE/sdlib/usr/lib/udev/hwdb.d"
+    n_hwdb=0
+    for f in hwdb.d/*.hwdb; do
+        [ -f "$f" ] || continue
+        cp -f "$f" "$STAGE/sdlib/usr/lib/udev/hwdb.d/"
+        n_hwdb=$((n_hwdb + 1))
+    done
+    [ "$n_hwdb" -ge 30 ] \
+        || { echo "FAIL: only $n_hwdb .hwdb files in systemd's source (need >= 30)" >&2
+             echo "      without them libudev has no database and lsusb aborts" >&2; exit 1; }
+    echo "   $n_hwdb .hwdb files staged (hwdb.bin is compiled by mkunion.sh)"
 cp -a "$STAGE/sdlib/." /
 ldconfig 2>/dev/null || true
 printf "sdlib|257.13|glibc,libcap,libxcrypt\n" >> "$BUILT"
@@ -2547,7 +2660,7 @@ fi
 # libusb 1.0.30 (autotools) -- for usbutils. This is the libusb-1.0 source package,
 # a different thing from the libusb-0.1 in the pool; picking the wrong one is an easy
 # way to get a ten-year-old fork with a libusb-1.0 .pc name and nothing behind it.
-#   --disable-udev  CLAY has libudev-zero, but libusb does not need to reach it:
+#   --disable-udev  CLAY has a real libudev (sdlib), but libusb must not reach it:
 #                   usbutils itself is what queries udev, and letting two libraries
 #                   both subscribe to device events is one more moving part for no gain
 # CLAY_LIVE is REQUIRED, and the failure without it is a confusing one: usbutils then
@@ -2565,9 +2678,20 @@ CLAY_LIVE=
 # usbutils 019 (meson) -- lsusb, lsblk-adjacent device tools, lsusbfs-free inspection.
 # NO -D FLAGS: this tarball has no meson_options.txt, so there is nothing to set and
 # anything passed would be rejected as unknown.
-# It requires libudev >= 196 and libusb-1.0 >= 1.0.22. CLAY's in-tree libudev-zero
-# reports version 257, so that half was already satisfied before this step.
-meson_ usbutils 019 usbutils-019.tar.xz "libudev-zero,libusb" usbutils-019
+# It requires libudev >= 196 and libusb-1.0 >= 1.0.22, and both halves are satisfied by
+# real packages: sdlib's libudev reports 257, and libusb is 1.0.30.
+#
+# This package declared `libudev-zero` until Phase 16 Step 3, and that was the actual root
+# cause of `lsusb` failing with "unable to initialize usb spec". usbutils enumerates
+# through udev -- it is libusb that is built --disable-udev, deliberately, so that only one
+# library subscribes to device events -- so lsusb opens a udev enumerate, and the REAL
+# systemd libudev opens the hardware database while doing it. There was no database, so
+# libudev hit
+#     Assertion 'hwdb' failed at src/libudev/libudev-hwdb.c:109
+# and lsusb died. It was built against a stub that needed no database and ran against a
+# real one that does. mkunion.sh now installs systemd's own hwdb.d/*.hwdb and compiles
+# hwdb.bin from the image's own udevadm, so the database exists.
+meson_ usbutils 019 usbutils-019.tar.xz "sdlib,libusb" usbutils-019
 
 # pciutils 3.15.0 (hand-written Makefile) -- lspci, setpci, ls-caps, ls-vpd, ls-tree,
 # and libpci itself, which lives in this same tarball's lib/ subdirectory. There is
