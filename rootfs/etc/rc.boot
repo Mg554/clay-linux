@@ -269,10 +269,11 @@ while [ $i -lt 60 ]; do
 done
 if [ "$i" -ge 60 ]; then
     echo CLAY-CHRONY-FAIL
-        # Print chronyd's own error, not just the verdict. A boot that says FAIL and
-        # nothing else is a report that cannot be acted on, and this one already cost a
-        # phase to be diagnosable.
-        sed 's/^/CLAY-CHRONY-ERR: /' /tmp/chronyd.err 2>/dev/null | head -4
+    # Print chronyd's own error, not just the verdict. A boot that says FAIL and nothing
+    # else is a report that cannot be acted on, and this one already cost a phase to be
+    # diagnosable.
+    sed 's/^/CLAY-CHRONY-ERR: /' /tmp/chronyd.err 2>/dev/null | head -4
+else
     echo CLAY-CHRONY-OK
 fi
 

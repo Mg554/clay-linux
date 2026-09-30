@@ -84,6 +84,35 @@ echo "== kernel: defconfig + QEMU boot tuning =="
 # untrusted applications. It is one small built-in and it is the last piece
 # needed for the portal stack to be functional rather than merely present.
 make defconfig > configure.log 2>&1
+# DISPLAY STACK. Until Phase 17 this kernel had no framebuffer at all: CONFIG_FB was not
+# set, CONFIG_SYSFB_SIMPLEFB was not set, DRM_FBDEV_EMULATION was not set. That is not a
+# cosmetic gap. It meant /dev/fb0 did not exist, so nothing could draw a picture on the
+# screen, and every verification in Phases 12-16 ran with -display none and a serial
+# console -- which is why a Wayland session could be proven to start (its IPC socket
+# comes up) while nobody had ever seen a single pixel of the desktop.
+#
+# The kernel command line is console=ttyS0, so all kernel and init output goes to the
+# serial line. A screenshot taken before this change shows SeaBIOS and then a blank screen
+# for the whole boot: the machine was running fine and displaying nothing.
+#
+# Why these specific symbols:
+#   FB                   the framebuffer core; without it there is no /dev/fbN
+#   FRAMEBUFFER_CONSOLE  fbcon, so the text console can be drawn on the framebuffer
+#   DRM_KMS              kernel modesetting. virtio-gpu display output is KMS, and
+#                        wlroots (and therefore sway) needs KMS rather than fbdev
+#   DRM_FBDEV_EMULATION  exposes a DRM card as /dev/fb0, so a framebuffer exists for
+#                        anything that draws through fbdev -- the boot splash
+#   SYSFB_SIMPLEFB       a linear framebuffer handed over by firmware or a loader
+#   DRM_BOCHS            the Bochs VGA that QEMU -vga std presents. Chosen for the TEST
+#                        path over virtio-gpu because a VGA device provides a
+#                        framebuffer unconditionally, with no modeset dance, which is
+#                        what makes a reproducible screenshot possible
+#   DRM_VIRTIO_GPU_KMS   kept for sway, which is the real compositor path
+#   VGA_CONSOLE          the classic text console on a VGA device
+#
+# FB_CONSOLE and KMS_FBDEV_EMULATION deliberately do not appear in .config as symbols of
+# their own: they are promptless parents SELECTed by the symbols above. Passing --enable
+# for them appears to do nothing, and then works anyway.
 ./scripts/config \
     --disable MODULES \
     --disable DEBUG_INFO_BTF \
@@ -115,7 +144,16 @@ make defconfig > configure.log 2>&1
     --enable SND_HDA_CODEC_CA0110 \
     --enable SND_HDA_CODEC_CA0132 \
     --enable SND_HDA_CODEC_CAX0132_DSP \
-    --enable FUSE_FS
+    --enable FUSE_FS \
+    --enable FB \
+    --enable FRAMEBUFFER_CONSOLE \
+    --enable DRM_KMS \
+    --enable DRM_FBDEV_EMULATION \
+    --enable SYSFB_SIMPLEFB \
+    --enable DRM_BOCHS \
+    --enable DRM_VIRTIO_GPU \
+    --enable DRM_VIRTIO_GPU_KMS \
+    --enable VGA_CONSOLE
 # recompute dependencies after the tweaks (defconfig->olddefconfig keeps our
 # choices, resolves the rest)
 make olddefconfig >> configure.log 2>&1
