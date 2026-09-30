@@ -274,8 +274,16 @@ if [ -f "$rcboot" ]; then
     # The network and time sections must be present as EXECUTABLE lines, not only in
     # the comments that document them -- a file that explains why dhcpcd matters and no
     # longer runs it is worse than one that never claimed to.
+    #
+    # The chronyd pattern allows an `if ! ` guard, because chronyd is now started that
+    # way: its stderr is captured to a file and reported if the daemon refuses to start.
+    # That is a change in HOW it is started, not WHETHER it is, and the check is about
+    # whether. Narrowing the pattern to a bare `chronyd` would have meant either reverting
+    # the error reporting or dropping the check; keeping it means neither, and the pattern
+    # still only matches a line that runs the daemon rather than one that mentions it.
     grep -qE '^[[:space:]]*(setsid )?dhcpcd ' "$rcboot" || boot_missing="$boot_missing dhcpcd-start"
-    grep -qE '^[[:space:]]*chronyd' "$rcboot" || boot_missing="$boot_missing chronyd-start"
+    grep -qE '^[[:space:]]*(if[[:space:]]+![[:space:]]+)?chronyd[[:space:]]' "$rcboot" \
+        || boot_missing="$boot_missing chronyd-start"
     if [ -n "$boot_missing" ]; then
         bad "rc.boot service starts" "rc.boot no longer has:$boot_missing"
     else
