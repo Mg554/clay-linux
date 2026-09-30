@@ -388,6 +388,41 @@ dnsmasq                        (DNS + optional DHCP + local names)
 NetSurf  (or a prebuilt Firefox binary package)
 ```
 
+  **Step 2 — terminal, fonts, process monitor. COMPLETE.** `foot` 1.28.0, `htop` 3.5.3,
+  and the autotools chain htop needs (`autoconf` 2.73, `automake` 1.19), plus `flex`
+  2.6.4 and `bison` 3.8.2 — the last two were in the chroot as untracked accumulation and
+  are now packages, which is what supplies `libfl.so.2` to `ar`. `ncurses` is built
+  **twice**: narrow for `bash`, `ncursesw` for `htop`, because ncurses 6.x emits no
+  `libncurses.la` rule at all under `--enable-widec`, so widening the existing package
+  would have produced an image with no shell. `fontconfig` gained `-Dtools=enabled`, which
+  is the whole of `fc-cache`/`fc-list`/`fc-match`; with it off the image had the
+  fontconfig *library* that pango links and not one of its programs. 139 packages,
+  141 pins.
+
+  Four defects surfaced by *running* the terminal rather than by reading the config, all
+  of them now build or boot gates — see `docs/decisions/0010`:
+
+  - `/dev/ptmx` was 0620 root:tty, so no unprivileged process could open a PTY and **no
+    terminal emulator could ever start**, while the compositor, panel and session bus all
+    looked perfectly healthy.
+  - `sway`'s config had an error on line 24 (a wallpaper CLAY does not ship), and sway
+    *stops at the first error* — so every keybinding below it, `Mod4+Return` included,
+    had never been registered. `mkunion.sh` now runs `sway --validate` on the staged
+    config, using wlroots' headless backend so the parser actually runs.
+  - `ar` and `ranlib` recorded `NEEDED libfl.so.2` with no package supplying it, so both
+    were dead binaries. `mkunion.sh` now resolves every ELF `DT_NEEDED` in the image
+    against the loader cache, `ld.so.conf`, and each binary's own `RPATH`.
+  - the compositor's renderer init races under llvmpipe, failing roughly one boot in three
+    with `Failed to create renderer`. `clay-session-user` now retries 4× and captures
+    sway's stderr to the session log, which is what made the cause visible at all.
+
+  **Verification**: foot starts in the unprivileged session, maps a toplevel the
+  compositor reports as `app_id: foot`, and allocates a PTY; htop links `libncursesw`
+  and `libtinfow` (never the narrow ones), draws a full-screen interface under a real pty;
+  `curl` fetches over a real socket. 34/34, with the Phase 15 regression at 24/24 and
+  Phase 16 Step 1 unchanged at 25/27 — the two remaining there are the known `libudev`
+  collision behind `lspci`/`lsusb`, untouched by this step.
+
 **DHCP: `udhcpc` → `dhcpcd` (Step 1 reversed this note, and here is the
 accounting).** This note originally said keep `udhcpc` and not add `dhcpcd`,
 because two clients would contend for `eth0` and `udhcpc` was already built and

@@ -325,4 +325,59 @@ else
 fi
 
 note "session: starting sway as $(id -un) (uid $(id -u), groups: $(id -Gn))"
-exec sway -c /etc/sway/config "$@"
+
+# sway is RETRIED, because the renderer initialisation is a race and the session
+# supervisor cannot restart anything.
+#
+# The capture added below is what made this diagnosable at all, and it found the cause on
+# the first boot after it was added:
+#
+#     libEGL warning: egl: failed to create dri2 screen
+#     [ERROR] [wlr] [EGL] command: eglInitialize, error: EGL_NOT_INITIALIZED (0x3001)
+#     [ERROR] [wlr] NEEDS EXTENSION: falling back to kms_swrast
+#     [ERROR] [sway/server.c:255] Failed to create renderer
+#
+# WLR_RENDERER=gles2 was chosen in Phase 15 Step 1 because llvmpipe works -- and it does,
+# most boots. But "most boots" is the problem: this is a software-rendered VM, and
+# llvmpipe's EGL initialisation against virtio-gpu intermittently loses the race, sway
+# exits, and clay-session-run -- which only ever polls and never restarts -- reports
+#     CLAY-SESSION-NOT-READY after 10s
+# and drops to a shell. One boot in four, with nothing to distinguish it from the boots
+# that work.
+#
+# The renderer decision itself is NOT reversed here. gles2 is the right answer and
+# pixman, which needs no EGL at all and is the control that "survives", is a real
+# downgrade in capability on hardware that has a GPU. A retry is the smaller, more honest
+# change: it leaves a working configuration alone and makes the transient case transient.
+# Four attempts, two seconds apart -- long enough for the EGL/llvmpipe state to be torn
+# down and rebuilt, short enough that a genuinely broken session still fails visibly and
+# leaves the log saying so.
+#
+# A retry loop means sway is no longer exec'd, so the shell stays as the parent. That is
+# harmless: nothing depends on sway being PID-1-of-the-session, and it means a crash
+# returns here instead of ending the session outright.
+sway_try=0
+sway_rc=0
+while [ "$sway_try" -lt 4 ]; do
+    sway_try=$((sway_try + 1))
+    note "session: sway attempt ${sway_try}/4"
+    if [ -n "${CLAY_SESSION_LOG:-}" ] && [ -w "${CLAY_SESSION_LOG:-/nonexistent}" ]; then
+        sway -c /etc/sway/config "$@" 2>>"$CLAY_SESSION_LOG"
+    else
+        sway -c /etc/sway/config "$@"
+    fi
+    sway_rc=$?
+    # Only a compositor that got far enough to own a display is worth keeping; a clean
+    # exit 0 from a `swaymsg exit` is a logout, not a failure, and must not be retried.
+    if [ "$sway_rc" -eq 0 ]; then
+        note "session: sway exited cleanly (rc=0) after ${sway_try} attempt(s)"
+        exit 0
+    fi
+    note "session: sway exited rc=$sway_rc (attempt ${sway_try}/4)"
+    if [ "$sway_try" -lt 4 ]; then
+        note "session: retrying in 2s -- a renderer init failure is transient on llvmpipe"
+        sleep 2
+    fi
+done
+note "session: sway failed all 4 attempts (rc=$sway_rc); see this log for wlroots' reason"
+exit "$sway_rc"

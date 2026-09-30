@@ -42,13 +42,33 @@ EOF
 #   audio  /dev/snd/*. PipeWire is the one component that does NOT go through
 #          seatd: libasound opens the PCM nodes itself, so this is the one place
 #          the unprivileged session genuinely needs real device permissions.
+#   tty    /dev/ptmx. Added in Phase 16 Step 2, and it is the one that has to be
+#          named, because the device does not look like it needs a group.
+#
+# The kernel mounts devpts with ptmxmode=666, so /dev/ptmx reads as world-writable and
+# the obvious conclusion is that PTY allocation needs no privileges at all. That is true
+# of the MODE and false here, because devtmpfs creates the node itself:
+#
+#     devpts on /dev/pts type devpts (rw,relatime,gid=5,mode=620,ptmxmode=666)
+#     crw--w---- 1 root tty 5, 2 /dev/ptmx
+#
+# gid=5 is tty, and devtmpfs applies it to the node, so the effective mode is 0620
+# root:tty and the ptmxmode in the mount options governs only the pts slave
+# multiplexer inside /dev/pts. Membership of tty is therefore what decides whether a
+# process can open /dev/ptmx.
+#
+# The cost of getting this wrong is total and silent for the whole desktop: foot dies
+# with "err: terminal.c:1195: failed to open PTY: Permission denied", and so does
+# `script`, and so does anything else that wants a pseudo-terminal. Nothing crashes, the
+# compositor runs, swaybar runs, and a terminal simply never opens. It was found in
+# Phase 16 Step 2 by running the terminal emulator, which is the only way to find it.
 cat > "$rootfs/etc/group" <<'EOF'
 root:x:0:
 bin:x:1:
 daemon:x:2:
 sys:x:3:
 adm:x:4:
-tty:x:5:
+tty:x:5:clay
 disk:x:6:
 lp:x:7:
 mem:x:8:

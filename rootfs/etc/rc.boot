@@ -31,7 +31,58 @@ mount -t devtmpfs devtmpfs /dev  2>/dev/null || true
 # so there is exactly one devpts superblock and asking for another detaches
 # ptmx from the one that is actually mounted.
 mkdir -p /dev/pts /dev/shm
-mount -t devpts devpts /dev/pts -o gid=5,mode=620,ptmxmode=0666 2>/dev/null || true
+mount -t devpts devpts /dev/pts -o gid=5,mode=0666,ptmxmode=0666 2>/dev/null || true
+#
+# mode=0666, not mode=0620, and the reason is that a chmod is not sufficient on its own.
+#
+# `mode=` is the devpts superblock's default for the nodes it creates, so with 0620 every
+# node devpts (re)creates comes out 0620 root:tty -- /dev/pts/ptmx among them. That gives
+# a group member WRITE but not READ, and open("/dev/ptmx", O_RDWR) needs both, so every
+# unprivileged PTY allocation fails EACCES:
+#     foot:   err: terminal.c:1195: failed to open PTY: Permission denied
+#     script: failed to create pseudo-terminal: Permission denied
+# The compositor, the panel and the session bus are all healthy while no terminal
+# emulator can ever open, which is why this took a whole phase to find: it is found by
+# running foot, and by nothing else.
+#
+# ptmxmode=0666 does NOT fix this. It governs /dev/pts/ptmx (the slave multiplexer inside
+# the superblock, which is then correct) and not /dev/ptmx (the master, whose node comes
+# from devtmpfs at the classic 0620 root:tty). Two devices, one option, and the option
+# names the one that already worked.
+#
+# The trade-off is stated rather than hidden: pts slaves then default to 0666 rather than
+# 0620, so any process on the box can read another's terminal. For a single-seat system
+# whose one unprivileged user owns the session that is the intended shape, and several
+# minimal distros mount it this way. On a multi-user box 0620 is the better default.
+#
+# /dev/ptmx is also made a symlink to pts/ptmx, which is what util-linux documents ("All
+# mounts of devpts without the newinstance option share the same superblock. To use this
+# option effectively, /dev/ptmx must be a symbolic link to pts/ptmx") and what every
+# distribution ends up with -- arranged by udev there. CLAY has no udev rules daemon, so
+# it is arranged here, and the result is verified and reported rather than assumed.
+if [ ! -L /dev/ptmx ]; then
+    rm -f /dev/ptmx 2>/dev/null && ln -s pts/ptmx /dev/ptmx 2>/dev/null || true
+fi
+pty_tries=0
+while [ "$pty_tries" -lt 20 ]; do
+    pty_tries=$((pty_tries + 1))
+    case "$(stat -c '%a' /dev/pts/ptmx 2>/dev/null || echo)" in
+        666|666*) break ;;
+        "") : ;;
+        *) chmod 0666 /dev/pts/ptmx 2>/dev/null || true ;;
+    esac
+    sleep 0.1
+done
+pty_final=$(stat -c '%a' /dev/pts/ptmx 2>/dev/null || echo absent)
+case "$pty_final" in
+    666*)
+        echo "CLAY-PTMX-OK (pts/ptmx=$pty_final, /dev/ptmx -> $(readlink /dev/ptmx 2>/dev/null))"
+        ;;
+    *)
+        echo "CLAY-PTMX-FAIL (pts/ptmx=$pty_final after $pty_tries tries)"
+        echo "  no unprivileged process can allocate a PTY; no terminal emulator will work"
+        ;;
+esac
 # /dev/shm: POSIX shm_open() target, and wlroots allocates a shm file per DRM
 # format for the dmabuf table -- without it wlroots logs "Failed to allocate shm
 # file for format table" and sway then segfaults during renderer setup. Half of

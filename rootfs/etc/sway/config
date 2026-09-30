@@ -20,8 +20,28 @@ set $menu wmenu-run
 
 ### Output configuration
 #
-# Default wallpaper (more resolutions are available in /usr/share/backgrounds/sway/)
-output * bg /usr/share/backgrounds/sway/Sway_Wallpaper_Blue_1920x1080.png fill
+# Background.
+#
+# This WAS:
+#     output * bg /usr/share/backgrounds/sway/Sway_Wallpaper_Blue_1920x1080.png fill
+# which is upstream sway's default, and CLAY does not ship that file -- there is no
+# /usr/share/backgrounds in the image at all. It is not a harmless missing decoration:
+# `output ... bg` is a config *error* when the file cannot be read, and sway's parser
+# stops there.
+#
+#     [ERROR] [sway/config.c:814] Error on line 24 'output * bg .../Sway_Wallpaper...':
+#            Unable to access background file and no valid fallback provided
+#     [ERROR] [sway/config.c:440] Error(s) loading config!
+#
+# Line 24 is above every keybinding in this file, so "Mod4+Return launches the terminal"
+# was not a claim about CLAY at all -- sway had never been told about the key. It also
+# put a swaynag "There are errors in your config file" dialog on the desktop at every
+# single boot, which is the only visible symptom. Found in Phase 16 Step 2 by asking
+# sway to validate its own config, which is the check to run rather than assuming.
+#
+# A solid colour instead of an image: it needs no new package, it cannot go missing, and
+# it matches the swaybar background already configured below.
+output * bg #1e1e24 solid_color
 #
 # Example configuration:
 #

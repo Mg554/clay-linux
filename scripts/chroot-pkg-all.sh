@@ -454,7 +454,68 @@ fi
 
 # --- 15 temp tools (pass-2 step-6 flags) --------------------------------------
 auto m4 1.4.19 m4-1.4.19.tar.xz glibc --disable-nls
+# ncurses stays NARROW on purpose. Phase 16 Step 2 tried to widen it here and backed
+# the attempt out, which is worth recording because the failure is invisible until
+# the image refuses to boot.
+#
+# With --enable-widec, ncurses 6.5's configure emits no libncurses.la rule AT ALL --
+# only libncursesw -- so the package came out containing libncursesw, libformw,
+# libmenuw and libpanelw, and NOT libncurses.so.6. The image's own bash records:
+#     NEEDED  libncurses.so.6
+# so replacing the package that way produced an image with no shell. There is no
+# flag that fixes this: ncurses 6.x does not build the narrow compatibility library
+# when widec is on, which is why every distribution builds it twice. So it is built
+# twice here too, as two packages, and this one keeps the narrow build that the
+# "15 temp tools" block above depends on. Verified: the narrow libncurses.so.6.5
+# needs only libc.so.6, so it is self-contained and libtinfo is not required.
 auto ncurses 6.5 ncurses-6.5.tar.gz glibc --with-shared --without-normal --without-debug --without-ada --disable-stripping --disable-widec --enable-pc-files
+
+# ncursesw 6.5 (autotools) -- the wide-character half, from the SAME tarball, as a
+# separate package. This is the arrangement every distribution converges on, and it
+# is what makes the split safe: `ncurses` keeps libncurses.so.6 for bash and
+# coreutils, and this adds libncursesw.so.6 for anything that needs to draw
+# non-ASCII.
+#
+# htop is the reason. It draws its entire interface with box-drawing and meter
+# characters, and against the narrow build those render as escapes or blanks -- the
+# classic symptom of ncurses configured --disable-widec.
+#
+#   --with-termlib   builds the terminfo library separately, which is what makes
+#                    terminfo lookups cheap -- the whole cost of running a TUI.
+#                    Without it configure says "do you want to build a separate
+#                    terminfo library... no" and the terminfo data is compiled into
+#                    libncursesw itself.
+#                    NOTE THE NAME: it is libtinfow.so.6, not libtinfo.so.6. The wide
+#                    build suffixes EVERY library with a w -- libncursesw, libformw,
+#                    libmenuw, libpanelw, libtinfow -- and the first version of this
+#                    block asserted libtinfo.so.6 and failed on a build that was
+#                    entirely correct. The assertion is why that was noticed instead
+#                    of shipped.
+if want ncursesw; then
+echo "== pkg: ncursesw 6.5 =="
+wstage=$STAGE/ncursesw
+rm -rf "$wstage"
+cd /build
+unpack ncurses-6.5.tar.gz
+cd ncurses-6.5 && rm -rf build
+./configure --prefix=/usr --libdir=/usr/lib64 \
+    --with-shared --without-normal --without-debug --without-ada \
+    --disable-stripping --enable-widec --with-termlib --enable-pc-files \
+    > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+make install DESTDIR="$wstage" > install.log 2>&1
+for l in usr/lib64/libncursesw.so.6 usr/lib64/libtinfow.so.6 usr/lib64/pkgconfig/ncursesw.pc; do
+    if [ ! -e "$wstage/$l" ]; then
+        echo "FATAL: ncursesw install produced no $l" >&2
+        find "$wstage/usr/lib64" -maxdepth 1 -name 'lib*' >&2
+        exit 1
+    fi
+done
+echo "   libncursesw.so.6, libtinfow.so.6 and ncursesw.pc all present"
+cp -a "$wstage/." /
+/sbin/ldconfig 2>/dev/null || true
+printf "ncursesw|6.5|glibc\n" >> "$BUILT"
+fi
 auto bash 5.3 bash-5.3.tar.gz glibc,ncurses --disable-nls --without-bash-malloc
 auto coreutils 9.7 coreutils-9.7.tar.xz glibc --enable-install-program=hostname
 auto diffutils 3.11 diffutils-3.11.tar.xz glibc
@@ -1116,10 +1177,28 @@ make install > install.log 2>&1
 ldconfig 2>/dev/null || true
 fi
 
+# -Dtools=enabled, changed in Phase 16 Step 2 from `disabled`. That option is not
+# cosmetic: it is the whole of fontconfig's user-facing command set --
+#     meson.build:405   if not get_option('tools').disabled()
+#                      subdir('fc-cache') subdir('fc-cat') subdir('fc-conflist')
+#                      subdir('fc-list')  subdir('fc-match') subdir('fc-pattern') ...
+# so with it off the image had the fontconfig LIBRARY, which is what pango and GTK
+# link, and not one of its programs. That is why there was no fc-cache to build a
+# cache with, no fc-list to see which fonts exist, and no fc-match to answer "what
+# would this font name resolve to" -- the first question anyone asks about a font
+# subsystem, and the reason this step could not verify its own font story from inside
+# the guest. The tools need nothing that is not already here: fontconfig's own iconv
+# is used (found_iconv == 0 with -Diconv=disabled, which is unrelated).
+#
+# -Dcache-build stays at its default of enabled. It is the post-install step that runs
+# fc-cache, and like every other post-install hook here it is misdirected by a staging
+# install -- which is why mkunion.sh now runs fc-cache itself. Left enabled so the
+# build tree stays self-consistent even though the staged result is what the image
+# actually uses.
 # fontconfig (meson) — needs expat; no docs/tests (no xsltproc/gettext in chroot)
 meson_ fontconfig 2.15.0 fontconfig-2.15.0.tar.xz "expat,freetype" fontconfig-2.15.0 \
     -Ddoc=disabled -Ddoc-txt=disabled -Ddoc-man=disabled -Ddoc-pdf=disabled \
-    -Ddoc-html=disabled -Dnls=disabled -Dtests=disabled -Dtools=disabled \
+    -Ddoc-html=disabled -Dnls=disabled -Dtests=disabled -Dtools=enabled \
     -Ddefault-hinting=full
 
 # pcre2 (autotools) — glib hard-requires it for its regex engine.
@@ -2171,6 +2250,189 @@ meson_ adwaita-icon-theme 51.0 adwaita-icon-theme-51.0.tar.xz "gtk3" adwaita-ico
 # Meson since 0.17, and like adwaita it has no meson_options.txt -- so no -D flags.
 meson_ hicolor-icon-theme 0.18 hicolor-icon-theme-0.18.tar.xz glib hicolor-icon-theme-0.18
 
+# --- flex and bison: the missing build tools behind a broken `ar` ------------------
+#
+# Both were already in the chroot, both were UNTRACKED, and that is the whole story
+# of how the image ended up with a dead `ar` and `ranlib`.
+#
+# binutils' generated Makefile is explicit about the dependency:
+#     529: LEXLIB = -lfl
+#     815: ar_LDADD = $(BFDLIB) $(LIBIBERTY) $(LEXLIB) $(LIBINTL)
+# `ar` parses archives with a flex scanner (arlex.l), so -lfl is real. The build
+# satisfied it from a /usr/lib/libfl.so.2 that no package owned, so binutils built
+# and packaged cleanly and produced a binary that needs a library the image does not
+# have. ld.so still tries to load it even though `ar` imports no fl symbol at all
+# (objdump -T shows only fflush, because flex's runtime was inlined), so ar and
+# ranlib are dead in the image.
+#
+# This is the SAME class as gcc before Phase 15 Step 3 made it live-install: a build
+# environment that is a strict superset of the image hides defects instead of causing
+# them. flex and bison are also required by the autotools chain added above --
+# automake invokes aclocal, which runs m4 over .m4 files, and autoreconf runs flex and
+# bison over any .l/.y in the tree. A toolchain that can bootstrap one autotools
+# package but not the next is not a toolchain.
+#
+# CLAY_LIVE on both, required: the next package that needs them runs autoreconf or
+# aclocal in a later invocation.
+CLAY_LIVE=flex
+auto flex 2.6.4 flex-2.6.4.tar.gz "m4,bison" --disable-bootstrap
+CLAY_LIVE=
+
+# bison 3.8.2. No --enable-... flags: flex's --disable-bootstrap and bison's defaults
+# are what the chroot already had working, and this block exists to make an
+# already-working toolchain reproducible, not to change it.
+#
+# Asserted by NAME rather than by count, because the specific file that matters is
+# libfl.so.2: it is what binutils' ar and ranlib record as NEEDED, and its absence is
+# the defect that motivated this block. flex suffixes it libfl.so.2 exactly because it
+# is a distinct SONAME from libfl.so.1, and getting the number wrong is a silent
+# miss -- the build succeeds and ar is still broken.
+CLAY_LIVE=bison
+auto bison 3.8.2 bison-3.8.2.tar.xz m4
+CLAY_LIVE=
+# EVERY check here is gated on `want`, because these blocks are also built
+# individually with CLAY_PKGS=<name> and an ungated assertion then fails on a build
+# that was correct:
+#     FATAL: bison built but its stage has no usr/bin/bison     <- CLAY_PKGS=flex
+#     FATAL: flex built but its stage has no libfl.so.2         <- CLAY_PKGS=bison
+# An assertion that can fail for a reason of its own is worse than no assertion,
+# because it is indistinguishable from a finding.
+#
+# The libfl check looks in both libdirs rather than assuming one, and it never expands
+# $name: that is not set at driver scope, so the first version of this asserted
+# "$STAGE/$name/usr/lib64/libfl.so.2", which became "$STAGE//usr/lib64/..." and
+# reported a missing file against a build that had produced it correctly. flex does
+# install it to /usr/lib64 (its configure gets --libdir=/usr/lib64 from auto()).
+if want flex; then
+    for l in usr/lib64/libfl.so.2 usr/lib/libfl.so.2; do
+        if [ -e "$STAGE/flex/$l" ]; then found_libfl=$l; break; fi
+    done
+    if [ -z "${found_libfl:-}" ]; then
+        echo "FATAL: flex built but its stage has no libfl.so.2" >&2
+        echo "       binutils' ar records NEEDED libfl.so.2, so without it ar and" >&2
+        echo "       ranlib are dead binaries in the image." >&2
+        find "$STAGE/flex" -name 'libfl*' >&2 2>/dev/null
+        exit 1
+    fi
+    [ -x "$STAGE/flex/usr/bin/flex" ] || {
+        echo "FATAL: flex built but its stage has no usr/bin/flex" >&2; exit 1; }
+    echo "   flex ships the libfl that binutils' ar NEEDS: $found_libfl"
+    found_libfl=
+fi
+if want bison; then
+    [ -x "$STAGE/bison/usr/bin/bison" ] || {
+        echo "FATAL: bison built but its stage has no usr/bin/bison" >&2
+        find "$STAGE/bison" -name 'bison*' >&2 2>/dev/null; exit 1; }
+    echo "   bison binary staged"
+fi
+
+# --- Phase 16 Step 2: autotools, htop, and the font cache -------------------------
+#
+# `foot`, `fontconfig`, `freetype` and `dejavufonts` are all ALREADY built, from
+# Phase 2 and Phase 12. What was missing was a process monitor, and htop turned out
+# to need something more fundamental first.
+
+# autoconf 2.73 and automake 1.19 (autotools) -- because htop 3.5.3 ships
+# configure.ac and autogen.sh and NO configure, and neither 3.4.1 nor 3.2.2 from
+# the pool differs, because Debian's *.orig.tar.gz IS the upstream git tree.
+# Upstream's own GitHub archive has no configure either, so there is no tarball of
+# htop that builds without an autotools implementation.
+#
+# This is the same call as gettext's msgfmt in Phase 15 Step 2: a standard build
+# tool whose absence blocks a CLASS of packages rather than one instance, so it is
+# built once. autoconf and automake between them unblock htop plus a long tail of
+# autotools tarballs that forget to ship a generated configure.
+#
+# m4 1.4.19, perl 5.44 and gawk 5.3.2 are already in the image, so neither needs
+# anything fetched. libtool is NOT needed: htop uses AC_PROG_CC and AC_PROG_RANLIB
+# and no libtool macros.
+#
+# CLAY_LIVE on BOTH, and it is required: htop's build in a later run runs
+# `autoreconf`, which is a script autoconf/automake install. Without a live install
+# the .pc files and the scripts are in $STAGE only and autoreconf is not found.
+CLAY_LIVE=autoconf
+auto autoconf 2.73 autoconf-2.73.tar.xz m4
+CLAY_LIVE=
+# No configure flags at all. The obvious one is wrong: `--add-missing` belongs to
+# `autoreconf`, not to automake's own configure, and passing it gives
+#     configure: error: unrecognized option: '--add-missing'
+# which says nothing about which tool the option belongs to. htop's block below
+# already runs `autoreconf -fi`, which is where the missing aux files come from.
+CLAY_LIVE=automake
+auto automake 1.19 automake-1.19.tar.xz "m4,perl,autoconf"
+CLAY_LIVE=
+
+# htop 3.5.3 (autotools, via autoreconf) -- the process monitor.
+#
+# autotools flags, from htop's own AC_ARG_* list (affinity ancient capabilities
+# config curses debug delayacct hwloc openvz os-release pcp proc sensors static
+# unicode unwind vserver werror):
+#   --disable-capabilities  no libcap; CLAY has none and htop's setuid bits would
+#                           be meaningless in a system with no capabilities
+#   --disable-systemd       no sd_bus integration: CLAY has sdlib but no systemd
+#                           manager to ask, and the D-Bus bits are not what a process
+#                           monitor is for
+#   --disable-hwloc         no libhwloc; /proc is the only topology source here
+#   --disable-sensors       no libsensors, so no temperature or fan meters
+#   --disable-werror        a TUI is not a place to turn warnings into failures
+#   --disable-internal-affinity  no libaffinity; /proc/PID/status carries affinity
+#   --disable-delayacct     no delayacct accounting
+#   --enable-unicode        on, and this is the point of the ncursesw split: it
+#                           selects the UTF-8 line-drawing set
+#   --with-curses=ncursesw  stated explicitly rather than left to htop's search.
+#                           htop would find it on its own, but naming it means a
+#                           future change to ncursesw.pc cannot silently downgrade
+#                           htop to the narrow library, which renders its whole
+#                           interface as escapes.
+# --enable-linuxproc / proc detection is NOT disabled: the Linux /proc backend is
+# the entire reason htop exists, and the default is correct.
+if want htop; then
+echo "== pkg: htop 3.5.3 =="
+hstage=$STAGE/htop
+rm -rf "$hstage"
+cd /build
+unpack htop-3.5.3.tar.gz
+cd htop-3.5.3 && rm -rf build
+# No pre-generated configure, so it has to be generated. autoreconf -i installs
+# the missing aux files (install-sh, missing, compile, depcomp) that Automake
+# otherwise refuses to proceed without; without -i the failure is
+#   automake: error: cannot open < install-sh: No such file or directory
+# which reads as a broken automake rather than a missing helper.
+autoreconf -fi > autoreconf.log 2>&1 || {
+    echo "FATAL: autoreconf failed; see /build/htop-3.5.3/autoreconf.log" >&2
+    tail -20 autoreconf.log >&2
+    exit 1
+}
+[ -x ./configure ] || { echo "FATAL: autoreconf produced no configure" >&2; exit 1; }
+mkdir -p build && cd build
+../configure --prefix=/usr --libdir=/usr/lib64 \
+    --with-curses=ncursesw \
+    --disable-capabilities --disable-systemd --disable-hwloc --disable-sensors \
+    --disable-werror --disable-internal-affinity --disable-delayacct \
+    --enable-unicode > configure.log 2>&1
+make -j "$jobs" > make.log 2>&1
+make install DESTDIR="$hstage" > install.log 2>&1
+# Assert the binary AND that it got the WIDE curses. The check is on the BINARY's own
+# NEEDED entries, not on a config.h macro, because the binary is what will fail at
+# runtime and the macro is one rename away from being misleading: the first version of
+# this looked for HAVE_WIDECHAR, which htop does not define -- its macro is
+# HAVE_LIBNCURSESW -- so a build that had linked the wide library perfectly still
+# warned.
+# Reading DT_NEEDED also catches the inverse failure, which is the expensive one: a
+# silent downgrade to libncurses links and runs, and only the box drawing breaks.
+[ -x "$hstage/usr/bin/htop" ] || { echo "FATAL: htop install produced no /usr/bin/htop" >&2; exit 1; }
+if objdump -p "$hstage/usr/bin/htop" 2>/dev/null | grep -q "NEEDED.*libncursesw\.so"; then
+    echo "   htop links $(objdump -p "$hstage/usr/bin/htop" | grep -oE 'lib(ncursesw|tinfow)\.so\.6' | tr '\n' ' ')- wide curses confirmed from the binary"
+else
+    echo "FATAL: htop did not link libncursesw -- it has the narrow ncurses and its box" >&2
+    echo "       drawing and meter characters will render as escapes." >&2
+    objdump -p "$hstage/usr/bin/htop" 2>/dev/null | grep NEEDED >&2
+    exit 1
+fi
+cp -a "$hstage/." /
+ldconfig 2>/dev/null || true
+printf "htop|3.5.3|glibc,ncursesw\n" >> "$BUILT"
+fi
 # --- Phase 16 Step 1: networking, utilities, and time ---------------------------
 #
 # CLAY already had a working network stack at the start of this step: iproute2, plus

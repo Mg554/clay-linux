@@ -341,6 +341,340 @@ if [ ! -s "$stage/usr/share/icons/Adwaita/icon-theme.cache" ]; then
 fi
 echo "== iconcache: $n_themes theme(s) cached, Adwaita included =="
 
+# --- build the fontconfig cache ----------------------------------------------------
+# The FOURTH whole-image index a staging install drops, after ld.so.cache,
+# gschemas.compiled and icon-theme.cache, and the fourth time this has had to be
+# added by hand.
+#
+# fontconfig's post-install runs fc-cache. The image had 41 files under
+# /usr/share/fontconfig and 5 DejaVu TTFs, and NO cache at all:
+#     /var/cache/fontconfig          absent
+#     any *.fccache anywhere         none
+# fc-cache is a *system-wide* index keyed by font file, and the two that matter here
+# are the DejaVu Sans Mono pair that foot draws with. Without a cache fontconfig
+# re-reads and re-parses every font file on every lookup, which is a per-draw cost
+# inside both GTK and foot -- so the symptom is sluggishness, not an error, and
+# nothing would have complained.
+#
+# Run with the IMAGE's own fc-cache, through clay_run, for the same reason as the
+# other three: the cache format belongs to that exact fontconfig version, and a
+# different version's fc-cache can leave a cache that is silently ignored. Using the
+# image's tool is also what makes the paths right: fc-cache resolves its own
+# configuration relative to the binary it was invoked as.
+#
+# The cache directory is created first because fc-cache does not create the parent,
+# and a missing parent is the difference between "no cache" and "an error message".
+fontcachedir="$stage/var/cache/fontconfig"
+# The path INSIDE the chroot, which is not the path on the host: clay_run binds
+# $native_dir at /build, so the staged tree is /build/inst-stage and not
+# $native_dir/inst-stage. Passing the host path to a chroot command is the same
+# mistake as the GSettings schema directory, and it fails the same way -- silently
+# enough that the first version of this block reported only
+#     FAIL mkunion: fc-cache failed over 5 font files
+# which names the font count and not the cause. fc-cache exits non-zero on a
+# directory it cannot open, so the message never mentions a path.
+stagedir_in_chroot="/build/${stage#"$native_dir"/}"
+mkdir -p "$fontcachedir"
+nfonts=$(find "$stage/usr/share/fonts" \( -name '*.ttf' -o -name '*.otf' \) 2>/dev/null | wc -l)
+if [ "${nfonts:-0}" -gt 0 ]; then
+    # --sysroot, not a positional directory. `fc-cache [dirs]` takes font directories
+    # to SCAN; the cache location is not an argument, it comes from <cachedir> in
+    # fonts.conf, which the package sets to /var/cache/fontconfig. So
+    #     fc-cache -f -v <cachedir>
+    # scans a directory that contains no fonts, writes the cache to the CHROOT's
+    # /var/cache/fontconfig rather than the staged one, and exits 0 having produced
+    # nothing. The first version of this block did exactly that and reported
+    #     == fontcache: 5 font file(s) -> 0 cache entrie(s)
+    # which looks like "no fonts to cache" rather than "wrote to the wrong place".
+    #
+    # -y/--sysroot "prepend SYSROOT to all paths for scanning", which redirects both
+    # the font directories and <cachedir> at the staged tree in one step. It is the
+    # option that exists for this exact job.
+    # -f forces a rescan rather than trusting mtimes: packages are extracted in name
+    # order, so a cache written early can look newer than fonts extracted after it,
+    # and fontconfig would accept a cache that is missing them.
+    if ! clay_run "fc-cache -f -v --sysroot='$stagedir_in_chroot'"; then
+        echo "FAIL mkunion: fc-cache failed over $nfonts font files" >&2
+        exit 1
+    fi
+    # fontconfig 2.15 names its cache files <md5-of-the-dir>-le64.cache-9 and writes
+    # a CACHEDIR.TAG beside them. Two things follow, and both of the assertions the
+    # first version of this block made are wrong in an instructive way:
+    #   - the extension is .cache-9, not .fccache, so counting *.fccache finds
+    #     nothing and reads as "no cache was built" while the cache is right there
+    #   - the filename is a HASH of the directory path, so a font name can never appear
+    #     in it. Asserting that the cache "contains DejaVuSansMono" is not merely
+    #     inconvenient, it is impossible -- the name is inside the file, not the name.
+    # So what belongs here is structural, and the question that actually matters --
+    # "does fontconfig resolve a monospace family, and is the cache being used" -- is
+    # answered at RUNTIME by the QEMU harness with fc-list and fc-match inside the
+    # guest, where the real fonts.conf and the real cachedir apply.
+    ncache=$(find "$fontcachedir" -name '*.cache-*' -type f 2>/dev/null | wc -l)
+    cbytes=$(find "$fontcachedir" -name '*.cache-*' -type f -printf '%s\n' 2>/dev/null \
+             | awk '{t+=$1} END {print t+0}')
+    echo "== fontcache: $nfonts font file(s) -> $ncache cache file(s), ${cbytes} bytes =="
+    if [ ! -f "$fontcachedir/CACHEDIR.TAG" ]; then
+        echo "FAIL mkunion: no CACHEDIR.TAG in $fontcachedir, so fontconfig treats" >&2
+        echo "       the directory as uninitialised and rebuilds it in place." >&2
+        exit 1
+    fi
+    if [ "${ncache:-0}" -lt 1 ] || [ "${cbytes:-0}" -lt 1000 ]; then
+        echo "FAIL mkunion: $nfonts font file(s) produced $ncache cache file(s)," >&2
+        echo "       ${cbytes:-0} bytes. A real index for one font directory runs to" >&2
+        echo "       several kilobytes, so this is an EMPTY cache, not a small one." >&2
+        exit 1
+    fi
+    echo "== fontcache: CACHEDIR.TAG present and the index is non-trivial =="
+fi
+
+# --- resolve every ELF NEEDED against the image --------------------------------------
+# A binary can carry a DT_NEEDED for a library the image does not contain, and the
+# result is not a degraded binary -- it is a binary that will not start. The loader
+# opens every NEEDED entry before running any of the program's own code, so there is
+# no partial function and no error message from the program itself: ld.so prints
+# "error while loading shared libraries" and the process is gone.
+#
+# This check exists because it found a real one. `ar` and `ranlib` recorded
+# NEEDED libfl.so.2 and no package shipped libfl, because binutils' LEXLIB=-lfl was
+# satisfied out of the BUILD chroot by an untracked `flex` that was never itself
+# packaged. binutils built and packaged cleanly; the image shipped two dead binaries.
+# Nothing else in the image noticed, because nothing else in the image is `ar`.
+#
+# So the sweep reads DT_NEEDED from every ELF under the image's bin dirs and resolves
+# each one the way ld.so actually would: the DT_RPATH/DT_RUNPATH of that specific
+# binary first, then the image's ld.so.cache, then the directories ld.so.conf lists.
+# RPATH is not optional bookkeeping here. Two NEEDED entries in this image look
+# missing if you only consult ld.so.cache and are in fact fine:
+#     /usr/bin/perl      NEEDED libperl.so                 RPATH /usr/lib/perl5/5.44/core_perl/CORE
+#     /usr/bin/udevadm   NEEDED libsystemd-shared-257.so    RPATH /usr/lib64/systemd
+# The second is the interesting one: /usr/lib64/systemd is not listed in ld.so.conf,
+# so a cache-only check reports it missing while the loader resolves it correctly.
+# A check that cannot tell those apart is not a check.
+#
+# objdump rather than readelf because the host has binutils but the STAGED tree does
+# not necessarily; this runs on the host against staged files.
+# An ARRAY, not a space-joined string. mkunion runs under bash so an unquoted
+# $elfdirs would split correctly, but the sweep is copied and re-run interactively for
+# debugging -- and zsh, which is what an interactive session here uses, does NOT
+# word-split unquoted parameters. A sweep that reports "0 binaries" instead of
+# "0 unresolved" in that context looks like a passing check and is not one. The array
+# behaves identically under both shells and is not one character longer.
+elfdirs=("$stage/usr/bin" "$stage/usr/sbin" "$stage/usr/local/bin" "$stage/bin" "$stage/sbin")
+# ...filtered to the ones that exist, immediately, because every `find "${elfdirs[@]}"`
+# below inherits the problem otherwise. mkunion runs under `set -eu; set -o pipefail`,
+# and find exits 1 on a path that does not exist -- this staged image has no
+# usr/local/bin, so a single unfiltered array aborts the script at the first
+# `nelf=$(find ... | wc -l)` with NO output. That is the same silent-abort shape three
+# times over, and the reason is the same every time: a status from the far left of a
+# pipeline, through a command substitution, kills a `set -e` script before the code that
+# would have explained it runs. A directory that does not hold binaries is not a place
+# to look for binaries, so dropping it is correct rather than merely defensive.
+elfdirs=()
+for d in "$stage/usr/bin" "$stage/usr/sbin" "$stage/usr/local/bin" "$stage/bin" "$stage/sbin"; do
+    [ -d "$d" ] && elfdirs+=("$d")
+done
+if [ "${#elfdirs[@]}" -eq 0 ]; then
+    echo "FAIL mkunion: no bin directory exists under $stage" >&2
+    exit 1
+fi
+echo "== elf: sweeping ${#elfdirs[@]} bin directories (${elfdirs[*]#$stage/}) =="
+nelf=0; nneeded=0
+needsfile=$(mktemp); havefile=$(mktemp); rpathfile=$(mktemp)
+trap 'rm -f "$needsfile" "$havefile" "$rpathfile"' EXIT
+# Each cached entry contributes its soname ONLY IF THE FILE IS STILL THERE, and that
+# conditional is the whole reason this is a named function rather than a one-liner.
+#
+# ld.so.cache is a stale index by construction. It records soname -> path, and the loader
+# consults it without re-checking that the path exists -- correct for the loader, which is
+# regenerated on every install, and wrong for a build-time audit. Deleting libfl.so.2 from
+# the staged tree left the cache still naming it, and the sweep cheerfully reported
+# "every NEEDED resolves" over an image whose ar could not start. A check that reads a
+# cache and believes it verifies nothing: it re-reports what the earlier ldconfig step
+# already believed, and it would have passed this build with the one library that was
+# actually missing.
+#
+# The function is declared OUTSIDE the { } group below on purpose. Defining it inside
+# makes its closing brace close the group instead, and the shell then reports the
+# imbalance 20-odd lines away, at the end of the extracted block:
+#     syntax error: unexpected end of file from `{` command on line 25
+# An inline `while read ... done || true` is not valid where a pipeline is expected, and
+# the error names neither construct. Both forms of that mistake are kept here because the
+# second is much harder to see than the first.
+cached_sonames() {
+    ldconfig -p -C "$stage/etc/ld.so.cache" 2>/dev/null | sed -n 's/.*=> //p' \
+        | while read -r p; do
+              if [ -e "$stage$p" ]; then echo "${p##*/}"; fi
+          done
+    return 0
+}
+
+# Collect every soname the image can satisfy: the loader cache plus the directories
+# ld.so.conf names. A directory not on that list only counts via a binary's own RPATH.
+{
+    # sed, not grep -oE: the cache lines are "  libz.so.1 (libc6,x86-64) => /usr/lib64/libz.so.1"
+    # and taking everything after the LAST "=>" then basename gives the soname. The
+    # earlier grep -oE '=> [^ ]+' was fine in principle but was chained through a
+    # quoting layer that, in one test harness, mangled the pattern and emitted
+    # addresses instead of library names.
+    # The || true is REQUIRED, not defensive noise. mkunion runs under `set -e -o
+    # pipefail`, and ldconfig exits non-zero when the cache it is pointed at does not
+    # exist -- which it does not at this point, because the ld.so.cache that DOES exist
+    # was written by the earlier ldconfig step into a directory this block reads before
+    # that step has necessarily re-run, and more simply because a first-time build has
+    # no cache yet. Under pipefail that non-zero status propagates out of the pipeline,
+    # out of the { } group, and aborts the entire script with NO output:
+    #     mkunion exited 1, last line printed was the fontconfig cache summary
+    # The sweep block is 300 lines below any message about the sweep, so a silent abort
+    # at its first pipeline looks exactly like the block not existing. Guarding the
+    # pipeline is what makes the failure mode legible.
+    cached_sonames
+    # `|| true` on this loop as well, and it is the one that actually aborted. mkunion
+    # sets `set -eu; set -o pipefail`, and find returns 1 for a directory that does not
+    # exist. A staged image has no /lib or /lib64 -- everything is usrmerged into /usr --
+    # so the last two iterations of this loop always failed, pipefail propagated the
+    # status out of the { } group, and the script exited 1 with no message. The last
+    # thing printed was the fontconfig summary, ~300 lines of traced output above the
+    # sweep's first echo, so it read as "the sweep never ran" rather than "the sweep
+    # crashed". Missing directories are not interesting here: a library in a directory
+    # that does not exist is not a library the image can load.
+    for d in /usr/lib64 /usr/lib /lib64 /lib /usr/local/lib64 /usr/local/lib; do
+        [ -d "$stage$d" ] || continue
+        find "$stage$d" -maxdepth 1 \( -name '*.so*' -type f -o -name '*.so*' -type l \) 2>/dev/null
+    done | xargs -r -n1 basename 2>/dev/null || true
+} | sed '/^$/d' | sort -u > "$havefile" || true
+nhave=$(wc -l < "$havefile")
+# One objdump pass over all binaries. -P4 because this is the long pole and the host
+# has 4 cores; a serial pass over 758 binaries is minutes of pure wait.
+# Match on the FIELD ($1 == "NEEDED"), not on the text. This went through four wrong
+# forms, and every one of them reported success or invented findings, which is why it
+# is spelled out rather than left terse:
+#
+#   /^NEEDED/            objdump INDENTS these fields by two spaces ("  NEEDED   x.so"),
+#                        so this matches nothing and the sweep reports 0 unresolved.
+#   /^[ \t]*NEEDED[ \t]/  inside a shell single-quoted awk program, backslash and t
+#                        are LITERAL, so the class is [space, backslash, t] and it still
+#                        does not match. It also produced sonames that do not exist:
+#                        0x000000000001f350, l0x00000000000096f8
+#   /[ ]NEEDED[ ]/       unanchored on a literal space, so it matches -- but NEEDED
+#                        also appears INSIDE other section lines, and $2 of those is
+#                        garbage. It reported 8 unresolvable libraries of which 6 were
+#                        invented: `00000001c`, `8`, `align`, `lr--`, `r--`,
+#                        `libc.so.60000000e950` (a NEEDED concatenated with the next
+#                        line's offset).
+#   $1 == "NEEDED"       exact. The first whitespace-separated field of a dynamic entry
+#                        is the tag, on every objdump version that indents or does not.
+#
+# A check that cannot fail is worse than no check, because "0 unresolved" reads as a
+# pass; and a check that invents findings is worse than both, because it trains you to
+# ignore it.
+# SERIAL, in batches of 200, on purpose. This was `xargs -P 4` and it was WRONG in a way
+# that looked like a finding. objdump writes each line with more than one write(2), so
+# under -P4 four objdump processes interleave partial lines in the shared pipe and the
+# downstream awk reads torn tokens as if they were library names. The sweep then reported
+# invented NEEDED entries -- LASZ, rom, 00000003b940, 96917, c9c, LIBCXX_3.4.11 -- and a
+# DIFFERENT set of them on every run, which is the give-away: a real missing library does
+# not vary between executions.
+#
+# The count proves it: -P 1 yields 90 distinct NEEDED, -P 4 yields 93. The extra three are
+# corruption, not discovery. One serial objdump over batches of 200 files gives the same
+# 90 and is not slower in any way that matters -- this runs once per image build, and the
+# whole sweep is a few seconds.
+#
+# A check that reports a different result each time it is run is not a check. It is worse
+# than none, because a reader cannot tell its noise from a real defect, and the natural
+# response to a check that cries wolf three times is to stop reading it.
+find "${elfdirs[@]}" -maxdepth 1 -type f -print0 2>/dev/null \
+  | xargs -0 -r -n 200 sh -c 'objdump -p "$@" 2>/dev/null || true' _ \
+  | awk '$1 == "NEEDED" { print $2 }' | sed '/^$/d' | sort -u > "$needsfile" || true
+nneeded=$(wc -l < "$needsfile")
+# Per-binary resolution: for each NEEDED soname, is it in the global have-set, or
+# does ANY binary's RPATH directory contain it? Collecting the RPATH dirs as a set is
+# sound for a liveness question ("can any binary load this"), which is the question
+# that matters: a broken ar breaks the build even if some other binary supplies it.
+#
+# The `sh -c '... || true' _` wrapper and the trailing `|| true` are both load-bearing,
+# and both were arrived at the slow way. /usr/bin contains a non-ELF file
+# (/usr/bin/perlbug is a shell script), objdump exits 1 on it, and xargs -P4 exits 123
+# if any child fails. Under `set -eu; set -o pipefail` a pipeline's status is the
+# rightmost NON-ZERO status, so a failure from xargs several lines to the left aborts
+# the script at the end of the pipeline -- which is why the same abort kept reappearing
+# just after the fontconfig summary with the sweep's first echo never printed. Guarding
+# the NEEDED sweep and not this one moved the abort forward by a single line, which is
+# the expensive way to learn that in a `set -e` script every pipeline needs a guard, not
+# only the one that happens to be the last.
+# i <= NF, NOT i < NF. An RPATH line has exactly two fields -- the tag and the path --
+# so NF is 2, and a loop written `for (i=2; i<NF; i++)` never executes even once. That
+# collected ZERO RPATH directories, silently, and the sweep then reported libperl.so and
+# libsystemd-shared-257.so as unresolvable when both are present at exactly the paths
+# their binaries name in RPATH. The first version of this check "found" those two as
+# defects. They are not defects:
+#     /usr/bin/perl      NEEDED libperl.so              RPATH /usr/lib/perl5/5.44/core_perl/CORE
+#     /usr/bin/udevadm   NEEDED libsystemd-shared-257.so RPATH /usr/lib64/systemd
+# The second is the one worth keeping: /usr/lib64/systemd is not listed in ld.so.conf,
+# so any check that consults only ld.so.cache will always call it missing. Only the
+# loader's own RPATH search finds it, which is why this block resolves RPATH at all.
+find "${elfdirs[@]}" -maxdepth 1 -type f -print0 2>/dev/null \
+  | xargs -0 -r -n 200 sh -c 'objdump -p "$@" 2>/dev/null || true' _ \
+  | awk '$1 == "RPATH" || $1 == "RUNPATH" { for (i=2; i<=NF; i++) { n=split($i,p,":"); for (j=1;j<=n;j++) print p[j] } }' \
+  | sort -u > "$rpathfile" || true
+# $ORIGIN is substituted by the loader at load time, and this image has binaries that
+# use it -- the LLVM tools all carry RPATH=$ORIGIN/../lib. Concatenating "$stage$rp"
+# on that literally searches a directory named ".../usr/bin/$ORIGIN/../lib", which does
+# not exist, and on top of that the shell splits $ORIGIN into "$" and "ORIGIN", so the
+# path it actually searched was ".../usr/bin/" itself. That is not harmless: it added
+# every soname in usr/bin to the have-set, which is how two entries with no business
+# being there ("0034e30" and "l", fragments of hex strings from other RPATH values)
+# ended up marked resolvable.
+#
+# So $ORIGIN is resolved against the BINARY's own directory, which is what the loader
+# does, and every other path is used as-is. The loop is per-binary rather than over a
+# merged set, because $ORIGIN is per-binary by definition.
+while read -r rp; do
+    case "$rp" in
+        '$ORIGIN'*)
+            d=${rp#\$ORIGIN}
+            for b in "${elfdirs[@]}"; do
+                find "$b$d" -maxdepth 1 -name '*.so*' 2>/dev/null
+            done | xargs -r -n1 basename 2>/dev/null
+            ;;
+        /*)
+            find "$stage$rp" -maxdepth 1 -name '*.so*' 2>/dev/null | xargs -r -n1 basename 2>/dev/null
+            ;;
+        *)
+            # Not an absolute path and not $ORIGIN: not a search path the loader would
+            # use. Ignore it rather than searching something meaningless.
+            ;;
+    esac
+done < "$rpathfile" | sed '/^$/d' | sort -u >> "$havefile" || true
+sort -u -o "$havefile" "$havefile"
+nelf=$(find "${elfdirs[@]}" -maxdepth 1 -type f 2>/dev/null | wc -l)
+unresolved=$(comm -23 "$needsfile" "$havefile")
+nunresolved=$(printf '%s' "$unresolved" | grep -c . || true)
+echo "== elf: swept $nelf binaries -> $nneeded distinct NEEDED, $nhave resolvable =="
+if [ "${nunresolved:-0}" -gt 0 ]; then
+    # Name the OWNERS as well as the sonames. A missing soname is a fact; which
+    # binaries are dead because of it is the finding.
+    echo "FAIL mkunion: $nunresolved NEEDED library/libraries that the image cannot" >&2
+    echo "       resolve. Every binary naming one of these fails to start:" >&2
+    printf '%s\n' "$unresolved" | sed 's|^|         missing: |' >&2
+    for lib in $unresolved; do
+        # One objdump per missing soname rather than one pass with state, because
+        # there are normally ZERO missing sonames on this path -- so the complexity
+        # would only ever be exercised on failure, where a bug in the REPORTING would
+        # be misread as a bug in the image. Bounded to 5 owners per soname.
+        find "${elfdirs[@]}" -maxdepth 1 -type f 2>/dev/null | while read -r f; do
+            if objdump -p "$f" 2>/dev/null | awk -v L="$lib" '$1 == "NEEDED" && $2 == L { found = 1 } END { exit !found }'; then
+                echo "         dead:   ${f#$stage} needs $lib"
+            fi
+        done | head -5 >&2
+    done
+    echo "       A NEEDED with no package supplying it usually means the build" >&2
+    echo "       environment supplied it from an untracked chroot file. Look for" >&2
+    echo "       an un-packaged tool in the chroot rather than adding a stub." >&2
+    exit 1
+fi
+echo "== elf: every NEEDED resolves (ld.so.cache + ld.so.conf + per-binary RPATH) =="
+
 mkdir -p "$stage/etc/default"
 for f in etc/default/useradd etc/udhcpc/default.script; do
     if [ ! -f "$project_root/rootfs/$f" ]; then
@@ -415,11 +749,73 @@ fi
 # packaged config points `output * bg` at a file that is not in the image.
 # Same relationship as /etc/rc.boot and /etc/fstab: packages provide the
 # machinery, rootfs/ provides the site policy.
+#
+# This comment already described the defect in Phase 14, and knowing about it was not
+# the same as fixing it: the site config was written but still carried upstream's
+# wallpaper line, and the only thing that noticed was a swaynag dialog nobody reads.
+# The gate below is what turns that knowledge into a build failure.
 if [ -f "$project_root/rootfs/etc/sway/config" ]; then
     mkdir -p "$stage/etc/sway"
     cp -f "$project_root/rootfs/etc/sway/config" "$stage/etc/sway/config"
     chmod 644 "$stage/etc/sway/config"
 fi
+
+# --- the compositor's own config must parse, AFTER the site copy ----------------------------------------------------
+# sway's config language has no warning tier for a bad `output` line. The parser stops
+# at the first error, everything below it is silently never executed, and sway carries on
+# running with the partial config -- so a bad line 20 lines above the keybindings yields
+# a desktop with no keybindings at all, and no visible complaint beyond one swaynag
+# dialog at every boot.
+#
+# That is exactly what CLAY had from Phase 14 onward:
+#     [ERROR] [sway/commands/output/background.c:126] Unable to access background file
+#             '/usr/share/backgrounds/sway/Sway_Wallpaper_Blue_1920x1080.png'
+#     [ERROR] [sway/config.c:814] Error on line 24 'output * bg ...': no valid fallback
+#     [ERROR] [sway/config.c:440] Error(s) loading config!
+# Line 24 precedes every `bindsym` in the file, so `bindsym $mod+Return exec $term` had
+# never been registered. The session looked entirely healthy -- sway, swaybar and swaybg
+# all ran -- and the terminal simply never opened on the key. Found in Phase 16 Step 2
+# by asking sway to validate its own config, which is the check to run instead of
+# assuming the config is fine because the desktop appears.
+#
+# Three things were wrong with the first version of this gate, all of which made it
+# silently pass, which is worse than not having it:
+#   1. it called `sway` on the HOST, where sway does not exist. The command substitution
+#      returned empty, the error test saw no error, and the gate reported a pass.
+#   2. it ran sway in the chroot with no backend, and sway exits at
+#      "[sway/server.c:247] Unable to create backend" BEFORE it ever parses the config --
+#      so the gate would have passed on a broken config even with sway present.
+#   3. its error filter was `\[ERROR\] \[sway`, which matches that same backend error.
+# The fix for 2 is the interesting one: wlroots' headless backend gives sway a display to
+# create without any DRM device, so the parser runs and the real config errors appear.
+#     WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+#     sway --validate -c <config>
+#   -> on the broken config: the wallpaper error and "Error(s) loading config!"
+#   -> on the fixed one:  silent
+swaycfg_in_chroot="/build/${stage#"$native_dir"/}/etc/sway/config"
+if [ -f "$stage/etc/sway/config" ]; then
+    swerr=$(clay_run "WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
+                        XDG_RUNTIME_DIR=/tmp sway --validate -c '$swaycfg_in_chroot' 2>&1" \
+            | grep -E "\[ERROR\] \[sway/(config|commands)/" || true)
+    if [ -n "$swerr" ]; then
+        echo "FAIL mkunion: sway's own config does not parse. sway STOPS at the first" >&2
+        echo "       error and silently never runs anything below it, so a bad line" >&2
+        echo "       near the top of the file means the keybindings at the bottom do" >&2
+        echo "       not exist at all:" >&2
+        printf '%s\n' "$swerr" | sed 's/^/         /' >&2
+        exit 1
+    fi
+    echo "== sway: /etc/sway/config parses clean (sway --validate, headless backend) =="
+    # Assert the keybinding the desktop hangs on, by name. Parsing cleanly is not the same
+    # as containing the binding, and this file is site policy from rootfs/.
+    if ! grep -qE '^[[:space:]]*bindsym [$]mod[+]Return exec [$]term' "$stage/etc/sway/config"; then
+        echo "FAIL mkunion: /etc/sway/config has no 'bindsym \$mod+Return exec \$term'." >&2
+        echo "       \$term is: $(grep -E '^set [$]term ' "$stage/etc/sway/config" | head -1)" >&2
+        exit 1
+    fi
+    echo "== sway: Mod4+Return is bound to \$term =="
+fi
+
 
 # --- merged-usr: fold top bin/sbin/lib/lib64 into usr/*, then link ------------
 # Staged payloads land outside usr/ for real reasons (util-linux sbindir,

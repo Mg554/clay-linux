@@ -253,6 +253,72 @@ else
     bad "rootfs site policy" "package files under rootfs/ (should be packages):$strays"
 fi
 
+# --- the boot path must still start its services ------------------------------------
+# Added after an index-based line splice deleted 99 lines of rootfs/etc/rc.boot --
+# everything between `ip link set eth0 up` and the end of the time section -- during
+# Phase 16 Step 2. `sh -n` still passed, because the file remained valid shell; the
+# damage was invisible to every syntax check. The boot still worked, and even still
+# printed CLAY-NET-OK, because the address had been configured by the time the probe ran.
+# What was actually gone was the code that STARTED dhcpcd and chronyd.
+#
+# The general lesson is that a static check can only guard the invariants someone thought
+# to name, so the ones named here are the load-bearing ones of the boot path: a script
+# that has been edited must still start the network, the time daemon and the session.
+# `git diff` would have caught it as a reviewer, but there is no reviewer here.
+boot_missing=""
+rcboot="$project_root/rootfs/etc/rc.boot"
+if [ -f "$rcboot" ]; then
+    for want in "dhcpcd" "chronyd" "CLAY-PTMX"; do
+        grep -q "$want" "$rcboot" || boot_missing="$boot_missing $want"
+    done
+    # The network and time sections must be present as EXECUTABLE lines, not only in
+    # the comments that document them -- a file that explains why dhcpcd matters and no
+    # longer runs it is worse than one that never claimed to.
+    grep -qE '^[[:space:]]*(setsid )?dhcpcd ' "$rcboot" || boot_missing="$boot_missing dhcpcd-start"
+    grep -qE '^[[:space:]]*chronyd' "$rcboot" || boot_missing="$boot_missing chronyd-start"
+    if [ -n "$boot_missing" ]; then
+        bad "rc.boot service starts" "rc.boot no longer has:$boot_missing"
+    else
+        ok "rc.boot service starts" "dhcpcd, chronyd and the PTY check all present"
+    fi
+else
+    bad "rc.boot service starts" "$rcboot is missing (git add -f rootfs/etc/rc.boot)"
+fi
+
+# --- packaging driver syntax ---------------------------------------------------
+# `bash -n scripts/chroot-pkg-all.sh` CANNOT check the driver. The driver is written
+# into the chroot through a quoted heredoc:
+#     cat > "$native_dir/driver.sh" <<'DRIVER_EOF'
+# and bash treats a quoted heredoc body as opaque text, so the wrapper parses cleanly
+# no matter what is inside. The body is only parsed when the chroot sources it, which
+# is why a syntax error there surfaces as a driver that fails before it builds
+# anything:
+#     /build/driver.sh: line 2915: syntax error: unexpected end of file from `if'
+#     command on line 427
+#
+# That exact failure happened in Phase 16 Step 2: a splice joined a block's closing
+# `fi` to the next line as `fiauto bash 5.3 ...`, so an `if` opened at line 427
+# swallowed the entire rest of the driver -- 240 lines of packages silently became
+# unreachable and the build produced nothing, while `bash -n` on the wrapper
+# reported success throughout. It cost a build to find and a second to understand.
+#
+# So the body is extracted and checked properly here. It is a static check on a file
+# that is regenerated on every driver run, so it is exact rather than a proxy.
+driver="$project_root/scripts/chroot-pkg-all.sh"
+body=$(awk '/^cat > "\$native_dir\/driver\.sh" <<.DRIVER_EOF.$/{f=1;next} /^DRIVER_EOF$/{f=0} f' "$driver")
+if [ -z "$body" ]; then
+    bad "driver body syntax" "could not extract the driver heredoc from chroot-pkg-all.sh"
+else
+    tmpbody=$(mktemp)
+    printf '%s\n' "$body" > "$tmpbody"
+    if err=$(bash -n "$tmpbody" 2>&1); then
+        ok "driver body syntax" "$(printf '%s\n' "$body" | grep -c .) lines parse cleanly"
+    else
+        bad "driver body syntax" "$err"
+    fi
+    rm -f "$tmpbody"
+fi
+
 # --- verdict ----------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] && echo "PHASE 11 REPO SERVER VERIFIED"

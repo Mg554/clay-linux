@@ -511,6 +511,96 @@ precisely what the rsync expressed — every header, preserving structure, and n
 non-header file dragged along by a directory copy. 1,000 headers result.
 
 
+**`ar` and `ranlib` had a `NEEDED` on a library no package shipped — the
+untracked-build-environment class of defect, found by a new check rather than by a
+symptom.** Sweeping every ELF binary in the staged tree for `DT_NEEDED` entries and
+resolving each against the image's own `ld.so.cache` found `libfl.so.2`
+unresolvable, needed by exactly `ar` and `ranlib`.
+
+The cause is visible in binutils' own generated Makefile:
+
+    529: LEXLIB = -lfl
+    815: ar_LDADD = $(BFDLIB) $(LIBIBERTY) $(LEXLIB) $(LIBINTL)
+
+`ar` parses the archive with a flex scanner (`arlex.l`), so `-lfl` is a genuine build
+dependency. The build environment satisfied it from an **untracked** `/usr/lib/libfl.so.2`
+left in the chroot by a `flex` that was never itself packaged — the same failure
+`gcc` had before it was made to live-install in Phase 15 Step 3. So the *build*
+succeeded and the *image* was broken, which is the exact shape of the trap: a build
+environment that is a strict superset of the image hides defects rather than causing
+them.
+
+`ar` imports no fl symbol at all (`objdump -T` shows only `fflush`), because flex's
+runtime was inlined, so the dependency is invisible at the symbol level. It is
+`ld.so` that will try to load `libfl.so.2` and fail, so `ar` and `ranlib` are dead
+binaries in the image. This is asserted in the driver now.
+
+Two other unresolvable `NEEDED` entries turned out **not** to be defects, and the
+check accounts for them rather than suppressing them:
+
+- `libperl.so` on `/usr/bin/perl` — resolved by `RPATH=/usr/lib/perl5/5.44/core_perl/CORE`
+- `libsystemd-shared-257.so` on `/usr/bin/udevadm` — resolved by `RPATH=/usr/lib64/systemd`,
+  a directory `ld.so.conf` does not list, so an `ld.so.cache`-only check reports it
+  as missing when the loader itself would not
+
+| flex | 2.6.4 | flex-2.6.4.tar.gz | e87aae032bf07c26f85ac0ed3250998c37621d95f8bd748b31f15b33c45ee995 | http://deb.debian.org/debian/pool/main/f/flex/flex_2.6.4.orig.tar.gz |
+| bison | 3.8.2 | bison-3.8.2.tar.xz | 9bba0214ccf7f1079c5d59210045227bcf619519840ebfa80cd3849cff5a5bf2 | https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz |
+
+### Phase 16 Step 2 — terminal, fonts, and the process monitor
+
+**htop 3.5.3 needs autotools, and so does a large class of packages.** Its tarball
+ships `configure.ac` and `autogen.sh` and **no `configure`** — and neither 3.4.1 nor
+3.2.2 from the pool differ, because Debian's `*.orig.tar.gz` is the upstream git
+tree. Upstream's own GitHub archive has no `configure` either. So htop is
+unbuildable in CLAY without an autotools implementation, which is the same
+situation that `gettext`'s `msgfmt` was: a standard build tool whose absence blocks
+a class of packages rather than one instance, and the right response is to build it
+once.
+
+`m4` 1.4.19, `perl` 5.44 and `gawk` 5.3.2 are all already in the image, so the
+chain is only `autoconf` → `automake` → `htop`. libtool is not needed: htop uses
+`AC_PROG_CC` and `AC_PROG_RANLIB` and no libtool macros.
+
+**ncurses is built TWICE, because `--enable-widec` and the narrow library are
+mutually exclusive.** Phase 16 Step 2 first tried to simply widen the existing
+`ncurses` package, and that would have produced an image with no shell. With
+`--enable-widec`, ncurses 6.5's configure emits **no `libncurses.la` rule at
+all** — only `libncursesw` — so the package came out with `libncursesw`,
+`libformw`, `libmenuw` and `libpanelw` and **without** `libncurses.so.6`, which the
+image's own `bash` records as `NEEDED`. There is no flag that fixes this; ncurses
+6.x simply does not build the narrow compatibility library when widec is on, which
+is why every distribution builds it twice. So it is built twice here, as two
+packages: `ncurses` keeps the narrow `libncurses.so.6` that bash and coreutils
+need, and `ncursesw` adds `libncursesw.so.6`, `libtinfo.so.6` and `ncursesw.pc`.
+
+That split is load-bearing for htop, which tries `ncursesw6 ncursesw5 ncursesw
+ncursestw6 ncursestw5 ncursestw` *before* the narrow names and then sets
+`htop_curses_capability=wide`. Against the narrow build its box-drawing and meter
+characters render as escapes or blanks — the classic symptom of an ncurses
+configured `--disable-widec`. The narrow `libncurses.so.6.5` in the image was
+verified to need only `libc.so.6`, so it is self-contained and the absence of
+`libtinfo` is not a pre-existing gap.
+
+**The terminal and the font are already there, which is worth stating plainly.**
+`foot` 1.28.0 is built and fully linked — `libfcft`, `libpixman`,
+`libwayland-client`, `libxkbcommon`, `libfontconfig`, `libfreetype`, `libharfbuzz`,
+`libgraphite2` all resolve — and it ships its own terminfo entry at
+`/usr/share/terminfo/f/foot`. `fontconfig` 2.15.0 and `freetype` 2.13.3 are present
+as Phase 12 prerequisites for GTK. And `dejavufonts` 2.37 already ships
+`DejaVuSansMono.ttf` and `DejaVuSansMono-Bold.ttf`, which is precisely the pair a
+terminal needs; the 5 files are a deliberate subset (the Mono family plus Sans),
+not a truncated package, and are not "fixed" by adding the other 35.
+
+What is genuinely missing is the **fontconfig cache**, the **fourth** whole-image
+index a staging install drops, after `ld.so.cache`, `gschemas.compiled` and
+`icon-theme.cache`. `fc-cache` runs as a post-install step and, like the others,
+is skipped or misdirected under `DESTDIR`. With no cache, fontconfig re-parses
+every font file on every lookup — a per-draw cost inside both GTK and foot.
+
+| autoconf | 2.73 | autoconf-2.73.tar.xz | 9fd672b1c8425fac2fa67fa0477b990987268b90ff36d5f016dae57be0d6b52e | http://deb.debian.org/debian/pool/main/a/autoconf/autoconf_2.73.orig.tar.xz |
+| automake | 1.19 | automake-1.19.tar.xz | e3e2c2e3abf37898138db5b6c1d1dc35c9160c5978be7947d2c741705251d445 | http://deb.debian.org/debian/pool/main/a/automake/automake_1.19.orig.tar.xz |
+| htop | 3.5.3 | htop-3.5.3.tar.gz | edf25ee020a5263ffbef9eef5a8c14392bf74e78b3d5c8bc64d9343dd9a82605 | http://deb.debian.org/debian/pool/main/h/htop/htop_3.5.3.orig.tar.gz |
+
 ### Phase 16 Step 1 — networking, utilities, and time
 
 **CLAY had a CA bundle nowhere, and curl without one cannot verify anything.** There

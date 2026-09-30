@@ -53,6 +53,64 @@ while [ "$i" -lt 30 ]; do
     sleep 1
 done
 
+# ensure_pty [label]
+#
+# The PTY multiplexer must be mode 0666. This is a function, called more than once,
+# because asserting it once is not enough -- and that is a fact discovered by measurement,
+# not by reasoning.
+#
+# Measured across several boots, with a verified chmod in rc.boot (reporting 666) and a
+# second verified one here (also reporting 666), the mode was still 0620 root:tty when the
+# session came up and the terminal could not start:
+#
+#     rc.boot            /dev/pts/ptmx 666   (says so, with a checked retry loop)
+#     clay-session-run   /dev/pts/ptmx 666   (says so)
+#     ~35s later, in-guest: 620 root:tty      and no unprivileged process can open a PTY
+#
+# Changing the devpts mount from mode=0620 to mode=0666 did not stop it, and a manual
+# chmod at that later point held for 30s+. So whatever re-creates the node does so with
+# permissions that the mount options do not govern, and no single actor has been
+# identified. The reversion is also the reason the session appears to fail at random:
+# a sway retry that happens to land while pts/ptmx is 0620 dies, and one that lands after
+# it is repaired succeeds.
+#
+# The response is deliberately not "understand the actor" -- not with this much evidence --
+# but "stop depending on it". The invariant is cheap to re-assert and catastrophic to
+# lose, so it is asserted at the start of the session window, at the end of it, and once
+# more a few seconds after that. Each call verifies the RESULT and reports it, so a boot
+# on which the reversion wins is visible on the console instead of presenting as a
+# terminal emulator that mysteriously will not start.
+#
+# /dev/ptmx is also made a symlink to pts/ptmx, which is what util-linux documents and
+# what every distribution ends up with -- arranged by udev there. CLAY has no udev rules
+# daemon, so it is arranged here, where the device is actually used.
+ensure_pty() {
+    _lbl=${1:-session}
+    [ -L /dev/ptmx ] || { rm -f /dev/ptmx 2>/dev/null && ln -s pts/ptmx /dev/ptmx 2>/dev/null; }
+    _try=0
+    while [ "$_try" -lt 20 ]; do
+        _try=$((_try + 1))
+        case "$(stat -c '%a' /dev/pts/ptmx 2>/dev/null || echo)" in
+            666|666*) break ;;
+            "") : ;;
+            *) chmod 0666 /dev/pts/ptmx 2>/dev/null || true ;;
+        esac
+        sleep 0.1
+    done
+    _mode=$(stat -c '%a' /dev/pts/ptmx 2>/dev/null || echo absent)
+    case "$_mode" in
+        666*)
+            say "PTY ready at $_lbl (/dev/pts/ptmx 0666, /dev/ptmx -> $(readlink /dev/ptmx 2>/dev/null))"
+            ;;
+        *)
+            say "WARNING: /dev/pts/ptmx is $_mode at $_lbl after $_try tries -- no terminal"
+            say "         emulator can allocate a PTY as the unprivileged session user"
+            ;;
+    esac
+}
+
+ensure_pty "session start"
+
 if ! grep -q ' /dev/pts devpts ' /proc/mounts 2>/dev/null; then
     say "WARNING: /dev/pts is not mounted — terminal emulators will not work"
 fi
@@ -88,7 +146,14 @@ RUNTIME=/run/user/$SESSION_UID
 
 ready=0
 j=0
-while [ "$j" -lt 40 ]; do
+# 40 was sized for one sway startup. clay-session-user now retries a failed renderer
+# init up to 4 times with 2s between, and one startup under TCG takes 20-25s, so a
+# legitimately-recovering session can need 100s+ before the IPC socket appears. Polling
+# for 40s and then declaring the session dead would make the retry invisible and report
+# the very failure it was added to fix. The outer supervisor is clay-init, which
+# respawns clay-session-run if it exits, so a genuine failure is still reported -- just
+# not prematurely.
+while [ "$j" -lt 150 ]; do
     if ! kill -0 "$sess" 2>/dev/null; then
         break                       # exited: fall through to the exit report
     fi
@@ -102,6 +167,15 @@ done
 
 if [ "$ready" -eq 1 ]; then
     say "CLAY-SESSION-READY (sway IPC socket up after ${j}s, as $SESSION_USER in $RUNTIME)"
+    # Re-assert the PTY after the compositor is up, and again shortly after.
+    #
+    # The session takes 20-35s to reach READY under TCG, and the measured reversion
+    # happens inside that window -- so the pre-session call can be undone before the
+    # first keybinding is ever pressed, and the desktop then looks healthy with no
+    # working terminal. These two calls close the window on both sides of it. They are
+    # cheap: a stat and, at most, one chmod.
+    ensure_pty "session ready"
+    ( sleep 8; ensure_pty "session +8s" ) &
 else
     say "CLAY-SESSION-NOT-READY after ${j}s — see the session log"
 fi
