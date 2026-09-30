@@ -548,6 +548,51 @@ of Wi-Fi requires enabling a driver in-kernel first.
   what CLAY produces and is not a verification of anything -- the root is ext4 on a
   partition, and booting one needs the initramfs to loop-mount a filesystem-in-a-file,
   which nothing in the boot path does. `xorriso` is on the host if that is wanted next.
+  **Both items are closed in Step 4 below**, except that the ISO builds and is verified
+  complete but does not yet boot.
+  
+  ### Phase 16 Step 4: chronyd rundir, and a CD image — **COMPLETE, WITH ONE OPEN ITEM**
+
+  ```
+  chronyd 1-in-3   ->  fixed: /run/chrony is a tmpfs path, so rc.boot creates it
+  chronyd stderr  ->  no longer discarded; CLAY-CHRONY-ERR printed on failure
+  chrony.conf     ->  its "UDP is unreachable" claim was false; corrected with the data
+  ISO root mount  ->  initramfs loop-mounts a rootfs image (CLAY-ROOT-ISO-OK)
+  mkiso.sh        ->  CD image from the same gated inst-stage, 5 build gates
+  verify-iso.sh   ->  boots it; currently FAILS, and the failure is bisected
+  ```
+
+  **chronyd.** `/run` is a tmpfs that `clay-init` mounts at every boot, so `/run/chrony` --
+  where `chronyd.sock` lives and `chronyc` is answered -- does not exist when the daemon
+  starts, and nothing in the image can recreate it. `rc.boot` now creates it. Because the
+  symptom was a 1-in-3 flake, the fix was verified by repetition rather than by one green
+  run: **Step 1 27/27 on three consecutive cold boots.**
+
+  The configuration file had explained the failure as slirp not relaying UDP, which is
+  false -- `chronyc sources` reports three live NTP servers at reach 37 with one selected.
+  A wrong explanation of a real fault is worse than none, because it points at the wrong
+  subsystem; it is corrected in place with the measurement.
+
+  **The ISO.** `mkiso.sh` builds a 4 GB CD image from the same `inst-stage` that
+  `mkunion.sh` gates, so the two media carry the same 138 packages. Its gates cover the new
+  boot path -- the three kernel features the loop mount needs, the initramfs applets it
+  calls, and the five files a boot reads, read back off the finished medium. `verify-uefi.sh`
+  still boots 6/6, because the disk partition is tried before the loop mount.
+
+  It does not boot. The firmware returns `EFI_NOT_FOUND` for the El Torito image, and the
+  cause bisects to GRUB's `BOOTX64.EFI` over El Torito specifically: the same binary boots
+  from a FAT ESP (6/6), edk2's own ISO boots on the same firmware, and edk2's shell binary
+  placed in this ISO boots it too. CLAY's El Torito record is the same shape as edk2's.
+  Root cause not found, so `verify-iso.sh` stays the gate and stays red.
+
+  Two claims were removed from `mkiso.sh` because they were false: that the image is a GPT
+  hybrid bootable by `dd` to a stick (`-isohybrid-gpt-basdat` writes neither an MBR nor a
+  GPT on this xorriso), and that it boots legacy BIOS (GRUB 2.14 links `kernel.img` with
+  `.text` at `0x9074`, which `grub-mkimage` rejects). `clay.img` is UEFI-only as well --
+  GPT, ESP, all-zero MBR -- so the two media now match rather than one being quietly worse.
+  Full bisection in `docs/decisions/0012`.
+
+  **Open, and not fixed here.** The ISO does not boot. Everything else in Step 4 is closed.
 
 ### Phase 17: Kernel Rebuild & Live ISO (~6 packages)
 ```
