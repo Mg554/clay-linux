@@ -162,7 +162,51 @@ mount -t proc     none /proc
 mount -t sysfs    none /sys
 mount -t devtmpfs none /dev 2>/dev/null || true
 hostname clay
-echo "CLAY BOOT: \$(uname -r) — \$(uname -m)"
+echo "CLAY BOOT: \$(uname -r) - \$(uname -m)"
+
+# --- ISO / removable-media root --------------------------------------------------
+# A raw disk image has a partition to mount. An ISO does not: the root filesystem is a
+# FILE on the boot medium, and switch_root needs a mounted directory tree rather than an
+# image, so on ISO media the root is loop-mounted. This is what makes a standalone ISO
+# possible at all.
+#
+# It needs three kernel features that CLAY has as BUILT-IN rather than as modules, and
+# that is not a detail: the initramfs has no module loading of any kind, so a modular
+# kernel would need all three shipped inside it:
+#     CONFIG_BLK_DEV_LOOP=y    losetup needs a device to attach to
+#     CONFIG_EXT4_FS=y         the file is ext4 and the initramfs must read it
+#     CONFIG_ISO9660_FS=y      the medium must be readable before anything else
+#
+# Tried AFTER the partition, so a real disk is never slowed or confused by this, and found
+# by PATH on the medium rather than by filesystem label: /clay/rootfs.ext4 is
+# unambiguous, whereas a label needs e2label to exist and the name to not collide with a
+# partition.
+#
+# NOTE on the backslashes: this heredoc is UNQUOTED, so an unescaped \$m is expanded by
+# the generating shell and reaches the initramfs as an empty string. That happened, and
+# the symptom is silent -- an init that tests the empty string matches no device, never
+# attempts the ISO root, and falls through to a healthy-looking shell. The escapes below
+# are load-bearing. The heredoc cannot simply be quoted, because this whole driver lives
+# inside a single-quoted shell string and a quote anywhere in it ends that string early.
+for m in /dev/sr0 /dev/sr1 /dev/sda; do
+    [ -b "\$m" ] || continue
+    mkdir -p /media /newroot
+    mount -t iso9660 -o ro "\$m" /media 2>/dev/null || continue
+    if [ -f /media/clay/rootfs.ext4 ]; then
+        rdev=\$(losetup -f --show /media/clay/rootfs.ext4 2>/dev/null)
+        if [ -n "\$rdev" ] && mount -t ext4 "\$rdev" /newroot 2>/dev/null; then
+            echo "CLAY-ROOT-ISO-OK (loop \$rdev from \$m)"
+            if [ -x /newroot/sbin/init ]; then
+                exec switch_root /newroot /sbin/init
+            fi
+            if [ -x /newroot/etc/rc.boot ]; then
+                exec switch_root /newroot /etc/rc.boot
+            fi
+        fi
+    fi
+    umount /media 2>/dev/null || true
+done
+
 # Installed-system path (mkunion.sh GPT disk on virtio-blk): mount the real
 # root partition (/dev/vda2) and move into it. switch_root re-parents
 # /proc /sys /dev itself. Without a disk (plain -kernel/-initrd boot test)
@@ -171,11 +215,9 @@ if [ -e /dev/vda2 ]; then
     mkdir -p /newroot
     if mount -t ext4 /dev/vda2 /newroot; then
         echo CLAY-ROOT-MOUNT-OK
-        # Real-installed path: Phase 6 real init — clay-init (a static C
-        # PID 1, packaged as clay-init, staged at /usr/sbin/init after the
-        # merged-usr fold). It mounts proc/sys/dev, runs rc.boot for
-        # identity+network, and spawns the console shell itself. Fall back
-        # to rc.boot (pre-Phase-6 images) or a bare shell for old images.
+        # Real-installed path: clay-init (a static C PID 1, packaged as clay-init,
+        # staged at /usr/sbin/init after the merged-usr fold). It mounts proc/sys/dev,
+        # runs rc.boot for identity+network, and spawns the console shell itself.
         if [ -x /newroot/sbin/init ]; then
             exec switch_root /newroot /sbin/init
         fi
@@ -194,7 +236,13 @@ cd /build/initramfs
 # cpio spec: device nodes (console) via gen_init_cpio — no privileges needed,
 # which busybox cpio cannot do. Ship the busybox binary + every applet symlink.
 { echo "dir /dev 0755 0 0"; echo "nod /dev/console 0600 0 0 c 5 1";
-  for d in bin proc sys tmp root etc newroot; do echo "dir /$d 0755 0 0"; done
+# /media is the ISO root mount point. The init also does mkdir -p on it, so this is
+# belt-and-braces for the case where the init is later edited and the mkdir removed.
+#
+# No backticks and no quoted examples of one above: this is a shell script, backticks
+# inside a # comment are STILL command-substituted, and quoting the word in a comment
+# as an illustration has the side effect of running it.
+for d in bin proc sys tmp root etc newroot media; do echo "dir /$d 0755 0 0"; done
   echo "file /init /build/initramfs/init 0755 0 0"
   echo "file /bin/busybox /build/initramfs/bin/busybox 0755 0 0"; } > /tmp/cpio.list
 (cd bin && ls | grep -v "^busybox$" | while read -r b; do

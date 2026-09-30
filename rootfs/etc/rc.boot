@@ -242,7 +242,23 @@ done
 # The NETWORK check below it never printed and the session was never launched, which
 # reads as a broken compositor and is really a blocking daemon in the boot script.
 # Plain `chronyd` daemonises and returns, which is what an rc script wants.
-chronyd >/dev/null 2>&1 || true
+# /run is a tmpfs that clay-init mounts at every boot, so anything under it is
+# GONE the moment the machine powers on. chronyd's rundir -- where it puts
+# chronyd.sock and answers chronyc -- is /run/chrony, and nothing that ships in
+# the image can create it, because the image's own /run content is discarded.
+# Without it chronyd exits and the wait loop below times out:
+#     CLAY-CHRONY-FAIL
+# which is the honest symptom this step set out to remove.
+mkdir -p /run/chrony /var/log/chrony
+
+# chronyd's own stderr is kept, and printed IF IT FAILS. The old line was
+# `chronyd >/dev/null 2>&1`, which is the same mistake clay-session-user made
+# with sway until Phase 16 Step 2: the one diagnostic that would have explained a
+# 1-in-3 failure was the one stream thrown away. A daemon that starts cleanly
+# says nothing, so nothing is printed; a daemon that fails says exactly why.
+if ! chronyd 2>/tmp/chronyd.err; then
+    echo CLAY-CHRONY-START-FAIL: $(head -1 /tmp/chronyd.err 2>/dev/null)
+fi
 # Bounded wait for the control socket, because "chronyd started" is a claim worth
 # checking rather than assuming. CLAY-CHRONY-OK or CLAY-CHRONY-FAIL, 60s ceiling.
 i=0
@@ -253,7 +269,10 @@ while [ $i -lt 60 ]; do
 done
 if [ "$i" -ge 60 ]; then
     echo CLAY-CHRONY-FAIL
-else
+        # Print chronyd's own error, not just the verdict. A boot that says FAIL and
+        # nothing else is a report that cannot be acted on, and this one already cost a
+        # phase to be diagnosable.
+        sed 's/^/CLAY-CHRONY-ERR: /' /tmp/chronyd.err 2>/dev/null | head -4
     echo CLAY-CHRONY-OK
 fi
 
