@@ -1234,6 +1234,25 @@ overhead_mb=512
 size_mb=$(( used_mb + esp_mb + overhead_mb ))
 echo "staging: ${used_mb}MiB + ESP ${esp_mb}MiB -> image ${size_mb}MiB"
 
+# --- Boot files in the root filesystem ---------------------------------------------
+# These must be staged BEFORE the root filesystem is built below, and that ordering is the
+# whole point. The root image is made with `mke2fs -d "$stage"`, so anything written into
+# $stage after that point does not exist on the installed system. The ESP copies of the
+# kernel and initramfs further down are made after the rootfs build and so are fine -- they
+# go to a different filesystem entirely -- but a boot file placed in $stage/boot at that
+# point is simply absent.
+#
+# clay-install needs them: it writes a bootable system by copying the kernel and the
+# initramfs out of the running image. The kernel was already staged under /boot by the
+# kernel build, but the initramfs existed only inside the ESP image, which the running
+# system never mounts. So the installer had nothing to copy and exited with no message.
+mkdir -p "$stage/boot"
+cp -f "$native_dir/initramfs.cpio.gz" "$stage/boot/initramfs.cpio.gz" \
+    || { echo "FAIL mkunion: could not stage the initramfs into the root filesystem" >&2; exit 1; }
+cp -f "$native_dir/bzImage" "$stage/boot/vmlinuz" \
+    || { echo "FAIL mkunion: could not stage the kernel into the root filesystem" >&2; exit 1; }
+echo "  staged kernel + initramfs into the root filesystem /boot"
+
 # --- Build root filesystem (ext4) ---
 root_fs="$native_dir/rootfs.ext4"
 # Root partition size in MiB: total - ESP - 1MiB (GPT header) - alignment
@@ -1304,6 +1323,7 @@ mcopy -i "$esp_fs" "$mkcfg" "::/EFI/BOOT/"
 mmove -i "$esp_fs" "::/EFI/BOOT/esp-grub.cfg" "::/EFI/BOOT/grub.cfg"
 mkdir -p "$stage/boot/grub"
 cp -f "$mkcfg" "$stage/boot/grub/grub.cfg"
+
 
 # --- Build final GPT image by combining partition images ---
 rm -f "$img"
