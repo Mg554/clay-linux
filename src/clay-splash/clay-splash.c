@@ -332,9 +332,8 @@ static void render(uint32_t phase, uint32_t x0, uint32_t x1)
 
 /* ------------------------------------------------------------------- setup ----- */
 
-static int drm_setup(void)
+static int setup_on_card(int fd)
 {
-	int fd = -1;
 	struct drm_mode_res res;
 	struct drm_mode_connector_info *conn = NULL;
 	struct drm_mode_crtc *crtc = NULL;
@@ -344,12 +343,6 @@ static int drm_setup(void)
 	struct drm_mode_map_dumb map;
 	struct drm_mode_addfb add;
 
-	fd = open("/dev/dri/card0", O_RDWR);
-	if (fd < 0) {
-		fail("open /dev/dri/card0");
-		return -1;
-	}
-	memset(&res, 0, sizeof(res));
 	if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
 		fail("MODE_GETRESOURCES");
 		goto fail;
@@ -531,8 +524,8 @@ fail:
 	free(crtc);
 	if (fb_mem)
 		munmap(fb_mem, map.length);
-	if (fd >= 0)
-		close(fd);
+	/* fd belongs to the caller, which is walking the card list, so this path
+	 * must NOT close it. */
 	return -1;
 }
 
@@ -545,6 +538,46 @@ static void teardown(void)
 	}
 	free(mask);
 	free(blur);
+}
+
+/* Enumerate every DRM card and use the first that reports hardware.
+ *
+ * Assuming card0 is wrong, and demonstrably so. CONFIG_SYSFB_SIMPLEFB is enabled -- it is
+ * what lets the firmware hand over its framebuffer -- and simple-drm registers itself from
+ * that framebuffer, which lands at card0. The splash opened card0, asked it what it had,
+ * and was told "crtcs=0 encoders=0 connectors=0", because simple-drm is not a display
+ * controller and has none of those to report. The real hardware, bochs-drm, was sitting
+ * on card1 the whole time being ignored.
+ *
+ * That failure is worth recording for how it read: the splash reported that there were no
+ * connectors, which is true of the card it asked and false of the machine. A single wrong
+ * assumption produced an accurate report of the wrong thing.
+ *
+ * The test is deliberately "reports connectors", not "is a specific driver": the splash
+ * has no business knowing which driver it is talking to, and a heuristic that names
+ * drivers stops working the moment a machine has two.
+ */
+static int drm_setup(void)
+{
+	int c;
+	for (c = 0; c < 16; c++) {
+		char path[32];
+		int fd;
+		snprintf(path, sizeof(path), "/dev/dri/card%d", c);
+		fd = open(path, O_RDWR);
+		if (fd < 0) {
+			if (errno == ENOENT)
+				continue; /* no such card: that is the normal end */
+			continue;
+		}
+		if (setup_on_card(fd) == 0) {
+			fprintf(stderr, "clay-splash: using %s\n", path);
+			return 0;
+		}
+		close(fd);
+	}
+	fprintf(stderr, "clay-splash: no DRM card reported any hardware\n");
+	return -1;
 }
 
 int main(int argc, char **argv)
