@@ -75,6 +75,7 @@ typedef uint64_t __u64;
 
 #define DRM_MODE_CONNECTED 1
 #define DRM_MODE_DISCONNECTED 2
+#define DRM_MODE_UNKNOWN 3
 
 struct drm_mode_mode_info {
 	uint32_t clock, hdisplay, hsync_start, hsync_end, htotal;
@@ -360,20 +361,37 @@ static int drm_setup(void)
 	 * cold-booting -- the case a boot splash exists for. */
 	{
 		int waited = 0;
+		int retry_failed = 0;
+		int last_errno = 0;
 		while (res.count_connectors == 0 && waited < 60) {
 			struct timespec ts = { 0, 50000000L }; /* 50ms */
 			nanosleep(&ts, NULL);
 			waited++;
 			memset(&res, 0, sizeof(res));
-			if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0)
+			if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
+				/* Record it instead of swallowing it. The previous version did
+				 * `if (... < 0) continue;` with no diagnostic at all, so a failing
+				 * retry was indistinguishable from a card that genuinely had no
+				 * connectors -- and the splash reported the latter, which pointed at
+				 * the driver instead of at the code. */
+				retry_failed++;
+				last_errno = errno;
 				continue;
+			}
 		}
 		if (res.count_connectors == 0) {
+			if (retry_failed)
+				fprintf(stderr,
+					"clay-splash: GETRESOURCES failed %d times, last: %s\n",
+					retry_failed, strerror(last_errno));
 			fprintf(stderr,
-				"clay-splash: no connectors on the card after %d00ms\n",
-				waited * 5);
+				"clay-splash: no connectors after %d00ms "
+				"(crtcs=%u encoders=%u)\n",
+				waited * 5, res.count_crtcs, res.count_encoders);
 			goto fail;
 		}
+		fprintf(stderr, "clay-splash: card has %u crtcs, %u connectors, %u encoders\n",
+			res.count_crtcs, res.count_connectors, res.count_encoders);
 	}
 
 	/* First connected connector wins. */
@@ -387,7 +405,24 @@ static int drm_setup(void)
 			conn = NULL;
 			continue;
 		}
-		if (conn->connection == DRM_MODE_CONNECTED && conn->count_modes > 0)
+		/* Accept any connector that carries modes, whatever its connection status.
+		 *
+		 * The first version required DRM_MODE_CONNECTED. Under QEMU's Bochs VGA the
+		 * connector reports DRM_MODE_UNKNOWN -- the guest log from Phase 17 Step 1
+		 * records it as "card0-Virtual-1: unknown" -- so the splash skipped the one
+		 * connector on the machine and then reported, truthfully but uselessly, that
+		 * there were no connectors at all.
+		 *
+		 * Requiring CONNECTED is the wrong test here anyway. This is a boot splash: it
+		 * is about to program the CRTC regardless, a connector with no modes cannot be
+		 * programmed, and a connector with modes is the only thing worth using. Whether
+		 * EDID or the driver can vouch for a hotplug signal is not the splash's problem,
+		 * and refusing an unknown connector means a splash on exactly the virtual display
+		 * where it is easiest to verify it, and absent on the hardware where it matters.
+		 *
+		 * Disconnected connectors are still skipped, because they have no modes and
+		 * nothing to set. */
+		if (conn->count_modes > 0)
 			cid = conn->connector_id;
 	}
 	if (!cid)
