@@ -853,6 +853,26 @@ file "$STAGE/clay-init/sbin/init" | grep -q "statically linked" \
 printf "clay-init|1.0|\n" >> "$BUILT"
 fi
 
+if want clay-splash; then
+echo "== pkg: clay-splash 1.0 (in-tree source, no tarball) =="
+rm -rf "$STAGE/clay-splash"
+mkdir -p "$STAGE/clay-splash/usr/bin"
+# The boot splash. Static for the same reason clay-init is: it runs before anything else
+# in the system is known to work, so it must not have a shared-library failure mode. It
+# uses raw DRM ioctls rather than libdrm because there is no libdrm.so in the image, and
+# linking against it would add exactly that failure mode.
+#
+# A new package, so it is built standalone first and verified alone before the driver ever
+# offers it as part of a full run. See docs/decisions for the ordering rule.
+gcc -static -O2 -Wall -Wextra \
+    -o "$STAGE/clay-splash/usr/bin/clay-splash" /src/clay-splash/clay-splash.c \
+    > clay-splash-build.log 2>&1 \
+    || { echo "FAIL: clay-splash compile — see clay-splash-build.log" >&2; exit 1; }
+file "$STAGE/clay-splash/usr/bin/clay-splash" | grep -q "statically linked" \
+    || { echo "FAIL: clay-splash not statically linked" >&2; exit 1; }
+printf "clay-splash|1.0|\n" >> "$BUILT"
+fi
+
 if want grub; then
 echo "== pkg: grub 2.14 (BIOS + UEFI dual-target) =="
 # grub must build with ITS OWN flags (like gcc/glibc): its BIOS target

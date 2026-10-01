@@ -289,6 +289,7 @@ static pid_t spawn_session(void) {
 int main(void)
 {
     pid_t rc_pid = -1;
+    pid_t splash_pid = -1;
     pid_t shell_pid = -1;
     pid_t session_pid = -1;
     int session_done = 0;   /* latched once the tty1 supervisor has exited */
@@ -303,6 +304,36 @@ int main(void)
     printf("CLAY-INIT-UP pid=1\n");
     set_hostname();
     printf("init: proc/sys/dev mounted, hostname set\n");
+
+      /* --- boot splash -----------------------------------------------------------
+       * Started here, after /dev is mounted (it opens /dev/dri/card0) and before
+       * anything else, so the screen shows the wordmark for the whole of the slow part
+       * of the boot rather than a blank VGA text console.
+       *
+       * It is a separate process, not a function call, for one decisive reason: the
+       * splash MODESETS. It picks a mode, allocates a dumb framebuffer and programs the
+       * CRTC, and it cannot give that back. The moment sway starts it modesets too, and
+       * the two must not overlap. So the splash owns the screen until the session is
+       * about to take it, and PID 1 kills it at that point -- inside the guard that
+       * spawns the session, which is the only place it is safe to do.
+       *
+       * If it cannot draw -- no /dev/dri, no connector, a binary that will not run -- it
+       * says so on the console and exits 0. A splash must never be the reason a boot
+       * fails. It must also never fail SILENTLY: the first version returned 0 without a
+       * word, which is indistinguishable from a splash that worked and drew nothing. */
+      splash_pid = -1;
+      if (access("/usr/bin/clay-splash", X_OK) == 0) {
+          splash_pid = fork();
+          if (splash_pid == 0) {
+              /* Own session, so the splash gets no controlling terminal: it draws, it
+               * does not read. */
+              setsid();
+              execl("/usr/bin/clay-splash", "clay-splash", (char *)NULL);
+              _exit(0);
+          }
+          if (splash_pid > 0)
+              printf("init: boot splash started (pid %d)\n", (int)splash_pid);
+      }
 
     /* Block handled signals; the main loop sleeps in sigsuspend(). */
     sigset_t base, mask;
@@ -455,6 +486,46 @@ int main(void)
         if (session_pid < 0 && !session_done && autostart_enabled &&
             access("/usr/bin/clay-session-run", X_OK) == 0 &&
             access(session_tty, F_OK) == 0) {
+            /* Let the splash finish before sway takes the screen.
+             *
+             * WAIT for it, do not kill it. The splash owns a modeset and a framebuffer it
+             * cannot give back, and it exits on its own when its animation completes. The
+             * only thing PID 1 has to do is not start the compositor first.
+             *
+             * Both earlier versions got this wrong in instructive ways. The first put the
+             * handover on the main loop, where it ran on the very first pass -- which is
+             * satisfied by the guard above before rc.boot has even started -- so the
+             * splash was SIGTERMed microseconds after being forked. The second moved the
+             * block inside the guard, which is necessary and still not sufficient: the
+             * guard passes on the first pass too, so the kill still happened instantly.
+             * In both cases the boot log cheerfully said "splash started" and "splash
+             * handed over" in the same breath, and nothing ever appeared on screen.
+             *
+             * The wait is bounded and the ceiling is longer than the animation, so a
+             * splash that has already exited costs nothing and one that is wedged cannot
+             * hold the boot hostage. If it is still alive at the ceiling it gets killed,
+             * because a system that never reaches its desktop is worse than a system that
+             * reaches it without a splash. */
+            if (splash_pid > 0) {
+                int waited = 0;
+                for (;;) {
+                    int st;
+                    pid_t r = waitpid(splash_pid, &st, WNOHANG);
+                    if (r == splash_pid) {
+                        printf("init: boot splash finished after %d00ms\n", waited);
+                        splash_pid = -1;
+                        break;
+                    }
+                    if (waited >= 80) { /* 8.0s ceiling */
+                        kill(splash_pid, SIGKILL);
+                        printf("init: boot splash killed at the %d00ms ceiling\n", waited);
+                        splash_pid = -1;
+                        break;
+                    }
+                    usleep(100000);
+                    waited++;
+                }
+            }
             session_pid = spawn_session();
             if (session_pid > 0)
                 printf("init: graphical session on %s (pid %d)\n",
