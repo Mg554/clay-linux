@@ -250,6 +250,13 @@ done
 #     CLAY-CHRONY-FAIL
 # which is the honest symptom this step set out to remove.
 mkdir -p /run/chrony /var/log/chrony
+# NOTE the path. chronyd does NOT use /run/chrony; those strings are compiled into the
+# binary as /var/run/chrony/chronyd.sock and /var/run/chrony/chronyd.pid. They resolve
+# into /run only because mkunion.sh makes /var/run a symlink to it, and that symlink is
+# what fixes the intermittent failure: without it chronyd creates /var/run on the
+# PERSISTENT rootfs, its pidfile survives the reboot, and a stale pid that happens to be
+# live makes it refuse to start. Creating /run/chrony here is correct precisely because of
+# the symlink and useless without it.
 
 # chronyd's own stderr is kept, and printed IF IT FAILS. The old line was
 # `chronyd >/dev/null 2>&1`, which is the same mistake clay-session-user made
