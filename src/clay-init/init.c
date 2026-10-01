@@ -352,6 +352,24 @@ int main(void)
 
     /* Boot script: /etc/rc.boot brings up lo + eth0 + DHCP and prints its
      * own markers. Runs detached; init reaps it via the SIGCHLD loop. */
+    /* Report WHY the boot script is not being run.
+     *
+     * This test is what made an install fail silently. access(X_OK) is false both when
+     * /etc/rc.boot does not exist and when it exists but cannot be executed, and the two
+     * were indistinguishable from the console: the machine reached PID 1, printed nothing,
+     * and respawned its console shell forever. An installed system hit the first case,
+     * because no package carries the /etc overlay and the installer had not been taught to
+     * deploy it. Distinguishing ENOENT from EACCES is the difference between "the installer
+     * forgot a file" and "a package unpacked it with the wrong mode", and neither is
+     * guessable from a boot log that says nothing. */
+    struct stat st;
+    if (access("/etc/rc.boot", F_OK) != 0) {
+        printf("init: /etc/rc.boot is MISSING (%s) -- no network, no time, no session.\n",
+               strerror(errno));
+    } else if (access("/etc/rc.boot", X_OK) != 0) {
+        printf("init: /etc/rc.boot exists but is not executable (%s) -- mode %o.\n",
+               strerror(errno), (unsigned)(st.st_mode & 0777));
+    }
     if (access("/etc/rc.boot", X_OK) == 0) {
         rc_pid = fork();
         if (rc_pid == 0) {

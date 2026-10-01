@@ -372,6 +372,40 @@ else
 fi
 
 # --- 5. fstab -----------------------------------------------------------------------------
+# The /etc overlay, copied from the running system.
+#
+# NO PACKAGE CONTAINS ANY OF THIS. /etc/rc.boot, /etc/passwd, /etc/group, /etc/issue and
+# the rest are site policy: mkunion.sh stages them from rootfs/etc/ into the image, and a
+# package never touches them. An installer that extracts packages and stops therefore
+# produces a system with no rc.boot, no password database and no login prompt -- which is
+# exactly what happened, and it presented as clay-init respawning in a loop with no
+# message at all, because clay-init checks access(rc.boot, X_OK) first and silently skips
+# the boot script when the file is absent.
+#
+# Copied from the RUNNING system rather than from rootfs/, because on a real installation
+# there is no repository checkout: the live system IS the source of truth.
+say "==> deploying the /etc overlay"
+etc_missing=""
+for f in passwd group shadow nsswitch.conf hosts resolv.conf ld.so.conf profile \
+         login.defs shells securetty hostname mtab issue chrony.conf rc.boot; do
+    if [ -f "/etc/$f" ]; then
+        cp -p "/etc/$f" "$mount_root/etc/$f" || die "could not copy /etc/$f"
+    else
+        etc_missing="$etc_missing $f"
+    fi
+done
+[ -n "$etc_missing" ] \
+    && warn "not present on the running system, not installed:$etc_missing"
+# rc.boot must be executable or init skips it, and that check is silent -- see above.
+chmod 0755 "$mount_root/etc/rc.boot" 2>/dev/null || true
+[ -f "$mount_root/etc/rc.boot" ] \
+    || die "no /etc/rc.boot to install: the running system has none at /etc/rc.boot.
+       Without it the installed system boots to PID 1 and then does nothing at all,
+       which is a silent failure and the worst kind."
+[ -x "$mount_root/etc/rc.boot" ] \
+    || die "/etc/rc.boot was copied but is not executable"
+say "  /etc overlay deployed, rc.boot executable"
+
 say "==> generating /etc/fstab"
 if [ "$dry_run" -eq 1 ]; then
     say_cmd "blkid -s UUID -o value $esp_part   # ESP UUID -> /boot/efi"
