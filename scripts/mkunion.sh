@@ -286,6 +286,22 @@ while read -r p; do
 done < "$tmp/order.txt"
 
 # --- essential non-package content -------------------------------------------------
+# clay-install is in-tree source under rootfs/, but /usr in this image comes from PACKAGES,
+# not from rootfs/ -- so a script that only exists in rootfs/usr/sbin/ never reaches the
+# image at all. It sat there looking installed and was not, which is the same class of bug
+# as the missing /etc overlay that went unnoticed for fifteen phases.
+#
+# CHECKED rather than copied, for the same reason: `cp` with no check warns and continues,
+# so the failure mode is an image with no installer, discovered at install time.
+if [ ! -f "$project_root/rootfs/usr/sbin/clay-install" ]; then
+    echo "FAIL mkunion: rootfs/usr/sbin/clay-install is missing (git add -f it)" >&2
+    exit 1
+fi
+mkdir -p "$stage/usr/sbin"
+install -m 0755 "$project_root/rootfs/usr/sbin/clay-install" "$stage/usr/sbin/clay-install"
+[ -x "$stage/usr/sbin/clay-install" ] \
+    || { echo "FAIL mkunion: clay-install did not land in the stage" >&2; exit 1; }
+
 # /var/run MUST be a symlink to /run, and this is not a style preference.
 #
 # chronyd's compiled-in paths are /var/run/chrony/chronyd.pid and /var/run/chrony/chronyd.sock.

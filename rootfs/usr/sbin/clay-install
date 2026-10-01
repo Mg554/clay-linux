@@ -271,17 +271,104 @@ if [ "$dry_run" -eq 1 ]; then
     say_cmd "mount $esp_part $mount_esp"
 else
     mount_root=$(mktemp -d /mnt/clay-install.XXXXXX)
-    mount_esp="$mount_root/boot/efi"
-    mkdir -p "$mount_esp"
     mount "$root_part" "$mount_root" || die "could not mount $root_part"
+    # The ESP mountpoint is created AFTER the root is mounted, not before. Creating it
+    # first makes the directory on whatever filesystem /mnt happens to be on, and then
+    # mounting the root over that path hides it -- so mount(8) fails with "mount point does
+    # not exist" on a directory that demonstrably was just created. Found by running the
+    # installer, not by reading it; the same ordering trap as devpts in rc.boot.
+    mount_esp="$mount_root/boot/efi"
+    mkdir -p "$mount_esp" || die "could not create $mount_esp on the new root"
     mount "$esp_part" "$mount_esp" || die "could not mount $esp_part"
 fi
 
 say "==> populating the root from $packages_dir"
-if [ ! -d "$packages_dir" ]; then
-    say_cmd "extract every *.clay from $packages_dir into $mount_root"
+
+# Topological order, computed here rather than copied as a hardcoded list.
+#
+# The order must be dependency-first and derived from the manifests, for the same reason
+# mkunion.sh derives it: a list written by hand is correct until a package is added, and
+# then it is wrong silently. Reading `depends:` out of each package and repeatedly
+# appending whichever packages have all their dependencies already placed produces the
+# same order mkunion produces, from the same source of truth.
+topo_order() {
+    _dir=$1
+    _all=$(mktemp "${TMPDIR:-/tmp}/clay-install-all.XXXXXX")
+    _pending=$(mktemp "${TMPDIR:-/tmp}/clay-install-pending.XXXXXX")
+    for _p in "$_dir"/*.clay; do
+        [ -f "$_p" ] || continue
+        _name=$(tar -xOf "$_p" .clay/manifest 2>/dev/null | awk -F': ' '/^name: /{print $2}')
+        _deps=$(tar -xOf "$_p" .clay/manifest 2>/dev/null | awk -F': ' '/^depends: /{print $2}')
+        [ -n "$_name" ] || continue
+        printf '%s|%s|%s\n' "$_name" "$_p" "$_deps" >> "$_all"
+    done
+    [ -s "$_all" ] || { rm -f "$_all" "$_pending"; return 1; }
+
+    _done=" "
+    cp "$_all" "$_pending"
+    _n=0
+    while [ -s "$_pending" ] && [ "$_n" -lt 100 ]; do
+        _progress=0
+        _next=$(mktemp "${TMPDIR:-/tmp}/clay-install-next.XXXXXX")
+        while IFS='|' read -r _name _path _deps; do
+            [ -n "$_name" ] || continue
+            _ok=1
+            for _d in $(printf '%s' "${_deps:-}" | tr ',' ' '); do
+                [ -n "$_d" ] || continue
+                case "$_done" in
+                    *" $_d "*) ;;
+                    *) _ok=0 ;;
+                esac
+            done
+            if [ "$_ok" -eq 1 ]; then
+                printf '%s\n' "$_path"
+                _done="$_done$_name "
+                _progress=1
+            else
+                printf '%s|%s|%s\n' "$_name" "$_path" "$_deps" >> "$_next"
+            fi
+        done < "$_pending"
+        mv "$_next" "$_pending"
+        _n=$(( _n + 1 ))
+        [ "$_progress" -eq 1 ] || break
+    done
+    if [ -s "$_pending" ]; then
+        warn "dependency cycle or missing dependency; these could not be ordered:"
+        cut -d'|' -f1 < "$_pending" | sed 's/^/  /'
+        rm -f "$_all" "$_pending"
+        return 1
+    fi
+    rm -f "$_all" "$_pending"
+    return 0
+}
+
+if [ "$dry_run" -eq 1 ]; then
+    _pkgs=$(ls -1 "$packages_dir"/*.clay 2>/dev/null | wc -l)
+    say_cmd "read \`depends:\` from all $_pkgs manifests and order them dependency-first"
+    say_cmd "tar -xpf <each package> -C $mount_root --exclude=./.clay --exclude=.clay"
+    # Still do the ordering for real: it is the part most likely to be wrong, and a dry
+    # run that only prints "extract the packages" validates none of it.
+    if topo_order "$packages_dir" > /tmp/.clay-install-order 2>/dev/null; then
+        _n=$(wc -l < /tmp/.clay-install-order)
+        say "  (ordering computed: $_n packages)"
+        sed -n '1,3p' /tmp/.clay-install-order | while read -r _f; do say "    $(basename "$_f")"; done
+    else
+        say "  (could not compute an order; the install would fail here)"
+    fi
+    rm -f /tmp/.clay-install-order
 else
-    say_cmd "extract $(ls -1 "$packages_dir"/*.clay 2>/dev/null | wc -l) packages into $mount_root"
+    order=$(mktemp "${TMPDIR:-/tmp}/clay-install-order.XXXXXX")
+    topo_order "$packages_dir" > "$order" || die "could not order the packages in $packages_dir"
+    _n=0
+    while read -r pkg; do
+        [ -f "$pkg" ] || continue
+        tar -xpf "$pkg" -C "$mount_root" --exclude='./.clay' --exclude='.clay' \
+            || die "extracting $(basename "$pkg") failed"
+        _n=$(( _n + 1 ))
+        [ $(( _n % 25 )) -eq 0 ] && say "  extracted $_n packages"
+    done < "$order"
+    say "  extracted $_n packages"
+    rm -f "$order"
 fi
 
 # --- 5. fstab -----------------------------------------------------------------------------
@@ -291,8 +378,13 @@ if [ "$dry_run" -eq 1 ]; then
     say_cmd "blkid -s UUID -o value $root_part  # root UUID -> /"
     say_cmd "write $mount_root/etc/fstab"
 else
-    esp_uuid=$(blkid -s UUID -o value "$esp_part" || true)
-    root_uuid=$(blkid -s UUID -o value "$root_part" || true)
+    # busybox blkid has no `-o value`, so `blkid -s UUID -o value DEV` silently prints the
+    # whole record. The UUID then went into fstab as
+    #     UUID=/dev/vdc1: LABEL="CLAYESP" UUID="6ABE-4436" TYPE="vfat"
+    # which is not a UUID and which no fstab parser can resolve. Parse the record instead.
+    _uuid_of() { blkid -s UUID "$1" 2>/dev/null | sed -n 's/.*UUID="\([^"]*\)".*/\1/p'; }
+    esp_uuid=$(_uuid_of "$esp_part")
+    root_uuid=$(_uuid_of "$root_part")
     [ -n "$root_uuid" ] || die "could not read the UUID of $root_part"
     cat > "$mount_root/etc/fstab" <<FSTAB
 # /etc/fstab -- generated by clay-install. UUIDs, not device names, so the disk keeps
@@ -316,9 +408,29 @@ else
     # write NVRAM should not abort an install that has already succeeded. The removable
     # path /EFI/BOOT/BOOTX64.EFI that grub-install also writes is what the firmware
     # actually probes first, so an install without NVRAM entries still boots.
+    # --removable is REQUIRED here, and its absence is why an install that reported
+    # "Installation finished. No error reported." produced a disk the firmware could not
+    # boot at all. grub-install writes the loader to EFI/<id>/grubx64.efi and normally
+    # REGISTERS it in NVRAM. --no-nvram means it cannot register anything, so without
+    # --removable the ESP is left with a file the firmware never looks for: it fell back to
+    # PXE and then said "No bootable option or device was found".
+    #
+    # --removable additionally writes the fallback path EFI/BOOT/BOOTX64.EFI, which is the
+    # first thing UEFI firmware probes. That is what mkunion.sh puts on the ESP by hand for
+    # the disk image, so the installer must do the same or it produces a strictly worse
+    # artefact than the image it was built from.
     grub-install --target=x86_64-efi --efi-directory="$mount_esp" \
-                 --bootloader-id=CLAY --no-nvram --recheck \
+                 --bootloader-id=CLAY --no-nvram --removable --recheck \
         || die "grub-install failed"
+    # Verify the path the firmware actually reads, rather than trusting that a successful
+    # grub-install implies it. This is the check that would have caught the above at install
+    # time rather than at the user's first reboot.
+    if [ ! -f "$mount_esp/EFI/BOOT/BOOTX64.EFI" ]; then
+        warn "grub-install reported success but $mount_esp/EFI/BOOT/BOOTX64.EFI is absent."
+        warn "This install will not boot until that file exists on the ESP."
+    else
+        say "  bootloader: $mount_esp/EFI/BOOT/BOOTX64.EFI"
+    fi
 fi
 
 # --- 7. unmount ----------------------------------------------------------------------------
