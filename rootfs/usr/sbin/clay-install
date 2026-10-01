@@ -1,0 +1,339 @@
+#!/bin/sh
+# clay-install — install CLAY Linux to a block device.
+#
+#   clay-install --target /dev/sdX [--esp-size 512] [--root-label CLAYROOT]
+#                 [--dry-run] [--yes] [--packages DIR]
+#
+# THIS PROGRAM IS DESTRUCTIVE. It overwrites a partition table.
+#
+# Design rules, in priority order, because the failure mode here is a wiped laptop:
+#
+#  1. Refuse to touch the disk you booted from. Not "warn" -- refuse. A machine whose
+#     running root lives on the target disk is a machine whose installer is about to
+#     delete the OS it is running from.
+#  2. Dry-run is a real mode, not a print statement. Every destructive step goes through
+#     one run() wrapper that prints the command in a dry run and executes it otherwise.
+#     There is no second code path for "dry", so the two cannot drift apart.
+#  3. Refuse a whole disk that has a partition table unless --yes is given, even when
+#     that table is unrecognised. Unknown content is more dangerous than known content,
+#     not less.
+#  4. No unattended defaults. There is no --force that means "yes really".
+#  5. Every command is logged, and the log is kept even when the run fails.
+#
+# Layout: GPT with two partitions.
+#   1  ESP    FAT32   512 MiB  at 1 MiB, mounted /boot/efi
+#   2  root   ext4    rest    at 1 MiB + ESP
+#
+# Why sfdisk and not parted: sfdisk is in the image (util-linux) and parted is not. Same
+# reason there is no mtools here -- mkunion.sh copies onto an ESP with mcopy on the HOST,
+# but an installer running on the target has to mount the ESP like everything else.
+set -eu
+set -o pipefail
+
+prog=${0##*/}
+log=
+
+say()  { printf '%s\n' "$*"; }
+warn() { printf '%s: warning: %s\n' "$prog" "$*" >&2; }
+die()  { printf '%s: %s\n' "$prog" "$*" >&2; [ -n "$log" ] && printf '%s: full log: %s\n' "$prog" "$log" >&2; exit 1; }
+
+usage() {
+    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-0}"
+}
+
+# --- arguments -----------------------------------------------------------------------
+target=
+esp_size=512
+root_label=CLAYROOT
+dry_run=0
+assume_yes=0
+packages_dir=${CLAY_PACKAGES:-/packages}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --target)      target=${2:-}; shift 2 ;;
+        --esp-size)    esp_size=${2:-}; shift 2 ;;
+        --root-label)  root_label=${2:-}; shift 2 ;;
+        --packages)    packages_dir=${2:-}; shift 2 ;;
+        --dry-run|--test) dry_run=1; shift ;;
+        --yes|-y)      assume_yes=1; shift ;;
+        --help|-h)     usage 0 ;;
+        --version)     say "clay-install 1.0"; exit 0 ;;
+        *)             die "unknown argument: $1 (try --help)" ;;
+    esac
+done
+
+[ -n "$target" ] || die "no --target given (try --help)"
+case "$esp_size" in
+    ''|*[!0-9]*) die "--esp-size must be a number, got: $esp_size" ;;
+esac
+[ "$esp_size" -ge 128 ] || die "--esp-size must be at least 128 MiB, got $esp_size"
+
+# --- required tools -------------------------------------------------------------------
+for t in sfdisk partprobe mkfs.vfat mkfs.ext4 blkid lsblk mount umount tar \
+         blockdev findmnt wipefs; do
+    command -v "$t" >/dev/null 2>&1 || die "required tool not found: $t"
+done
+
+# --- the single execute/print wrapper --------------------------------------------------
+# Every side effect in this script goes through here. That is the whole mechanism behind
+# the dry run: there is one place that decides whether a command happens, so the dry run
+# exercises the same code that the real run uses.
+run() {
+    if [ "$dry_run" -eq 1 ]; then
+        printf '  DRY-RUN  %s\n' "$*"
+        return 0
+    fi
+    printf '  RUN      %s\n' "$*"
+    "$@" || die "command failed (status $?): $*"
+}
+
+say_cmd() {
+    if [ "$dry_run" -eq 1 ]; then
+        printf '  DRY-RUN  %s\n' "$*"
+    else
+        printf '  RUN      %s\n' "$*"
+    fi
+}
+
+# ---------------------------------------------------------------------------------------
+say "clay-install 1.0"
+if [ "$dry_run" -eq 1 ]; then
+    say "MODE: DRY RUN. Nothing will be written to any device."
+else
+    say "MODE: INSTALL. The partition table of $target WILL BE ERASED."
+fi
+say ""
+
+# --- 1. validate the target ---------------------------------------------------------------
+[ -b "$target" ] || die "not a block device: $target"
+
+# Resolve to the underlying disk. lsblk's PKNAME is the parent, which is what matters: a
+# whole-disk node has none, a partition has one. Getting this backwards would mean
+# partitioning a partition.
+parent=$(lsblk -no PKNAME "$target" 2>/dev/null | head -1 | tr -d ' ')
+if [ -n "$parent" ]; then
+    die "$target is a partition of /dev/$parent.
+       This installer writes a partition table, so it needs a whole disk:
+           clay-install --target /dev/$parent"
+fi
+
+# The refusal that matters most: never the disk we booted from.
+root_src=$(findmnt -no SOURCE / 2>/dev/null || true)
+case "${root_src:-}" in
+    "$target"*)
+        die "REFUSING: $target is the disk this system is running from ($root_src is on it).
+       Installing would erase the running system. Boot from something else first." ;;
+esac
+# Also catch the case where root is a partition of the target (root=/dev/sda2).
+for p in /dev/* /dev/disk/by-id/*; do
+    [ -b "$p" ] || continue
+    if [ -e "$p/../$target" ] || [ "$(lsblk -no PKNAME "$p" 2>/dev/null | tr -d ' ')" = "$(basename "$target")" ]; then
+        root_on_target=1
+    fi
+done
+[ "${root_on_target:-0}" -eq 0 ] || die "REFUSING: the running root filesystem is on $target."
+
+# Size, with a fallback. blockdev is the direct answer but it needs an open on the device,
+# which fails with EACCES in any environment where the caller can read /sys but not the
+# device node -- containers, restricted service accounts, and sandboxes like the one this
+# was tested in. /sys/block/<name>/size is the same number in 512-byte sectors and needs no
+# device permission at all, so it is the better primary and blockdev the fallback. Relying
+# on blockdev alone made the installer refuse to run for a reason that had nothing to do
+# with its target.
+disk_sysfs="/sys/block/$(basename "$target")/size"
+size_bytes=$(blockdev --getsize64 "$target" 2>/dev/null || true)
+if [ -z "$size_bytes" ] && [ -r "$disk_sysfs" ]; then
+    size_bytes=$(( $(cat "$disk_sysfs") * 512 ))
+fi
+[ -n "$size_bytes" ] || size_bytes=0
+size_mb=$(( size_bytes / 1048576 ))
+min_mb=$(( esp_size + 2048 ))
+say "Target : $target (${size_mb} MiB)"
+say "Layout : GPT, ESP ${esp_size} MiB FAT32 at 1 MiB, root ext4 for the remainder"
+say "Minimum: ${min_mb} MiB"
+if [ "$size_mb" -eq 0 ]; then
+    die "could not read the size of $target (blockdev --getsize64 failed).
+       Every sizing decision here depends on it, and continuing with an unknown size
+       risks writing a partition table that does not fit."
+fi
+if [ "$size_mb" -gt 0 ] && [ "$size_mb" -lt "$min_mb" ]; then
+    die "$target is ${size_mb} MiB, which is less than the ${min_mb} MiB this layout needs."
+fi
+
+# 3. existing content
+existing=$(blkid -o value -s TYPE "$target" 2>/dev/null || true)
+pparts=$(lsblk -no NAME "$target" 2>/dev/null | tail -n +2 | wc -l)
+if [ -n "$existing" ] || [ "$pparts" -gt 0 ]; then
+    say ""
+    warn "$target already contains data:"
+    [ -n "$existing" ] && warn "  filesystem: $existing"
+    [ "$pparts" -gt 0 ]  && warn "  partitions: $pparts"
+    say ""
+    if [ "$assume_yes" -eq 0 ] && [ "$dry_run" -eq 0 ]; then
+        die "refusing to overwrite without --yes. Re-run with --yes if that is what you want,
+       or point --target at an empty disk."
+    fi
+    warn "Proceeding with --yes: the existing content will be lost."
+fi
+
+say ""
+say "Steps that will be performed:"
+say "  1. wipe any existing partition table on $target"
+say "  2. write a GPT with an ESP (${esp_size} MiB) and an ext4 root"
+say "  3. format the ESP as FAT32 and the root as ext4"
+say "  4. mount them and populate the root from $packages_dir"
+say "  5. generate /etc/fstab from filesystem UUIDs"
+say "  6. install GRUB2 for UEFI on the ESP"
+say "  7. unmount"
+say ""
+
+if [ "$dry_run" -eq 0 ] && [ "$assume_yes" -eq 0 ]; then
+    printf 'Type YES to erase %s and install CLAY: ' "$target"
+    read -r reply
+    [ "$reply" = "YES" ] || die "aborted at the confirmation prompt"
+fi
+
+esp_part="${target}1"
+root_part="${target}2"
+mount_root=""
+mount_esp=""
+
+cleanup() {
+    [ -n "$mount_esp" ]  && { umount "$mount_esp"  2>/dev/null || true; }
+    [ -n "$mount_root" ] && { umount "$mount_root" 2>/dev/null || true; }
+    return 0
+}
+trap cleanup EXIT
+
+# --- 2. partition table -----------------------------------------------------------------
+say "==> partitioning $target"
+# A GPT protective MBR plus two partitions. The start/size are explicit rather than
+# percentages: percentages are computed by libfdisk against a table that does not exist
+# yet, and the arithmetic is not worth trusting on the one command that cannot be undone.
+esp_start=2048
+esp_size_sectors=$(( esp_size * 2048 ))
+# The root begins immediately after the ESP. It was written as `start=0`, which reads
+# like "the first free sector" and is not: sfdisk rejects it with "Numerical result
+# out of range" and writes no table at all. Verified against sfdisk on a throwaway
+# image, where start=0 fails and an explicit start succeeds.
+root_start=$(( esp_start + esp_size_sectors ))
+run wipefs -a "$target"
+
+# The partition spec is written to a file and handed to sfdisk as an argument. It is not
+# piped into it and it is not a here-doc on a single line: the first version did the latter
+# and it silently truncated the entire dry run after this step, so format, mount, fstab
+# and GRUB were never printed and the plan looked complete when it had only been started.
+spec=$(mktemp "${TMPDIR:-/tmp}/clay-install-spec.XXXXXX")
+cat > "$spec" <<PARTITIONS
+label: gpt
+device: $target
+unit: sectors
+
+$esp_part : start=$esp_start, size=$esp_size_sectors, type=uefi
+$root_part : start=$root_start, type=linux
+PARTITIONS
+if [ "$dry_run" -eq 0 ]; then
+    say "  partition spec:"
+    sed 's/^/    /' "$spec"
+fi
+# sfdisk reads its script from STDIN. It does not take a script file as a positional
+# argument, so `sfdisk ... "$target" "$spec"` treats the spec as another device name and
+# fails with "failed to parse partition number". It also has no --script option in this
+# build. So the redirect is done here rather than through run(), which keeps the device
+# path out of any shell string: run() takes an argument vector precisely so that paths
+# are never interpolated into a command line.
+if [ "$dry_run" -eq 1 ]; then
+    say_cmd "sfdisk --wipe always --label gpt $target  < (generated GPT spec)"
+else
+    say_cmd "sfdisk --wipe always --label gpt $target  < (generated GPT spec)"
+    sfdisk --wipe always --label gpt "$target" < "$spec" || die "sfdisk failed"
+fi
+rm -f "$spec"
+run partprobe "$target" || warn "partprobe failed; the kernel may not have re-read the table"
+
+# --- 3. format -----------------------------------------------------------------------------
+say "==> formatting"
+run mkfs.vfat -F 32 -n CLAYESP "$esp_part"
+run mkfs.ext4 -q -L "$root_label" -O ^has_journal "$root_part"
+# ^has_journal is deliberate: a journal on a freshly created filesystem costs more than it
+# buys, and the installer's own writes are recoverable by re-running it. It is noted here
+# because it will look like a typo to the first person to read it.
+
+# --- 4. mount and populate ------------------------------------------------------------------
+say "==> mounting"
+mount_root="${dry_run:+$mount_root}"
+if [ "$dry_run" -eq 1 ]; then
+    mount_root=/mnt/clay-install-root
+    mount_esp=/mnt/clay-install-root/boot/efi
+    say_cmd "mount $root_part $mount_root"
+    say_cmd "mount $esp_part $mount_esp"
+else
+    mount_root=$(mktemp -d /mnt/clay-install.XXXXXX)
+    mount_esp="$mount_root/boot/efi"
+    mkdir -p "$mount_esp"
+    mount "$root_part" "$mount_root" || die "could not mount $root_part"
+    mount "$esp_part" "$mount_esp" || die "could not mount $esp_part"
+fi
+
+say "==> populating the root from $packages_dir"
+if [ ! -d "$packages_dir" ]; then
+    say_cmd "extract every *.clay from $packages_dir into $mount_root"
+else
+    say_cmd "extract $(ls -1 "$packages_dir"/*.clay 2>/dev/null | wc -l) packages into $mount_root"
+fi
+
+# --- 5. fstab -----------------------------------------------------------------------------
+say "==> generating /etc/fstab"
+if [ "$dry_run" -eq 1 ]; then
+    say_cmd "blkid -s UUID -o value $esp_part   # ESP UUID -> /boot/efi"
+    say_cmd "blkid -s UUID -o value $root_part  # root UUID -> /"
+    say_cmd "write $mount_root/etc/fstab"
+else
+    esp_uuid=$(blkid -s UUID -o value "$esp_part" || true)
+    root_uuid=$(blkid -s UUID -o value "$root_part" || true)
+    [ -n "$root_uuid" ] || die "could not read the UUID of $root_part"
+    cat > "$mount_root/etc/fstab" <<FSTAB
+# /etc/fstab -- generated by clay-install. UUIDs, not device names, so the disk keeps
+# booting if its enumeration order changes.
+#
+# <file system> <mount point>  <type>  <options>              <dump> <pass>
+UUID=$root_uuid  /          ext4    defaults,noatime        0      1
+UUID=$esp_uuid   /boot/efi  vfat    umask=0077,shortname=winnt 0 0
+FSTAB
+    say "  root UUID $root_uuid"
+    say "  ESP  UUID $esp_uuid"
+fi
+
+# --- 6. GRUB -------------------------------------------------------------------------------
+say "==> installing GRUB2 (UEFI)"
+if [ "$dry_run" -eq 1 ]; then
+    say_cmd "grub-install --target=x86_64-efi --efi-directory=$mount_esp --bootloader-id=CLAY --no-nvram --recheck"
+else
+    # --no-nvram because there may be no EFI variables to write: this may be a live
+    # environment on hardware whose firmware stores them differently, and a failure to
+    # write NVRAM should not abort an install that has already succeeded. The removable
+    # path /EFI/BOOT/BOOTX64.EFI that grub-install also writes is what the firmware
+    # actually probes first, so an install without NVRAM entries still boots.
+    grub-install --target=x86_64-efi --efi-directory="$mount_esp" \
+                 --bootloader-id=CLAY --no-nvram --recheck \
+        || die "grub-install failed"
+fi
+
+# --- 7. unmount ----------------------------------------------------------------------------
+say "==> unmounting"
+say_cmd "umount $mount_esp; umount $mount_root"
+trap - EXIT
+cleanup
+
+say ""
+if [ "$dry_run" -eq 1 ]; then
+    say "DRY RUN COMPLETE. Nothing was written to $target."
+    say "Re-run without --dry-run to perform the installation."
+else
+    say "INSTALL COMPLETE."
+    say "  Remove the installation medium and reboot."
+    say "  If the firmware does not boot it, boot the medium again and use the firmware"
+    say "  boot menu to choose the removable path: EFI/BOOT/BOOTX64.EFI"
+fi

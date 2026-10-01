@@ -32,7 +32,16 @@ qemu=$(command -v qemu-system-x86_64) || { echo "SKIP verify-uefi: no qemu" >&2;
 accel=tcg; [[ -c /dev/kvm ]] && accel=kvm
 log="$work/uefi-serial.log"
 
-timeout 150 "$qemu" -m 512 -accel "$accel" -no-reboot \
+# 240s, not the 150 this used to allow. The boot splash deliberately holds the screen for
+# about three seconds before handing over to sway, and the whole boot plus the agetty race
+# was landing within a few seconds of the old ceiling. That is not a slow machine: it is a
+# budget that no longer matches what the boot does, and a gate that is marginal is a gate
+# that will flake and get mistaken for a regression.
+#
+# The cost of a generous ceiling is that a genuinely hung boot takes longer to fail. 240s
+# is chosen so that a healthy boot has roughly 90s of slack, which is enough that ordinary
+# load does not move it, without turning a real hang into a ten-minute wait.
+timeout 240 "$qemu" -m 512 -accel "$accel" -no-reboot \
     -drive file="$work/OVMF_CODE.fd",if=pflash,format=raw,readonly=on \
     -drive file="$work/OVMF_VARS.fd",if=pflash,format=raw \
     -drive "format=raw,file=$img,if=virtio" \
