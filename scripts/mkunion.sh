@@ -20,6 +20,29 @@ export LC_ALL=C
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 pkg_dir="$project_root/packages"
 native_dir="$project_root/build/phase2-native"
+
+# TMPDIR is forced onto the build filesystem rather than left to default to /tmp.
+#
+# This is not tidiness. /tmp here is a 1.9 GB tmpfs with a 1508 MB HARD QUOTA per user,
+# and mkunion assembles multi-gigabyte images and runs mke2fs, which needs scratch space of
+# its own. With /tmp near that quota the build failed in a way that named the wrong thing
+# completely: tar aborted partway through writing a 10 KB file with
+#
+#     tar: .clay/manifest: Wrote only 1536 of 10240 bytes
+#
+# and the script reported "cannot read .clay/manifest from <package>", which points
+# squarely at the package archive. The archive was fine: xz -t passed, it listed cleanly,
+# and it extracted five times out of five from a shell. The DESTINATION had about a
+# megabyte of quota left. The `2>/dev/null` that had been swallowing tar's own words made
+# the diagnosis a full cycle longer -- the same discarded diagnostic that hid the chronyd
+# fault, the sway renderer failure and the clay-splash ioctl bug. Four now.
+#
+# The build filesystem has hundreds of gigabytes free, so scratch space goes there and the
+# quota stops being a thing that can happen.
+tmp_root="$native_dir/.tmp"
+rm -rf "$tmp_root"
+mkdir -p "$tmp_root"
+export TMPDIR="$tmp_root"
 stage="$native_dir/inst-stage"
 img="$native_dir/clay.img"
 
@@ -154,8 +177,14 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 : > "$tmp/pkgs.txt"
 for p in "${pkgs[@]}"; do
-    tar -xOf "$p" .clay/manifest > "$tmp/manifest" 2>/dev/null \
-        || { echo "FAIL mkunion: no manifest in $p" >&2; exit 1; }
+    # No 2>/dev/null. This ran with stderr discarded, which is why a failure here reported
+    # only "no manifest in <package>" and gave no clue whether the archive was truncated,
+    # the disk was full, or the file could not be written. That is the same discarded
+    # diagnostic that hid the chronyd fault, the sway render failure and the clay-splash
+    # ioctl bug; three for three, it is now a standing rule that a failure path keeps its
+    # stderr. tar's own message goes straight to the build log.
+    tar -xOf "$p" .clay/manifest > "$tmp/manifest" \
+        || { echo "FAIL mkunion: cannot read .clay/manifest from $p" >&2; exit 1; }
     name=$(awk -F': ' '/^name: /{print $2}' "$tmp/manifest")
     deps=$(awk -F': ' '/^depends: /{print $2}' "$tmp/manifest")
     printf '%s|%s|%s\n' "$name" "$p" "$deps" >> "$tmp/pkgs.txt"
