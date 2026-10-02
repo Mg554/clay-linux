@@ -460,14 +460,14 @@ elif [ -d "$mount_root/lib" ]; then
     :
   elif [ -e "$mount_root/lib/firmware" ]; then
     rmdir "$mount_root/lib/firmware" 2>/dev/null \
-      && ln -s usr/lib/firmware "$mount_root/lib/firmware" \
+      && ln -s /usr/lib/firmware "$mount_root/lib/firmware" \
       || warn "/lib/firmware exists and is not empty; left alone"
   else
-    ln -s usr/lib/firmware "$mount_root/lib/firmware" 2>/dev/null || warn "could not symlink /lib/firmware"
+    ln -s /usr/lib/firmware "$mount_root/lib/firmware" 2>/dev/null || warn "could not symlink /lib/firmware"
   fi
 else
   mkdir -p "$mount_root/lib" 2>/dev/null || warn "could not create /lib"
-  ln -s usr/lib/firmware "$mount_root/lib/firmware" 2>/dev/null || warn "could not symlink /lib/firmware"
+  ln -s /usr/lib/firmware "$mount_root/lib/firmware" 2>/dev/null || warn "could not symlink /lib/firmware"
 fi
 
 # The real test: does the loader's literal search path actually reach the blobs? Follow the
