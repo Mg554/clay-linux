@@ -797,6 +797,33 @@ cache is a whole-image index, not an artifact any one package owns.
 | graphene | 1.10.8 | graphene-1.10.8.tar.xz | a37bb0e78a419dcbeaa9c7027bcff52f5ec2367c25ec859da31dfde2928f279a | https://download.gnome.org/sources/graphene/1.10/graphene-1.10.8.tar.xz |
 | gtk3 | 3.24.51 | gtk-3.24.51.tar.xz | 0013877c6bd23c2dbe42ad7c70a053d0e449be66736574e37867c49c5f905a4f | https://download.gnome.org/sources/gtk/3.24/gtk-3.24.51.tar.xz |
 | xdpportalgtk | 1.15.3 | xdg-desktop-portal-gtk-1.15.3.tar.xz | 47a3743d2419a8601e691db37e85bb5fac5ae4b26842177065cd5f22ada23b37 | http://deb.debian.org/debian/pool/main/x/xdg-desktop-portal-gtk/xdg-desktop-portal-gtk_1.15.3.orig.tar.xz |
+| firmware | 20260916 | linux-firmware-20260916-subset.tar.xz | bc66f50e4f09f8cfa76338e47d77199a734501562012c3ed5ff2ca59dc4abfb8 | derived:linux-firmware@ab23307cfe7f9366c819025ca3e4778299bc2db2 (scripts/fetch-firmware.sh) |
+
+#### `firmware` — the one pinned source that is not an upstream tarball
+
+Everything else in this table is a file fetched from the URL and verified. `firmware` is a
+**curated subset this project generates**, so the URL column is `derived:` and is never
+downloaded — `fetch-sources.sh` refuses the row and names `scripts/fetch-firmware.sh`
+instead. Fetching the upstream URL would yield a ~500 MB tarball that fails the pin much
+later, or, if the pin were ever loosened, would install firmware nobody chose.
+
+The trust anchor is the upstream **commit** `ab23307c`, a first-party kernel.org tag that git
+verifies cryptographically. The regeneration script checks that the tag still points there
+and refuses to continue if it does not, because a moved tag is a supply-chain event and not
+a routine update. The sha256 in this row is of *our* tarball and is reproducible: the script
+builds it with `--sort=name --mtime --owner` so the pin verifies on any machine rather than
+only on the one that happened to build it first.
+
+Curated rather than wholesale, and the reasoning is in the script: 190 MB installed against
+~2 GB for the full tree, of which the largest single saving is keeping only the newest API
+revision of each iwlwifi chip (286 MB → 12 MB). Two path decisions matter more than the
+size: Intel's blobs are **flattened** to the top of `/lib/firmware` because the kernel
+requests `iwlwifi-100-5.ucode` with no directory prefix while upstream now files it under
+`intel/iwlwifi/`, and `mediatek/`, `ath10k/`, `ath11k/`, `rtw88/` and `rtw89/` keep upstream's
+layout because those drivers *do* request a directory prefix. Getting that backwards is
+silent, and produces exactly the ambiguity this package exists to remove: a driver that
+cannot find its blob looks identical to a driver that is not present.
+
 
 ## Phase 12 additions (pinned 2026-09-24)
 

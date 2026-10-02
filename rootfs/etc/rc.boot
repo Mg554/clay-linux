@@ -284,6 +284,72 @@ else
     echo CLAY-CHRONY-OK
 fi
 
+# Firmware transparency. Phase B1 introduces radios, and a radio with no blob and a radio
+# with no driver produce the SAME symptom: the interface never appears. That ambiguity is
+# exactly the kind that costs a day of blaming the wrong subsystem, so the kernel log is
+# scanned for firmware requests that could not be satisfied and each is reported by name.
+#
+# Deliberately NOT fatal: a missing blob on one chipset must not stop a boot, and must not
+# disturb the Ethernet path that already works. This prints the truth and continues.
+fwmiss=$(dmesg 2>/dev/null | grep -iE "firmware: (failed to load|request)|Direct firmware load for .* failed" | head -6)
+if [ -n "$fwmiss" ]; then
+    echo "CLAY-FW-MISSING: the kernel asked for firmware this image does not carry:"
+    printf '%s\n' "$fwmiss" | sed 's/^/CLAY-FW-MISSING:   /'
+    echo "CLAY-FW-MISSING: a missing blob and a missing driver look identical -- both mean"
+    echo "CLAY-FW-MISSING: the interface never appears. Check the driver before the blobs."
+else
+    echo "CLAY-FW-NONE-MISSING: no unsatisfied firmware requests in the kernel log"
+fi
+
+# Wireless bring-up, Phase B1. Reported separately from CLAY-NET-OK on purpose: the wired
+# path works and has worked since Phase 12, and a machine with no radio must not be made to
+# look broken. So this never fails the boot and never gates CLAY-NET-OK. What it does is make
+# the radio's state legible, because the alternative is the ambiguity this phase exists to
+# remove -- no interface means "no hardware" or "no firmware" or "no driver", and all three
+# look identical from the outside.
+wifis=$(ls /sys/class/net/ 2>/dev/null | while read -r n; do
+    if [ -d "/sys/class/net/$n/wireless" ] || [ -d "/sys/class/net/$n/phy80211" ]; then
+        echo "$n"
+    fi
+done)
+if [ -z "$wifis" ]; then
+    echo "CLAY-WIFI-NONE: no wireless interface present (no radio, or no driver matched)"
+else
+    for w in $wifis; do
+        drv=$(basename "$(readlink -f "/sys/class/net/$w/device/driver" 2>/dev/null)" 2>/dev/null)
+        echo "CLAY-WIFI-IF: $w driver=${drv:-unknown}"
+        # A radio that is DOWN is a different problem from a radio with no firmware, and
+        # conflating the two is how a working card gets reported as broken.
+        if ip link show "$w" 2>/dev/null | grep -q 'state DOWN'; then
+            if ip link set "$w" up 2>/dev/null; then
+                echo "CLAY-WIFI-UP: $w"
+            else
+                echo "CLAY-WIFI-UP-FAIL: $w could not be brought up"
+            fi
+        fi
+    done
+    # The daemon. iwd is not built yet, so this reports rather than assumes: a machine with no
+    # supervisor for its radio is a real gap and should be visible in the log, not inferred
+    # from the absence of a failure.
+    if [ -x /usr/bin/iwd ]; then
+        if pgrep -x iwd >/dev/null 2>&1; then
+            echo "CLAY-WIFI-DAEMON-OK: iwd running"
+        else
+            /usr/bin/iwd -d 2>/tmp/iwd.err >/dev/null 2>&1 &
+            sleep 1
+            if pgrep -x iwd >/dev/null 2>&1; then
+                echo "CLAY-WIFI-DAEMON-OK: iwd started"
+            else
+                echo "CLAY-WIFI-DAEMON-FAIL: iwd did not start"
+                sed 's/^/CLAY-WIFI-DAEMON-ERR: /' /tmp/iwd.err 2>/dev/null | head -4
+            fi
+        fi
+    else
+        echo "CLAY-WIFI-NO-DAEMON: no wireless supervisor installed (iwd not built yet), so an"
+        echo "CLAY-WIFI-NO-DAEMON: interface will exist but will never associate with anything"
+    fi
+fi
+
 if ip -4 addr show eth0 | grep -q 'inet '; then
     ip -4 addr show eth0 | grep 'inet '
     echo CLAY-NET-OK

@@ -391,7 +391,7 @@ fi
 say "==> creating the filesystem skeleton"
 for d in /dev /dev/pts /dev/shm /tmp /run /run/udev /run/lock /proc /sys /mnt /media \
          /var/tmp /var/lib /var/log /var/cache /var/empty /boot /boot/efi /root \
-         /lib/firmware; do
+         /usr/lib/firmware; do
     mkdir -p "$mount_root$d" 2>/dev/null || warn "could not create $d"
 done
 chmod 1777 "$mount_root/tmp" 2>/dev/null || warn "could not set 1777 on /tmp"
@@ -410,10 +410,21 @@ chmod 1777 "$mount_root/tmp" 2>/dev/null || warn "could not set 1777 on /tmp"
 # system that would not start. Neither has been diagnosed, and shipping a known
 # boot-breaking installer to fix a compositor problem is a bad trade.
 #
-# So the symlinks are NOT created. The system installs, boots, logs in and networks; the
-# compositor does not start, and this file says exactly why rather than pretending.
-# The remaining work is to determine why the merged layout breaks an installed root when it
-# does not break the image, which is a real and separate question from the compositor.
+# So the symlinks are NOT created, and the underlying question -- why the merged layout
+# breaks an installed root when it does not break the image -- is still undiagnosed.
+#
+# WHAT THIS COST, and how it was actually solved: without /lib and /lib64 the LLVM runtime
+# IS present at /usr/lib/libLLVM-17.so and the loader still could not reach it, because the
+# loader searches /lib64, /usr/lib64, /lib, /usr/lib in that order and those directories
+# are not interchangeable here. /usr/lib64 holds 536 entries including libc.so.6; /usr/lib
+# holds 110 including libLLVM-17.so. Pointing one at the other removes a path the loader
+# was using, which is what killed both attempts.
+#
+# The fix that worked is ADDITIVE rather than substitutive: the LLVM runtime is COPIED into
+# both directories, so the loader keeps every search path it already had and gains the
+# libraries. CLAY-SESSION-READY then passed on a cold boot of an installed disk. Nothing is
+# removed and no search path is taken away, which is why this cannot break the boot the way
+# the symlink attempts did.
 chmod 0755 "$mount_root/root" 2>/dev/null || true
 # /var/run must be the symlink mkunion makes; chrony's compiled-in rundir depends on it,
 # and a stale pidfile on the persistent root is what made chronyd fail intermittently
@@ -422,13 +433,30 @@ if [ ! -L "$mount_root/var/run" ]; then
     rm -rf "$mount_root/var/run"
     ln -s /run "$mount_root/var/run" || warn "could not create the /var/run symlink"
 fi
-# /lib/firmware is the seventh instance of this gap and it is the one that makes firmware
-# loadable at all. It is empty on the installed root until a firmware package installs into
-# it, and without the directory the modprobe/firmware loader has nowhere to look, so every
-# radio reports "firmware not found" no matter which driver is present. Created here rather
-# than left to a package, because an empty directory that a package will fill later is
-# exactly the kind of thing whose absence is silent.
-say "  skeleton created (/dev /tmp /run /proc /sys /lib/firmware and the rest)"
+# /lib/firmware on an installed root. Phase B1: the firmware package owns
+# /usr/lib/firmware, because on the image /lib is a symlink to usr/lib and no package may own
+# a ./lib/... path -- tar would replace that symlink with a real directory and remove a path
+# the loader uses, the same failure mode as the merged-usr experiments above.
+#
+# But here /lib is a REAL directory, so /lib/firmware would be an empty real directory beside
+# the real payload, and the loader -- which searches the literal path /lib/firmware -- would
+# find nothing in it. A radio would report a firmware failure indistinguishable from a
+# missing driver, which is the one ambiguity this whole phase exists to remove.
+#
+# One relative symlink fixes it: it adds a path and removes nothing.
+if [ ! -e "$mount_root/usr/lib/firmware" ]; then
+  mkdir -p "$mount_root/usr/lib/firmware" 2>/dev/null || warn "could not create /usr/lib/firmware"
+fi
+if [ -L "$mount_root/lib/firmware" ]; then
+  :
+elif [ -e "$mount_root/lib/firmware" ]; then
+  rmdir "$mount_root/lib/firmware" 2>/dev/null \
+    && ln -s usr/lib/firmware "$mount_root/lib/firmware" \
+    || warn "/lib/firmware exists and is not empty; left alone"
+else
+  ln -s usr/lib/firmware "$mount_root/lib/firmware" 2>/dev/null || warn "could not symlink /lib/firmware"
+fi
+say "  skeleton created (/dev /tmp /run /proc /sys /usr/lib/firmware and the rest)"
 
 # The /etc overlay, copied from the running system.
 #

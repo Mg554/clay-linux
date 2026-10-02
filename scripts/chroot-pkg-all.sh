@@ -2624,6 +2624,94 @@ cp -a "$cstage/." /
 printf "cacerts|rolling|glibc\n" >> "$BUILT"
 fi
 
+# firmware 20260916 -- curated wireless blobs for the drivers Phase B1 enabled.
+#
+# This is the only package whose source is NOT an upstream tarball. scripts/fetch-firmware.sh
+# generates the subset from linux-firmware tag 20260916 (commit ab23307c, a first-party
+# kernel.org tag that the script re-verifies) and docs/versions.md pins the sha256 of the
+# result. The upstream tree is ~500 MB compressed and ~2 GB installed -- larger than CLAY's
+# entire package set -- so shipping all of it is not an option, and shipping a hand-picked
+# .clay with no generator is worse, because nobody could reproduce it.
+#
+# A radio with no blob and a radio with no driver produce the SAME symptom: the interface
+# never appears. That ambiguity is what this package exists to remove, so the checks below
+# are not "did the tar extract" -- fetch-sources.sh already proved that with the hash. They
+# ask whether the specific filenames the ENABLED DRIVERS request are actually present, and
+# those names were read out of the driver sources rather than guessed from chip names.
+if want firmware; then
+echo "== pkg: firmware 20260916 (curated wireless subset) =="
+fw_ver=20260916
+fw_tar=linux-firmware-${fw_ver}-subset.tar.xz
+fstage=$STAGE/firmware
+rm -rf "$fstage"
+mkdir -p "$fstage"
+tar --no-same-owner -xf "/sources/$fw_tar" -C "$fstage"
+fwroot=$fstage/usr/lib/firmware
+
+# usr/lib, NOT lib. On the image /lib is a symlink to usr/lib, and a package owning a
+# ./lib/... path would replace that symlink with a real directory when tar extracted it,
+# removing a search path the dynamic loader depends on. mkunion.sh rejects such a package
+# outright; this states the same constraint where the path is chosen. clay-install creates the
+# relative /lib/firmware symlink on an installed root, where /lib is a real directory.
+[ -d "$fwroot" ] || { echo "FAIL: no usr/lib/firmware in $fw_tar" >&2; exit 1; }
+
+echo "   $(find "$fwroot" -type f | wc -l) files, $(du -sh "$fwroot" | cut -f1) installed"
+
+# Per-family spot checks, each one a name the driver actually requests. Getting these wrong
+# is not a harmless test bug: the first draft of this list asserted firmware-5.bin under
+# ath11k/IPQ8074/hw1.0 and rtw8852be_1.bin under rtw89/, and both are wrong in ways that
+# would have hidden a real omission -- ath11k names its blobs q6_fw.bNN / m3_fw.bNN under the
+# chip's own hwN.0 directory, and rtw89 uses <chip>_fw.bin. A check that asserts names no
+# driver requests can only ever fail on names no driver requests. The rtw88 list was wrong the
+# same way: it asserted rtw8821ce_fw.bin and rtw8822be_fw.bin, but the driver asks for
+# rtw8821c_fw.bin and rtw8822b_fw.bin -- one blob per chip FAMILY, covering the CE/CS/CU and
+# BE/BS/BU variants respectively. Asserting the variant names would have failed a package
+# that in fact worked perfectly. rtw89 likewise has no rtw8852be_fw.bin: the E variants load
+# the plain family blob rtw8852b_fw.bin, and the -1/-2 suffixed files are revisions of that
+# same blob rather than separate chips.
+fwmiss=""
+for f in iwlwifi-100-5.ucode iwlwifi-3168-29.ucode iwlwifi-8265-36.ucode \
+         iwlwifi-ty-a0-gf-a0.pnvm \
+         mediatek/mt7615_cr4.bin mediatek/mt7615_n9.bin mediatek/mt7915_wa.bin \
+         mediatek/mt7921e.bin \
+         ath10k/QCA9377/hw1.0/firmware-5.bin ath10k/QCA9377/hw1.0/board-2.bin \
+         ath10k/QCA6174/hw3.0/firmware-6.bin ath10k/QCA6174/hw2.1/board-2.bin \
+         ath11k/IPQ8074/hw2.0/q6_fw.b04 ath11k/IPQ8074/hw2.0/m3_fw.b00 \
+         ath11k/IPQ8074/hw2.0/board-2.bin ath11k/QCN9074/hw1.0/amss.bin \
+         ath11k/QCN9074/hw1.0/board-2.bin \
+         rtw88/rtw8703b_fw.bin rtw88/rtw8723d_fw.bin rtw88/rtw8821c_fw.bin \
+         rtw88/rtw8822b_fw.bin rtw88/rtw8822c_fw.bin rtw88/rtw8822c_wow_fw.bin \
+         rtw89/rtw8852b_fw.bin rtw89/rtw8852bt_fw.bin rtw89/rtw8852c_fw.bin; do
+    [ -f "$fwroot/$f" ] || fwmiss="$fwmiss $f"
+done
+
+# mt7921 is EXPECTED to be absent and this build must not fail because of it, because the
+# absence is upstream's rather than ours: linux-firmware contains no file matching 7921
+# anywhere in the tree at this tag, while MT7921E -- one of the commonest laptop chips -- is a
+# driver we build in. Failing here would be failing on a fact about MediaTek's licensing.
+# It is reported loudly instead, and the kernel reports it again at boot through the
+# CLAY-FW-MISSING probe in rc.boot. Shipping a driver that can never work silently is the
+# outcome to avoid; so is pretending a missing blob is a build error we can fix.
+for f in $fwmiss; do
+    case "$f" in
+      mediatek/mt7921e.bin)
+        echo "   NOTE  $f absent: linux-firmware has no 7921 blob at this tag."
+        echo "         MT7921E is built into the kernel but cannot load firmware."
+        echo "         This is an upstream licensing gap, not a packaging one." ;;
+      *) echo "FAIL  missing firmware blob: $f" >&2; exit 1 ;;
+    esac
+done
+
+# LICENSES/ must ship: linux-firmware is licensed per directory, and redistributing a subset
+# without the licence text is not redistributing it properly.
+nlic=$(find "$fwroot/LICENSES" -type f 2>/dev/null | wc -l)
+[ "$nlic" -gt 50 ] || { echo "FAIL: only $nlic licence files, expected >50" >&2; exit 1; }
+echo "   $nlic licence files included"
+
+cp -a "$fstage/." /
+printf "firmware|%s|glibc\n" "$fw_ver" >> "$BUILT"
+fi
+
 # dhcpcd 10.5.2 (autotools) -- the system DHCP client, replacing busybox udhcpc.
 #
 # udhcpc works and CLAY has used it since Phase 12, so this is a replacement rather

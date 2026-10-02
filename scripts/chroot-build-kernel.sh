@@ -167,16 +167,58 @@ make defconfig > configure.log 2>&1
     --enable RTW88_CORE \
     --enable CFG80211 \
     --enable MAC80211 \
-    --enable RFKILL
-# NOT here yet, and both were verified absent in the built tree rather than assumed:
-#   CONFIG_BTUSB and the bluetooth/ tree    0 objects compiled -- BTUSB did not survive
-#                                            olddefconfig, so no Bluetooth radio will work
-#   CONFIG_RTW88      is y but 0 objects    the rtw88 symbol is a parent; the per-chip
-#                                           drivers (RTW88_8821AU, RTW88_8822BE, ...) are
-#                                           what actually build, and their names were not
-#                                           enumerated. So Realtek is absent.
-# Three families DID build and are in the kernel: iwlwifi (Intel), mt76/mt7921e (MediaTek),
-# ath10k (Qualcomm).
+    --enable RFKILL \
+    --enable ATH11K \
+    --enable ATH11K_PCI \
+    --enable ATH12K \
+    --enable RTW89 \
+    --enable RTW89_CORE \
+    --enable RTW89_PCI \
+    --enable RTW89_8852B \
+    --enable RTW89_8852BE \
+    --enable RTW89_8852BT \
+    --enable RTW89_8852BTE \
+    --enable RTW89_8852C \
+    --enable RTW89_8852CE \
+    --enable RTW89_8922A \
+    --enable RTW89_8922AE \
+    --enable RTW88_8821CE \
+    --enable RTW88_8822BE \
+    --enable RTW88_8822CE \
+    --enable RTW88_8723DE \
+    --enable RTW88_8821AU \
+    --enable RTW88_8822BU \
+    --enable BT \
+    --enable BT_HCIBTUSB \
+    --enable BT_RFCOMM \
+    --enable BT_RFCOMM_TTY \
+    --enable BT_BNEP \
+    --enable BT_HIDP
+# Realtek and Bluetooth, added after the first attempt built neither.
+#
+# RTW88=y building zero objects is the parent-symbol trap: RTW88 is a tristate that selects
+# RTW88_CORE and RTW88_PCI, and those in turn select the per-chip drivers. The symbols that
+# actually compile code are RTW88_8821CE, _8822BE, _8822CE, _8723DE, _8821AU, _8822BU --
+# read out of drivers/net/wireless/realtek/rtw88/Kconfig, not guessed from the chip names.
+#
+# Bluetooth needed three attempts, and the reason is worth recording because it is the same
+# trap as RTW88 one level down.
+#
+#   attempt 1   --enable BTUSB                    -> no such symbol in 6.12. The driver was
+#                                                     renamed: drivers/bluetooth/Makefile
+#                                                     says obj-$(CONFIG_BT_HCIBTUSB) +=
+#                                                     btusb.o. Enabling a symbol that does
+#                                                     not exist is silent, not an error.
+#   attempt 2   --enable BT_HCIBTUSB              -> still 0 objects. CONFIG_BT had been
+#                                                     dropped from the list in the rewrite
+#                                                     above, and BT_HCIBTUSB depends on it,
+#                                                     so olddefconfig discarded the subtree
+#                                                     with no diagnostic at all.
+#   attempt 3   --enable BT too                   -> verified by object count.
+#
+# The general lesson, and it has now cost two rebuilds in this phase: a --enable of a symbol
+# that is misnamed or unsatisfiable produces a build that succeeds and a .config that looks
+# plausible, and only an object count under the tree catches it.
 # recompute dependencies after the tweaks (defconfig->olddefconfig keeps our
 # choices, resolves the rest)
 make olddefconfig >> configure.log 2>&1

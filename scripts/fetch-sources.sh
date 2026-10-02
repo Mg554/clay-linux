@@ -57,6 +57,19 @@ while IFS='|' read -r _ raw_pkg raw_ver raw_file raw_sha raw_url _; do
         continue
     fi
 
+    # A "derived:" source is not hosted upstream: it is a curated subset this project
+    # generates from a pinned upstream commit (see scripts/fetch-firmware.sh). Fetching the
+    # upstream URL instead would silently produce a different, ~500 MB tarball that fails
+    # the sha256 check much later -- or worse, if a pin were ever loosened, would install
+    # firmware nobody chose. Refuse loudly and point at the regenerator instead.
+    if [[ "$url" == derived:* && ! -f "$sources/$file" ]]; then
+        printf 'FAIL %-10s derived source is absent and cannot be downloaded\n' "$pkg" >&2
+        printf '       regenerate it with scripts/fetch-firmware.sh, which prints the sha256\n' >&2
+        printf '       to compare against the pin in docs/versions.md\n' >&2
+        fail=$((fail + 1))
+        continue
+    fi
+
     dest="$sources/$file"
     if [[ ! -f "$dest" ]]; then
         printf 'GET  %-10s %s\n' "$pkg" "$url"
