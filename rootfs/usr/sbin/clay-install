@@ -528,6 +528,18 @@ done
 # makes ls exit non-zero, which makes the whole pipeline non-zero, and `set -e` then kills
 # the installer with a bare exit 2 and no message -- which is what happened the first time
 # this ran. Counting files must never be able to abort an installation.
+# The loader's compiled-in search order is /lib64, /usr/lib64, /lib, /usr/lib. On the image
+# /usr/lib64 holds 536 entries including libc.so.6, while /usr/lib holds 110 including
+# libLLVM-17.so -- the two directories are NOT interchangeable, and pointing one at the
+# other is what broke two earlier attempts. So instead of symlinking, the runtime libraries
+# are COPIED into both, which is additive and cannot remove a path the loader was using.
+for bn in $(ls /usr/lib/libLLVM*.so* /usr/lib/libLTO.so* /usr/lib/libRemarks.so* 2>/dev/null || true); do
+    n=$(basename "$bn")
+    mkdir -p "$mount_root/usr/lib64"
+    [ -e "$mount_root/usr/lib64/$n" ] || cp -p "/usr/lib/$n" "$mount_root/usr/lib64/$n" \
+        || warn "could not place $n in /usr/lib64"
+done
+
 nllvm=$( { ls "$mount_root/usr/lib"/libLLVM*.so* 2>/dev/null || true
            ls "$mount_root/usr/lib64"/libLLVM*.so* 2>/dev/null || true; } | wc -l)
 [ "$nllvm" -gt 0 ] || die "no libLLVM runtime libraries found to deploy.
