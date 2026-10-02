@@ -338,34 +338,93 @@ chmod +x /build/initramfs/init
 cd /build/initramfs
 # cpio spec: device nodes (console) via gen_init_cpio — no privileges needed,
 # which busybox cpio cannot do. Ship the busybox binary + every applet symlink.
-# regulatory.db goes in the INITRAMFS, not only in the root filesystem, and the reason is
-# purely one of timing. The regulatory core of cfg80211 requests it when the subsystem
-# initialises, which on a CLAY boot happens at ~1.98 s -- long before clay-init mounts the
-# real root and switch_root happens. At that instant the only filesystem in existence is this
-# initramfs. So a regulatory.db that is present and correct on the installed root is still not
-# found, and the boot log says exactly that:
+# FIRMWARE IN THE INITRAMFS, and the reason is purely one of timing.
+#
+# Every wireless driver here is BUILT IN, because CONFIG_MODULES is off. Built-in drivers
+# probe during kernel initialisation, which is BEFORE clay-init mounts the real root and
+# switch_root happens. At that instant the only filesystem in existence is this initramfs.
+# So firmware that is present and correct on the installed root is not merely late, it is
+# invisible, and the kernel reports:
 #
 #     platform regulatory.0: Direct firmware load for regulatory.db failed with error -2
 #     cfg80211: failed to load regulatory.db
 #
-# error -2 is ENOENT. Nothing is wrong with the file, the package or the path; the file is
-# simply not reachable yet. cfg80211 then falls back to its built-in regulatory domain, which
-# is not cosmetic -- it changes which channels a radio is permitted to use.
+# error -2 is ENOENT. Nothing is wrong with the file, the package or the path. That is what
+# moving regulatory.db into the cpio fixed, and the same argument applies to every driver blob:
+# a built-in driver asking for iwlwifi-8265-36.ucode at t=1.9s cannot see a file that only
+# appears on the rootfs at t=6s.
 #
-# It is 6 KB, so carrying it here costs nothing.
+# THE BUDGET IS A REAL CONSTRAINT, so it is stated rather than discovered. The full curated
+# payload is 214 MB, of which 185 MB is irreducible blob data across six families. An initramfs
+# decompresses into RAM and is never freed, so carrying all of it would cost a laptop a tenth
+# of its memory before login. What is staged here is 41.5 MB in 78 files:
+#
+#     iwlwifi    12.3 MB  26 files   newest API revision per chip family, already curated
+#     ath10k     12.1 MB  30 files   board*.bin and firmware*.bin only, no licence notices
+#     rtw89      16.3 MB   8 files   base *_fw.bin, not the -1/-2 revision variants
+#     rtw88       0.8 MB  12 files   whole family, it is small
+#     regdb       0.0 MB   2 files   regulatory.db and regulatory.bin
+#
+# EXCLUDED, rootfs only, so a radio needing these will still fail to load firmware:
+#     mediatek   70.4 MB 120 files
+#     ath11k     70.2 MB  85 files
+# Neither can be made to fit by trimming: each family alone is larger than the entire budget
+# above. The honest alternatives are to accept it, to raise the budget knowingly, or to build
+# the wireless drivers as modules so they bind after switch_root -- which is what every
+# mainstream distribution does, and the only one of the three that removes the constraint
+# rather than trading against it.
+#
+# NO APOSTROPHES in this block: it lives inside a single-quoted driver string, and one
+# terminates that string and stops the script parsing with an error pointing nowhere useful.
+
+fw_init=/build/initramfs/lib/firmware
+rm -rf "$fw_init" /build/regdb /build/fwinit
+mkdir -p "$fw_init" /build/regdb /build/fwinit
+
 regdb_ver=2026.09.03
-rm -rf /build/regdb && mkdir -p /build/regdb /build/initramfs/lib/firmware
 tar -xJf "/sources/wireless-regdb-${regdb_ver}.tar.xz" -C /build/regdb 2>/dev/null \
   || { echo "FAIL: cannot unpack wireless-regdb-${regdb_ver}.tar.xz from /sources" >&2; exit 1; }
 _rdb=$(find /build/regdb -name regulatory.db | head -1)
 [ -n "$_rdb" ] || { echo "FAIL: no regulatory.db in wireless-regdb-${regdb_ver}" >&2; exit 1; }
-cp -f "$_rdb" /build/initramfs/lib/firmware/regulatory.db
+cp -f "$_rdb" "$fw_init/regulatory.db"
 _rbin=$(find /build/regdb -name regulatory.bin | head -1)
-[ -n "$_rbin" ] && cp -f "$_rbin" /build/initramfs/lib/firmware/regulatory.bin
-# NOTE: this whole block lives inside a single-quoted driver string. An apostrophe anywhere
-# in a comment here terminates that string and the script stops parsing at once, with an
-# "unexpected EOF" that points nowhere near the comment that caused it.
-echo "   initramfs: regulatory.db $(stat -c %s /build/initramfs/lib/firmware/regulatory.db) bytes (needed before the rootfs exists)"
+[ -n "$_rbin" ] && cp -f "$_rbin" "$fw_init/regulatory.bin"
+
+fw_ver=20260916
+fw_tar=linux-firmware-${fw_ver}-subset.tar.xz
+tar -xf "/sources/$fw_tar" -C /build/fwinit 2>/dev/null \
+  || { echo "FAIL: cannot unpack $fw_tar from /sources" >&2; exit 1; }
+_fwsrc=/build/fwinit/usr/lib/firmware
+[ -d "$_fwsrc" ] || { echo "FAIL: no usr/lib/firmware in $fw_tar" >&2; exit 1; }
+
+# iwlwifi: every curated blob, already reduced to the newest revision per chip family.
+for _f in "$_fwsrc"/iwlwifi-*; do
+    [ -f "$_f" ] && cp -p "$_f" "$fw_init/"
+done
+# rtw88: the whole family, it is under a megabyte.
+cp -a "$_fwsrc/rtw88" "$fw_init/rtw88"
+# rtw89: base blobs only. The -1/-2/-3 suffixed files are alternative revisions of the same
+# blob, and carrying all of them doubled the cost of this family for no extra coverage.
+mkdir -p "$fw_init/rtw89"
+for _f in "$_fwsrc"/rtw89/*_fw.bin; do cp -p "$_f" "$fw_init/rtw89/"; done
+# ath10k: board*.bin and firmware*.bin only. The tree also carries licence notices and
+# documentation that a driver never opens.
+mkdir -p "$fw_init/ath10k"
+( cd "$_fwsrc/ath10k" && find . -type f \( -name 'board*.bin' -o -name 'firmware*.bin' \) \
+    | while read -r _f; do
+          mkdir -p "$fw_init/ath10k/$(dirname "$_f")"
+          cp -p "$_f" "$fw_init/ath10k/$_f"
+      done )
+
+# The gate is a COUNT, because .config-style metadata has lied repeatedly in this project and
+# because a silently empty firmware directory inside an initramfs is indistinguishable from a
+# driver that is missing.
+_init_n=$(find "$fw_init" -type f | wc -l)
+_init_mb=$(du -sm "$fw_init" | cut -f1)
+echo "   initramfs firmware: $_init_n files, $_init_mb MB (built-in drivers probe before the rootfs exists)"
+for _need in iwlwifi-8265-36.ucode regulatory.db rtw88/rtw8822c_fw.bin rtw89/rtw8852b_fw.bin ath10k/QCA9377/hw1.0/board-2.bin; do
+    [ -f "$fw_init/$_need" ] || { echo "FAIL: initramfs is missing $_need" >&2; exit 1; }
+done
 
 { echo "dir /dev 0755 0 0"; echo "nod /dev/console 0600 0 0 c 5 1";
 # /media is the ISO root mount point. The init also does mkdir -p on it, so this is
@@ -376,12 +435,17 @@ echo "   initramfs: regulatory.db $(stat -c %s /build/initramfs/lib/firmware/reg
 # as an illustration has the side effect of running it.
 for d in bin proc sys tmp root etc newroot media; do echo "dir /$d 0755 0 0"; done
   echo "dir /lib 0755 0 0"; echo "dir /lib/firmware 0755 0 0"
-  echo "file /lib/firmware/regulatory.db /build/initramfs/lib/firmware/regulatory.db 0644 0 0"
-  [ -f /build/initramfs/lib/firmware/regulatory.bin ] && echo "file /lib/firmware/regulatory.bin /build/initramfs/lib/firmware/regulatory.bin 0644 0 0"
   echo "file /init /build/initramfs/init 0755 0 0"
   echo "file /bin/busybox /build/initramfs/bin/busybox 0755 0 0"; } > /tmp/cpio.list
 (cd bin && ls | grep -v "^busybox$" | while read -r b; do
     echo "slink /bin/$b /bin/busybox 0777 0 0"; done) >> /tmp/cpio.list
+# Emit the staged firmware as cpio entries. Walking the tree rather than listing names means a
+# file added to the subset is carried automatically, and a name listed but never staged cannot
+# be shipped by accident.
+( cd /build/initramfs && find lib -type d | sort | while read -r d; do
+    echo "dir /$d 0755 0 0"; done
+  cd /build/initramfs && find lib -type f | sort | while read -r f; do
+    echo "file /$f /build/initramfs/$f 0644 0 0"; done ) >> /tmp/cpio.list
 echo "== initramfs: cpio via kernel gen_init_cpio =="
 cd /build/linux-6.12.110
 make usr/gen_init_cpio > /dev/null 2>&1
