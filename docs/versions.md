@@ -799,6 +799,23 @@ cache is a whole-image index, not an artifact any one package owns.
 | xdpportalgtk | 1.15.3 | xdg-desktop-portal-gtk-1.15.3.tar.xz | 47a3743d2419a8601e691db37e85bb5fac5ae4b26842177065cd5f22ada23b37 | http://deb.debian.org/debian/pool/main/x/xdg-desktop-portal-gtk/xdg-desktop-portal-gtk_1.15.3.orig.tar.xz |
 | firmware | 20260916 | linux-firmware-20260916-subset.tar.xz | bc66f50e4f09f8cfa76338e47d77199a734501562012c3ed5ff2ca59dc4abfb8 | derived:linux-firmware@ab23307cfe7f9366c819025ca3e4778299bc2db2 (scripts/fetch-firmware.sh) |
 
+| wireless-regdb | 2026.09.03 | wireless-regdb-2026.09.03.tar.xz | b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf58d | https://mirrors.edge.kernel.org/pub/software/network/wireless-regdb/wireless-regdb-2026.09.03.tar.xz |
+
+`wireless-regdb` is not optional and its absence was found by CLAY's own boot log rather
+than by inspection. `cfg80211` requests `regulatory.db` at startup, and on a CLAY boot it
+failed:
+
+    platform regulatory.0: Direct firmware load for regulatory.db failed
+
+It is absent from linux-firmware -- it lives in the kernel's separate wireless-regdb tree --
+so a firmware package built only from linux-firmware is structurally incapable of providing
+it. Without it cfg80211 falls back to a restrictive built-in domain, which is not a cosmetic
+problem: it changes which channels a radio is permitted to use.
+
+The sha256 in this row was cross-checked against upstream's `sha256sums.asc`, which carries a
+detached signature; the two agree. `regulatory.db` and `regulatory.bin` ship prebuilt in the
+tarball, so nothing is compiled and no Python is needed in the chroot.
+
 #### `firmware` — the one pinned source that is not an upstream tarball
 
 Everything else in this table is a file fetched from the URL and verified. `firmware` is a

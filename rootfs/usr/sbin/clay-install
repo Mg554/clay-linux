@@ -433,29 +433,53 @@ if [ ! -L "$mount_root/var/run" ]; then
     rm -rf "$mount_root/var/run"
     ln -s /run "$mount_root/var/run" || warn "could not create the /var/run symlink"
 fi
-# /lib/firmware on an installed root. Phase B1: the firmware package owns
-# /usr/lib/firmware, because on the image /lib is a symlink to usr/lib and no package may own
-# a ./lib/... path -- tar would replace that symlink with a real directory and remove a path
-# the loader uses, the same failure mode as the merged-usr experiments above.
+# /lib/firmware on an installed root. Phase B1.
 #
-# But here /lib is a REAL directory, so /lib/firmware would be an empty real directory beside
-# the real payload, and the loader -- which searches the literal path /lib/firmware -- would
-# find nothing in it. A radio would report a firmware failure indistinguishable from a
-# missing driver, which is the one ambiguity this whole phase exists to remove.
+# The firmware package owns /usr/lib/firmware, because on the image /lib is a symlink to
+# usr/lib and a package owning a ./lib/... path would replace that symlink with a real
+# directory when tar extracted it -- removing a search path the loader depends on.
 #
-# One relative symlink fixes it: it adds a path and removes nothing.
-if [ ! -e "$mount_root/usr/lib/firmware" ]; then
-  mkdir -p "$mount_root/usr/lib/firmware" 2>/dev/null || warn "could not create /usr/lib/firmware"
-fi
-if [ -L "$mount_root/lib/firmware" ]; then
+# Getting /lib/firmware to resolve therefore depends entirely on what /lib already IS, and
+# the first version of this block assumed one case and broke on the other. It always ran
+# `ln -s usr/lib/firmware /lib/firmware`, which is correct ONLY when /lib is a real
+# directory. When /lib is itself a symlink to usr/lib -- which is the case on an image-derived
+# root -- /lib/firmware and /usr/lib/firmware are the same path, so the ln replaced the real
+# payload directory with a symlink pointing at itself. The result was an unresolvable path,
+# regulatory.db failed to load on every boot, and the installer reported RC=0 with all of its
+# own self-checks green. A broken firmware path that passes every gate is the exact failure
+# this project keeps having to relearn, so it is now checked by RESOLUTION rather than by the
+# absence of an error message.
+mkdir -p "$mount_root/usr/lib/firmware" 2>/dev/null || warn "could not create /usr/lib/firmware"
+
+if [ -L "$mount_root/lib" ]; then
+  # /lib already points at usr/lib, so /lib/firmware resolves with no help. Adding a
+  # symlink here is not a no-op, it is a self-referential loop.
   :
-elif [ -e "$mount_root/lib/firmware" ]; then
-  rmdir "$mount_root/lib/firmware" 2>/dev/null \
-    && ln -s usr/lib/firmware "$mount_root/lib/firmware" \
-    || warn "/lib/firmware exists and is not empty; left alone"
+elif [ -d "$mount_root/lib" ]; then
+  if [ -L "$mount_root/lib/firmware" ]; then
+    :
+  elif [ -e "$mount_root/lib/firmware" ]; then
+    rmdir "$mount_root/lib/firmware" 2>/dev/null \
+      && ln -s usr/lib/firmware "$mount_root/lib/firmware" \
+      || warn "/lib/firmware exists and is not empty; left alone"
+  else
+    ln -s usr/lib/firmware "$mount_root/lib/firmware" 2>/dev/null || warn "could not symlink /lib/firmware"
+  fi
 else
+  mkdir -p "$mount_root/lib" 2>/dev/null || warn "could not create /lib"
   ln -s usr/lib/firmware "$mount_root/lib/firmware" 2>/dev/null || warn "could not symlink /lib/firmware"
 fi
+
+# The real test: does the loader's literal search path actually reach the blobs? Follow the
+# path rather than trusting that every command above returned zero.
+if [ -e "$mount_root/lib/firmware/regulatory.db" ]; then
+  fwcount=$(find "$mount_root/lib/firmware" -type f 2>/dev/null | wc -l)
+  say "  /lib/firmware resolves, $fwcount firmware files reachable via the loader search path"
+else
+  warn "FIRMWARE PATH BROKEN: /lib/firmware/regulatory.db does not resolve on the installed root"
+  warn "FIRMWARE PATH BROKEN: no radio can load firmware; lib=$( [ -L "$mount_root/lib" ] && echo symlink || ([ -d "$mount_root/lib" ] && echo realdir || echo missing) )"
+fi
+
 say "  skeleton created (/dev /tmp /run /proc /sys /usr/lib/firmware and the rest)"
 
 # The /etc overlay, copied from the running system.

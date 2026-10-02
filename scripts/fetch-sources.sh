@@ -40,7 +40,11 @@ fail=0
 while IFS='|' read -r _ raw_pkg raw_ver raw_file raw_sha raw_url _; do
     pkg=$(printf '%s' "$raw_pkg" | awk '{$1=$1};1')
     [[ "$pkg" == "package" ]] && continue          # skip table header row
-    [[ "$pkg" =~ ^[a-z0-9]+$ ]] || continue          # skip header/separator rows
+    # Hyphens are legal in package names (wireless-regdb, xdg-*, lib-*) and excluding them
+    # did not skip a row -- it skipped CHECKING one. A pinned source that the gate declines
+    # to verify is worse than an unpinned one, because the table still looks complete and
+    # fetch-sources.sh still reports success for everything it did look at.
+    [[ "$pkg" =~ ^[a-z0-9][a-z0-9-]*$ ]] || continue   # skip header/separator rows
     ver=$(printf '%s' "$raw_ver" | awk '{$1=$1};1')
     file=$(printf '%s' "$raw_file" | awk '{$1=$1};1')
     sha=$(printf '%s' "$raw_sha" | awk '{$1=$1};1')
@@ -91,7 +95,12 @@ while IFS='|' read -r _ raw_pkg raw_ver raw_file raw_sha raw_url _; do
         printf 'FAIL %-10s sha256 mismatch: expected %s, got %s\n' "$pkg" "$sha" "$actual" >&2
         fail=$((fail + 1))
     fi
-done < <(awk '/^## /{inp=0} /^## Packages/{inp=1} inp' "$versions" | grep -E '^\| [a-z0-9]+ \|')
+# The hyphen belongs HERE as well as in the loop's own check. Filtering with a narrower
+# pattern out here means an excluded row never reaches the loop, so tightening only the
+# in-loop regex looks like a fix and changes nothing -- which is exactly what happened the
+# first time: the regex was corrected, fetch-sources.sh was re-run, and wireless-regdb was
+# still silently absent from its output because this grep had already dropped it.
+done < <(awk '/^## /{inp=0} /^## Packages/{inp=1} inp' "$versions" | grep -E '^\| [a-z0-9][a-z0-9-]* \|')
 
 rm -rf "$tmp_dir"
 

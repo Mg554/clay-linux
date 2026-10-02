@@ -2682,6 +2682,7 @@ for f in iwlwifi-100-5.ucode iwlwifi-3168-29.ucode iwlwifi-8265-36.ucode \
          rtw88/rtw8703b_fw.bin rtw88/rtw8723d_fw.bin rtw88/rtw8821c_fw.bin \
          rtw88/rtw8822b_fw.bin rtw88/rtw8822c_fw.bin rtw88/rtw8822c_wow_fw.bin \
          rtw89/rtw8852b_fw.bin rtw89/rtw8852bt_fw.bin rtw89/rtw8852c_fw.bin; do
+
     [ -f "$fwroot/$f" ] || fwmiss="$fwmiss $f"
 done
 
@@ -2701,6 +2702,31 @@ for f in $fwmiss; do
       *) echo "FAIL  missing firmware blob: $f" >&2; exit 1 ;;
     esac
 done
+
+# regulatory.db is NOT in linux-firmware. It lives in the kernel's separate wireless-regdb
+# tree, so a firmware package built only from linux-firmware is structurally incapable of
+# providing it -- which is exactly how it was found: CLAY's own boot log printed
+#   platform regulatory.0: Direct firmware load for regulatory.db failed
+# and nothing else in the build would ever have mentioned it. Without it cfg80211 falls back
+# to a restrictive built-in regulatory domain, which changes which channels a radio may use,
+# so this is a correctness gap and not a cosmetic one.
+# Extracted OUTSIDE $fstage on purpose. The first attempt unpacked it into $fstage/regdb,
+# and the `cp -a "$fstage/."` that follows then shipped the entire wireless-regdb source
+# tree to the image root as /regdb/ -- Makefile, db.txt, the python tools, the signing keys.
+# Both blobs are wanted; the tree they came out of is not, and putting the scratch space
+# inside the staged tree is what made that invisible until the .clay was listed.
+regdb_ver=2026.09.03
+rscratch=$STAGE/.regdb-scratch
+rm -rf "$rscratch"
+mkdir -p "$rscratch"
+tar --no-same-owner -xf "/sources/wireless-regdb-${regdb_ver}.tar.xz" -C "$rscratch"
+rdb=$(find "$rscratch" -name regulatory.db | head -1)
+rbin=$(find "$rscratch" -name regulatory.bin | head -1)
+[ -n "$rdb" ] || { echo "FAIL: no regulatory.db in wireless-regdb-$regdb_ver" >&2; exit 1; }
+install -m 0644 "$rdb" "$fwroot/regulatory.db"
+[ -n "$rbin" ] && install -m 0644 "$rbin" "$fwroot/regulatory.bin"
+echo "   regulatory.db $(stat -c %s "$fwroot/regulatory.db") bytes from wireless-regdb $regdb_ver"
+rm -rf "$rscratch"
 
 # LICENSES/ must ship: linux-firmware is licensed per directory, and redistributing a subset
 # without the licence text is not redistributing it properly.
