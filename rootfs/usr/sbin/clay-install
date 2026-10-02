@@ -372,6 +372,38 @@ else
 fi
 
 # --- 5. fstab -----------------------------------------------------------------------------
+# The filesystem skeleton.
+#
+# THIS IS THE FAULT THAT MADE EVERY REMAINING SYMPTOM LOOK UNRELATED. An installed root has
+# no /dev, /tmp, /run, /proc or /sys, because those directories exist in the image only
+# because the chroot had them -- they are not files, no package carries one, and extracting
+# packages cannot create them. clay-init then cannot mount devtmpfs on a /dev that is not
+# there, and everything downstream fails in a way that looks like separate bugs:
+#
+#     /etc/rc.boot: line 18: can't create /dev/null: nonexistent directory
+#     /etc/rc.boot: line 266: can't create /tmp/chronyd.err: nonexistent directory
+#     init: console getty pid 79 exited (exit code 1)
+#     WARN: udevd started but /run/udev/data is empty
+#     (no /dev/tty1, so no session)
+#
+# One missing directory, four unrelated-looking symptoms, and two previous rounds of
+# investigation spent on udev and on console= arguments when neither was the cause.
+say "==> creating the filesystem skeleton"
+for d in /dev /dev/pts /dev/shm /tmp /run /run/udev /run/lock /proc /sys /mnt /media \
+         /var/tmp /var/lib /var/log /var/cache /var/empty /boot /boot/efi /root; do
+    mkdir -p "$mount_root$d" 2>/dev/null || warn "could not create $d"
+done
+chmod 1777 "$mount_root/tmp" 2>/dev/null || warn "could not set 1777 on /tmp"
+chmod 0755 "$mount_root/root" 2>/dev/null || true
+# /var/run must be the symlink mkunion makes; chrony's compiled-in rundir depends on it,
+# and a stale pidfile on the persistent root is what made chronyd fail intermittently
+# before Phase 17. Creating it here keeps an installed system correct by construction.
+if [ ! -L "$mount_root/var/run" ]; then
+    rm -rf "$mount_root/var/run"
+    ln -s /run "$mount_root/var/run" || warn "could not create the /var/run symlink"
+fi
+say "  skeleton created (/dev /tmp /run /proc /sys and the rest)"
+
 # The /etc overlay, copied from the running system.
 #
 # NO PACKAGE CONTAINS ANY OF THIS. /etc/rc.boot, /etc/passwd, /etc/group, /etc/issue and
@@ -405,6 +437,76 @@ chmod 0755 "$mount_root/etc/rc.boot" 2>/dev/null || true
 [ -x "$mount_root/etc/rc.boot" ] \
     || die "/etc/rc.boot was copied but is not executable"
 say "  /etc overlay deployed, rc.boot executable"
+
+# The site-policy executables, copied from the running system.
+#
+# This is the FOURTH time this same architectural gap has cost a symptom that looked
+# unrelated, so it is worth stating once:
+#
+#   1. /etc/rc.boot   -- not in any package, so the installed system booted to PID 1
+#                         and did nothing.
+#   2. /home/clay     -- created by init-etc.sh, so login authenticated and then died
+#                         with "Unable to cd to '/home/clay'" on every attempt.
+#   3. /dev /tmp /run -- not files, so nothing could mount them, and rc.boot failed with
+#                         "can't create /dev/null: nonexistent directory".
+#   4. clay-session-run -- not in any package, so clay-init's
+#                         access("/usr/bin/clay-session-run", X_OK) guard failed and the
+#                         graphical session never started, silently, by design of the guard.
+#
+# The pattern is that mkunion.sh stages a set of files as SITE POLICY from rootfs/, and an
+# installer that extracts packages cannot see any of them. Each one presented as a
+# different subsystem's fault. The fix is to deploy the whole set from the running system,
+# which is the only source of truth on a real installation.
+say "==> deploying site-policy executables"
+for f in /usr/bin/clay-session /usr/bin/clay-session-run /usr/bin/clay-session-user \
+         /usr/sbin/clay-install /usr/sbin/clay-halt; do
+    if [ -f "$f" ]; then
+        mkdir -p "$mount_root$(dirname "$f")"
+        cp -p "$f" "$mount_root$f" || die "could not copy $f"
+        chmod 0755 "$mount_root$f" || warn "could not make $f executable"
+    fi
+done
+for f in /etc/sway/config /usr/lib/udev/rules.d/99-clay.rules; do
+    if [ -f "$f" ]; then
+        mkdir -p "$mount_root$(dirname "$f")"
+        cp -p "$f" "$mount_root$f" || warn "could not copy $f"
+    fi
+done
+[ -x "$mount_root/usr/bin/clay-session-run" ] \
+    || die "clay-session-run was not deployed executable. clay-init gates the session on
+       access(\"$mount_root/usr/bin/clay-session-run\", X_OK), so without it the machine
+       boots, networks, and logs in, and then never starts a graphical session -- silently,
+       because that guard is designed to fail quietly on a machine with no GPU."
+say "  site-policy executables deployed"
+
+# Home directories, for the same reason the overlay above had to be deployed at all:
+# init-etc.sh creates them in the image and no package carries them. Without this, login
+# AUTHENTICATES and then dies:
+#
+#     clay login: clay
+#     Password:
+#     Unable to cd to '/home/clay'
+#
+# and agetty respawns forever, so the machine looks like it has no working login when in
+# fact authentication is fine and there is simply no home directory to land in. That is
+# also why an automated probe keeps having its shell commands typed into a login prompt:
+# each one is read as a username by a getty that is on its fourth respawn.
+say "==> creating home directories"
+for entry in $(awk -F: '$3 >= 1000 && $3 < 65534 {print $1":"$3":"$4":"$6}' "$mount_root/etc/passwd"); do
+    u=$(printf '%s' "$entry" | cut -d: -f1)
+    uid=$(printf '%s' "$entry" | cut -d: -f2)
+    gid=$(printf '%s' "$entry" | cut -d: -f3)
+    hd=$(printf '%s' "$entry" | cut -d: -f4)
+    case "$hd" in
+        /|"") continue ;;
+    esac
+    if [ ! -d "$mount_root$hd" ]; then
+        mkdir -p "$mount_root$hd" || die "could not create $hd for $u"
+        say "  created $hd for $u"
+    fi
+    chown "$uid:$gid" "$mount_root$hd" 2>/dev/null || warn "could not chown $hd for $u"
+    chmod 0755 "$mount_root$hd"
+done
 
 say "==> generating /etc/fstab"
 if [ "$dry_run" -eq 1 ]; then
