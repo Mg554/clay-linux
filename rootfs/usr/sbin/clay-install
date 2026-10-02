@@ -149,7 +149,13 @@ if [ -z "$size_bytes" ] && [ -r "$disk_sysfs" ]; then
 fi
 [ -n "$size_bytes" ] || size_bytes=0
 size_mb=$(( size_bytes / 1048576 ))
-min_mb=$(( esp_size + 2048 ))
+# This was ESP + 2048, a GEOMETRIC floor: it asks whether the partition LAYOUT fits on the
+# disk, which is a different question from whether the PAYLOAD fits in the filesystem. A
+# 2.5 GB target passed it comfortably. The floor is now the measured requirement plus
+# headroom, so a target too small to install onto is refused with an explanation instead of
+# being filled until tar runs out of blocks.
+_payload_mb=5120
+min_mb=$(( esp_size + _payload_mb ))
 say "Target : $target (${size_mb} MiB)"
 say "Layout : GPT, ESP ${esp_size} MiB FAT32 at 1 MiB, root ext4 for the remainder"
 say "Minimum: ${min_mb} MiB"
@@ -359,6 +365,27 @@ if [ "$dry_run" -eq 1 ]; then
 else
     order=$(mktemp "${TMPDIR:-/tmp}/clay-install-order.XXXXXX")
     topo_order "$packages_dir" > "$order" || die "could not order the packages in $packages_dir"
+
+    # CAPACITY, checked BEFORE extracting rather than discovered afterwards.
+    #
+    # tar does not reliably fail on ENOSPC: it can return success having written only part of
+    # a member. An install that runs out of space half way through therefore reports RC=0 and
+    # leaves a silently truncated root, which is how a 214 MB firmware payload can go missing
+    # while every self-check passes. The requirement is measured from the actual .clay files
+    # rather than from a constant, and the install refuses before it starts.
+    _need_b=$(xargs -r du -cb < "$order" 2>/dev/null | tail -1 | awk '{print $1}')
+    [ -n "$_need_b" ] || _need_b=0
+    # +20% because many small blobs cost more blocks than their tar bytes suggest, and
+    # +512 MiB so a successful install is not left sitting at 100% full.
+    _need_mb=$(( _need_b / 1048576 * 120 / 100 + 512 ))
+    _avail_mb=$(df -Pk "$mount_root" 2>/dev/null | awk 'NR==2{print int($4/1024)}')
+    [ -n "$_avail_mb" ] || _avail_mb=0
+    say "  capacity: ~${_need_mb} MiB needed, ${_avail_mb} MiB available on the new root"
+    if [ "$_avail_mb" -gt 0 ] && [ "$_avail_mb" -lt "$_need_mb" ]; then
+        die "not enough space on the new root: ~${_need_mb} MiB needed, ${_avail_mb} MiB free.
+         Give the target a larger disk -- 6 GB or more -- and retry. Nothing has been
+         written; the target is untouched."
+    fi
     _n=0
     while read -r pkg; do
         [ -f "$pkg" ] || continue
@@ -473,8 +500,17 @@ fi
 # The real test: does the loader's literal search path actually reach the blobs? Follow the
 # path rather than trusting that every command above returned zero.
 if [ -e "$mount_root/lib/firmware/regulatory.db" ]; then
-  fwcount=$(find "$mount_root/lib/firmware" -type f 2>/dev/null | wc -l)
+  # -L, and this was a real reporting bug rather than a cosmetic one. find does NOT follow a
+  # symlink passed as its starting point, so "find $mount_root/lib/firmware -type f" walked
+  # the LINK rather than the directory it points at and printed 0 for a fully populated
+  # payload. That number was reported as "0 firmware files reachable" and read as the payload
+  # being missing, which sent the investigation after disk capacity -- a conclusion that was
+  # also wrong, since the "4.85 GB/4.52 GiB" in the log is the kernel describing the SIZE of
+  # the source disk, not filesystem usage at all.
+  fwcount=$(find -L "$mount_root/lib/firmware" -type f 2>/dev/null | wc -l)
   say "  /lib/firmware resolves, $fwcount firmware files reachable via the loader search path"
+  say "  ground truth: $(ls -ld "$mount_root/lib" 2>/dev/null | awk '{print $1, $NF}'), $(ls -ld "$mount_root/lib/firmware" 2>/dev/null | awk '{print $1, $NF}')"
+  say "  /usr/lib/firmware: $(ls -1 "$mount_root/usr/lib/firmware" 2>/dev/null | wc -l) entries; regulatory.db $( [ -f "$mount_root/usr/lib/firmware/regulatory.db" ] && echo present || echo ABSENT)"
 else
   warn "FIRMWARE PATH BROKEN: /lib/firmware/regulatory.db does not resolve on the installed root"
   warn "FIRMWARE PATH BROKEN: no radio can load firmware; lib=$( [ -L "$mount_root/lib" ] && echo symlink || ([ -d "$mount_root/lib" ] && echo realdir || echo missing) )"

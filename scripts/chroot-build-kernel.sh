@@ -338,6 +338,35 @@ chmod +x /build/initramfs/init
 cd /build/initramfs
 # cpio spec: device nodes (console) via gen_init_cpio — no privileges needed,
 # which busybox cpio cannot do. Ship the busybox binary + every applet symlink.
+# regulatory.db goes in the INITRAMFS, not only in the root filesystem, and the reason is
+# purely one of timing. The regulatory core of cfg80211 requests it when the subsystem
+# initialises, which on a CLAY boot happens at ~1.98 s -- long before clay-init mounts the
+# real root and switch_root happens. At that instant the only filesystem in existence is this
+# initramfs. So a regulatory.db that is present and correct on the installed root is still not
+# found, and the boot log says exactly that:
+#
+#     platform regulatory.0: Direct firmware load for regulatory.db failed with error -2
+#     cfg80211: failed to load regulatory.db
+#
+# error -2 is ENOENT. Nothing is wrong with the file, the package or the path; the file is
+# simply not reachable yet. cfg80211 then falls back to its built-in regulatory domain, which
+# is not cosmetic -- it changes which channels a radio is permitted to use.
+#
+# It is 6 KB, so carrying it here costs nothing.
+regdb_ver=2026.09.03
+rm -rf /build/regdb && mkdir -p /build/regdb /build/initramfs/lib/firmware
+tar -xJf "/sources/wireless-regdb-${regdb_ver}.tar.xz" -C /build/regdb 2>/dev/null \
+  || { echo "FAIL: cannot unpack wireless-regdb-${regdb_ver}.tar.xz from /sources" >&2; exit 1; }
+_rdb=$(find /build/regdb -name regulatory.db | head -1)
+[ -n "$_rdb" ] || { echo "FAIL: no regulatory.db in wireless-regdb-${regdb_ver}" >&2; exit 1; }
+cp -f "$_rdb" /build/initramfs/lib/firmware/regulatory.db
+_rbin=$(find /build/regdb -name regulatory.bin | head -1)
+[ -n "$_rbin" ] && cp -f "$_rbin" /build/initramfs/lib/firmware/regulatory.bin
+# NOTE: this whole block lives inside a single-quoted driver string. An apostrophe anywhere
+# in a comment here terminates that string and the script stops parsing at once, with an
+# "unexpected EOF" that points nowhere near the comment that caused it.
+echo "   initramfs: regulatory.db $(stat -c %s /build/initramfs/lib/firmware/regulatory.db) bytes (needed before the rootfs exists)"
+
 { echo "dir /dev 0755 0 0"; echo "nod /dev/console 0600 0 0 c 5 1";
 # /media is the ISO root mount point. The init also does mkdir -p on it, so this is
 # belt-and-braces for the case where the init is later edited and the mkdir removed.
@@ -346,6 +375,9 @@ cd /build/initramfs
 # inside a # comment are STILL command-substituted, and quoting the word in a comment
 # as an illustration has the side effect of running it.
 for d in bin proc sys tmp root etc newroot media; do echo "dir /$d 0755 0 0"; done
+  echo "dir /lib 0755 0 0"; echo "dir /lib/firmware 0755 0 0"
+  echo "file /lib/firmware/regulatory.db /build/initramfs/lib/firmware/regulatory.db 0644 0 0"
+  [ -f /build/initramfs/lib/firmware/regulatory.bin ] && echo "file /lib/firmware/regulatory.bin /build/initramfs/lib/firmware/regulatory.bin 0644 0 0"
   echo "file /init /build/initramfs/init 0755 0 0"
   echo "file /bin/busybox /build/initramfs/bin/busybox 0755 0 0"; } > /tmp/cpio.list
 (cd bin && ls | grep -v "^busybox$" | while read -r b; do
