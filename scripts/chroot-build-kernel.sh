@@ -153,7 +153,30 @@ make defconfig > configure.log 2>&1
     --enable DRM_BOCHS \
     --enable DRM_VIRTIO_GPU \
     --enable DRM_VIRTIO_GPU_KMS \
-    --enable VGA_CONSOLE
+    --enable VGA_CONSOLE \
+    --enable FIRMWARE_CLASS \
+    --enable IWLWIFI \
+    --enable IWL_MVM \
+    --enable MT7921E \
+    --enable MT76_CORE \
+    --enable MT7921_COMMON \
+    --enable ATH10K \
+    --enable ATH10K_PCI \
+    --enable RTW88 \
+    --enable RTW88_PCI \
+    --enable RTW88_CORE \
+    --enable CFG80211 \
+    --enable MAC80211 \
+    --enable RFKILL
+# NOT here yet, and both were verified absent in the built tree rather than assumed:
+#   CONFIG_BTUSB and the bluetooth/ tree    0 objects compiled -- BTUSB did not survive
+#                                            olddefconfig, so no Bluetooth radio will work
+#   CONFIG_RTW88      is y but 0 objects    the rtw88 symbol is a parent; the per-chip
+#                                           drivers (RTW88_8821AU, RTW88_8822BE, ...) are
+#                                           what actually build, and their names were not
+#                                           enumerated. So Realtek is absent.
+# Three families DID build and are in the kernel: iwlwifi (Intel), mt76/mt7921e (MediaTek),
+# ath10k (Qualcomm).
 # recompute dependencies after the tweaks (defconfig->olddefconfig keeps our
 # choices, resolves the rest)
 make olddefconfig >> configure.log 2>&1

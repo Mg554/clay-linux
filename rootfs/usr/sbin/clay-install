@@ -390,7 +390,8 @@ fi
 # investigation spent on udev and on console= arguments when neither was the cause.
 say "==> creating the filesystem skeleton"
 for d in /dev /dev/pts /dev/shm /tmp /run /run/udev /run/lock /proc /sys /mnt /media \
-         /var/tmp /var/lib /var/log /var/cache /var/empty /boot /boot/efi /root; do
+         /var/tmp /var/lib /var/log /var/cache /var/empty /boot /boot/efi /root \
+         /lib/firmware; do
     mkdir -p "$mount_root$d" 2>/dev/null || warn "could not create $d"
 done
 chmod 1777 "$mount_root/tmp" 2>/dev/null || warn "could not set 1777 on /tmp"
@@ -421,7 +422,13 @@ if [ ! -L "$mount_root/var/run" ]; then
     rm -rf "$mount_root/var/run"
     ln -s /run "$mount_root/var/run" || warn "could not create the /var/run symlink"
 fi
-say "  skeleton created (/dev /tmp /run /proc /sys and the rest)"
+# /lib/firmware is the seventh instance of this gap and it is the one that makes firmware
+# loadable at all. It is empty on the installed root until a firmware package installs into
+# it, and without the directory the modprobe/firmware loader has nowhere to look, so every
+# radio reports "firmware not found" no matter which driver is present. Created here rather
+# than left to a package, because an empty directory that a package will fill later is
+# exactly the kind of thing whose absence is silent.
+say "  skeleton created (/dev /tmp /run /proc /sys /lib/firmware and the rest)"
 
 # The /etc overlay, copied from the running system.
 #
