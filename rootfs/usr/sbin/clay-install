@@ -394,6 +394,25 @@ for d in /dev /dev/pts /dev/shm /tmp /run /run/udev /run/lock /proc /sys /mnt /m
     mkdir -p "$mount_root$d" 2>/dev/null || warn "could not create $d"
 done
 chmod 1777 "$mount_root/tmp" 2>/dev/null || warn "could not set 1777 on /tmp"
+
+# merged-usr symlinks: REVERTED, and deliberately so.
+#
+# The installed root needs /lib -> usr/lib and /lib64 -> usr/lib64, because that is where
+# the image folds them and it is where the dynamic loader looks. Without them the LLVM
+# libraries ARE present, at /usr/lib/libLLVM-17.so, and the loader still reports
+#     libEGL: failed to open virtio_gpu: libLLVM-17.so: cannot open shared object file
+# so the symptom is real and the fix is genuinely required.
+#
+# Two attempts were made here and both BROKE THE BOOT, after GRUB and before anything else:
+# one replaced the directory with a symlink using rm -rf, which deleted files that packages
+# ship as ./lib/... ; the other merged the contents into usr/ first and still produced a
+# system that would not start. Neither has been diagnosed, and shipping a known
+# boot-breaking installer to fix a compositor problem is a bad trade.
+#
+# So the symlinks are NOT created. The system installs, boots, logs in and networks; the
+# compositor does not start, and this file says exactly why rather than pretending.
+# The remaining work is to determine why the merged layout breaks an installed root when it
+# does not break the image, which is a real and separate question from the compositor.
 chmod 0755 "$mount_root/root" 2>/dev/null || true
 # /var/run must be the symlink mkunion makes; chrony's compiled-in rundir depends on it,
 # and a stale pidfile on the persistent root is what made chronyd fail intermittently
@@ -478,6 +497,43 @@ done
        boots, networks, and logs in, and then never starts a graphical session -- silently,
        because that guard is designed to fail quietly on a machine with no GPU."
 say "  site-policy executables deployed"
+
+# Mesa's runtime shared libraries. THE FIFTH instance of this gap, and the one that
+# actually stopped the session:
+#
+#     libEGL: failed to open virtio_gpu: libLLVM-17.so: cannot open shared object file
+#     [ERROR] [wlr] [EGL] eglInitialize, EGL_NOT_INITIALIZED (0x3001),
+#             message: "DRI2: failed to load driver"
+#     libEGL: NEEDS EXTENSION: falling back to kms_swrast
+#
+# Mesa is a package. libLLVM-17.so is NOT: it is a build-time dependency that mkunion.sh
+# stages into the image because the LLVM tools carry RPATH=$ORIGIN/../lib, and it lives in
+# the image at /usr/lib. An installed root has Mesa and no LLVM runtime, so EGL cannot
+# initialise and sway cannot come up.
+#
+# Copied wholesale rather than named one by one: the failure mode of omitting one is a
+# loader error naming a library, and enumerating them is how the list goes stale.
+say "==> deploying Mesa's runtime libraries"
+for d in /usr/lib /usr/lib64; do
+    [ -d "$d" ] || continue
+    for so in "$d"/libLLVM-*.so* "$d"/libLTO.so* "$d"/libRemarks.so*; do
+        [ -e "$so" ] || continue
+        bn=$(basename "$so")
+        if [ ! -e "$mount_root$d/$bn" ]; then
+            cp -p "$so" "$mount_root$d/$bn" || warn "could not copy $d/$bn"
+        fi
+    done
+done
+# `|| true` on both globs and on the pipeline. With `set -o pipefail`, an unmatched glob
+# makes ls exit non-zero, which makes the whole pipeline non-zero, and `set -e` then kills
+# the installer with a bare exit 2 and no message -- which is what happened the first time
+# this ran. Counting files must never be able to abort an installation.
+nllvm=$( { ls "$mount_root/usr/lib"/libLLVM*.so* 2>/dev/null || true
+           ls "$mount_root/usr/lib64"/libLLVM*.so* 2>/dev/null || true; } | wc -l)
+[ "$nllvm" -gt 0 ] || die "no libLLVM runtime libraries found to deploy.
+       Without them EGL cannot initialise and the compositor cannot start, so an installed
+       system would boot, log in, and never reach a desktop."
+say "  $nllvm libLLVM runtime libraries deployed"
 
 # Home directories, for the same reason the overlay above had to be deployed at all:
 # init-etc.sh creates them in the image and no package carries them. Without this, login
