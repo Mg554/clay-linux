@@ -801,6 +801,36 @@ cache is a whole-image index, not an artifact any one package owns.
 
 | wireless-regdb | 2026.09.03 | wireless-regdb-2026.09.03.tar.xz | b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf58d | https://mirrors.edge.kernel.org/pub/software/network/wireless-regdb/wireless-regdb-2026.09.03.tar.xz |
 
+| iwd | 3.12 | iwd-3.12.tar.xz | 508dd5fe636428dd1c181d8014604941e135a7e84f68e17f0efe10126d1aa05b | derived:iwd@d003d0e593323b3de427f01284ede81ba61e9dcc |
+
+| libtool | 2.5.4 | libtool-2.5.4.tar.xz | f81f5860666b0bc7d84baddefa60d1cb9fa6fceb2398cc3baca6afaa60266675 | https://ftp.gnu.org/gnu/libtool/libtool-2.5.4.tar.xz |
+
+`libtool` is a BUILD TOOL, not a runtime package, and it is here for one reason: iwd is an
+automake project that uses `LT_PREREQ`, so its build needs libtool m4 macros. The chroot had
+autoconf, automake, aclocal and autoreconf but no `libtoolize`, and the failure is not obvious:
+
+    Makefile.am:20: error: Libtool library used but 'LIBTOOL' is undefined
+    autoreconf: error: automake failed with exit status: 1
+
+which surfaces as a configure script that dies on `syntax error near unexpected token '2.2'` at
+`LT_PREREQ(2.2)` -- an error that points at the generated script rather than at the missing
+tool. It is added to the temp-tool set for the same reason `m4` is there: it is needed to
+BUILD something, ships no runtime code into CLAY, and no `.clay` package is produced for it.
+
+`iwd` is a second `derived:` source, for the same reason as the firmware subset: iwd publishes
+git tags but no release tarballs, and the snapshot endpoint on git.kernel.org refuses
+automated fetches. The tarball here is generated from tag `3.12`, commit
+`d003d0e593323b3de427f01284ede81ba61e9dcc`, which is a first-party kernel.org tag and the real
+trust anchor. `scripts/fetch-iwd.sh` regenerates it with `--sort/--mtime/--owner` so the sha256
+in this row reproduces on any machine.
+
+Worth recording because it inverted the usual assumption: iwd 3.12 needs **no external
+networking libraries at all**. The tree has no libnl reference anywhere except one doc file --
+it uses `libnl3`'s job via its own bundled `ell` (built in-tree as
+`ell/libell-internal.la`) and a vendored `linux/nl80211.h`. It also speaks the D-Bus wire
+protocol itself rather than linking libdbus, so `clay-busd` satisfies it. The only real
+dependencies are OpenSSL and libcap, both already in the package set.
+
 `wireless-regdb` is not optional and its absence was found by CLAY's own boot log rather
 than by inspection. `cfg80211` requests `regulatory.db` at startup, and on a CLAY boot it
 failed:

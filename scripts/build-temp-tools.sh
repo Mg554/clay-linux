@@ -49,6 +49,13 @@ PKGS=(
   "sed|4.9|sed-4.9.tar.xz|"
   "tar|1.35|tar-1.35.tar.xz|"
   "xz|5.6.4|xz-5.6.4.tar.xz|--disable-static"
+  # libtool is here for iwd, an automake project using LT_PREREQ. Without libtoolize the
+  # chroot has autoconf, automake and autoreconf but no libtool macros, and the failure is
+  # thoroughly misleading: autoreconf reports "Libtool library used but LIBTOOL is
+  # undefined", and the configure script shipped in the tarball then dies on a syntax error
+  # at the expanded LT_PREREQ macro -- pointing at the generated script rather than at the
+  # missing tool. No runtime code ships from this.
+  "libtool|2.5.4|libtool-2.5.4.tar.xz|"
 )
 
 # Run a sysroot binary on the host through CLAY's own loader.
@@ -61,6 +68,8 @@ run_clay() { "$prefix/lib/ld-linux-x86-64.so.2" \
 verify() {  # $1=pkg $2=ver
   local pkg="$1" ver="$2" out rc=0
   case "$pkg" in
+    libtool)   out=$(run_clay "$prefix/usr/bin/libtoolize" --version 2>&1)
+               [[ "$out" == *2.5.4* ]] || rc=1 ;;
     m4)        out=$(run_clay "$prefix/usr/bin/m4" --version 2>&1);              [[ "$out" == *"GNU M4) 1.4.19"* ]] || rc=1;;
     ncurses)   cat > "$build_dir/ncurses-smoke.c" <<'EOF'
 #include <ncurses.h>
