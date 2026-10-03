@@ -113,12 +113,30 @@ make defconfig > configure.log 2>&1
 # FB_CONSOLE and KMS_FBDEV_EMULATION deliberately do not appear in .config as symbols of
 # their own: they are promptless parents SELECTed by the symbols above. Passing --enable
 # for them appears to do nothing, and then works anyway.
+    # AF_ALG is NOT a settable symbol in 6.12: grep crypto/Kconfig finds no `config AF_ALG`
+    # at all, because CRYPTO_USER_API selects it. --enable AF_ALG is silently a no-op here,
+    # which is the fifth time in this phase that enabling a non-existent symbol produced a
+    # clean build and an absent feature. The AF_ALG code is present and verifiable instead:
+    # af_alg_accept, af_alg_alloc_areq and friends appear in System.map.
+    #
+    # The AF_ALG TYPES are separately named, and guessing them wrong fails the same way:
+    # CONFIG_CRYPTO_USER_API_CIPHER does not exist either. It is
+    # CONFIG_CRYPTO_USER_API_SKCIPHER. A first pass enabled _CIPHER and got hash support
+    # working (iwd stopped reporting "No HMAC(SHA1) support found") while every cipher stayed
+    # broken -- "AES support not found", "No CBC(AES) support found, WPS will not be
+    # available" -- because only the hash type had been enabled.
+# KEY_DH_OPERATIONS is declared in security/keys/Kconfig, not crypto/Kconfig, which is why
+# searching the crypto tree for it finds nothing. iwd names it by name when Diffie-Hellman
+# support is missing, and fails closed without it.
 ./scripts/config \
     --enable MODULES \
     --enable MODULE_UNLOAD \
-    --enable AF_ALG \
     --enable CRYPTO_USER_API \
     --enable CRYPTO_USER_API_HASH \
+    --enable KEY_DH_OPERATIONS \
+    --enable CRYPTO_USER_API_SKCIPHER \
+    --enable CRYPTO_USER_API_AEAD \
+    --enable CRYPTO_USER_API_RNG \
     --enable CRYPTO_USER_API_HMAC \
     --enable CRYPTO_SHA1 \
     --enable CRYPTO_MD5 \
