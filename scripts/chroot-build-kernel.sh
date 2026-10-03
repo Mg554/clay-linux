@@ -380,48 +380,32 @@ chmod +x /build/initramfs/init
 cd /build/initramfs
 # cpio spec: device nodes (console) via gen_init_cpio — no privileges needed,
 # which busybox cpio cannot do. Ship the busybox binary + every applet symlink.
-# FIRMWARE IN THE INITRAMFS, and the reason is purely one of timing.
+# EARLY-BOOT ASSETS IN THE INITRAMFS. This used to be a 43 MB firmware subset and is now 6 KB,
+# and the reason it can shrink is the whole point of moving the wireless drivers to modules.
 #
-# Every wireless driver here is BUILT IN, because CONFIG_MODULES is off. Built-in drivers
-# probe during kernel initialisation, which is BEFORE clay-init mounts the real root and
-# switch_root happens. At that instant the only filesystem in existence is this initramfs.
-# So firmware that is present and correct on the installed root is not merely late, it is
-# invisible, and the kernel reports:
+# The original argument was timing. Every wireless driver was BUILT IN, and a built-in driver
+# probes during kernel initialisation -- before clay-init mounts the root and switch_root
+# happens -- so firmware that lived only on the rootfs was invisible and the kernel reported:
 #
 #     platform regulatory.0: Direct firmware load for regulatory.db failed with error -2
-#     cfg80211: failed to load regulatory.db
 #
-# error -2 is ENOENT. Nothing is wrong with the file, the package or the path. That is what
-# moving regulatory.db into the cpio fixed, and the same argument applies to every driver blob:
-# a built-in driver asking for iwlwifi-8265-36.ucode at t=1.9s cannot see a file that only
-# appears on the rootfs at t=6s.
+# error -2 is ENOENT: the file was present, correct, and unreachable. Paying against that meant
+# copying driver blobs into the cpio, and the budget was real -- 185 MB of irreducible blob
+# data across six families could not all fit, so mediatek and ath11k were left out and their
+# radios could not work. Building the drivers as modules removed the constraint instead of
+# trading against it, so the blobs are no longer needed here.
 #
-# THE BUDGET IS A REAL CONSTRAINT, so it is stated rather than discovered. The full curated
-# payload is 214 MB, of which 185 MB is irreducible blob data across six families. An initramfs
-# decompresses into RAM and is never freed, so carrying all of it would cost a laptop a tenth
-# of its memory before login. What is staged here is 41.5 MB in 78 files:
-#
-#     iwlwifi    12.3 MB  26 files   newest API revision per chip family, already curated
-#     ath10k     12.1 MB  30 files   board*.bin and firmware*.bin only, no licence notices
-#     rtw89      16.3 MB   8 files   base *_fw.bin, not the -1/-2 revision variants
-#     rtw88       0.8 MB  12 files   whole family, it is small
-#     regdb       0.0 MB   2 files   regulatory.db and regulatory.bin
-#
-# EXCLUDED, rootfs only, so a radio needing these will still fail to load firmware:
-#     mediatek   70.4 MB 120 files
-#     ath11k     70.2 MB  85 files
-# Neither can be made to fit by trimming: each family alone is larger than the entire budget
-# above. The honest alternatives are to accept it, to raise the budget knowingly, or to build
-# the wireless drivers as modules so they bind after switch_root -- which is what every
-# mainstream distribution does, and the only one of the three that removes the constraint
-# rather than trading against it.
+# WHAT STILL BELONGS HERE, and it is not nothing: CFG80211 remains BUILT IN, and its regulatory
+# core requests regulatory.db when the wireless subsystem initialises -- at roughly 1.98 s,
+# still before the root exists. So regulatory.db and regulatory.bin stay. They are 6 KB.
+# Dropping them was not an option; dropping only the driver blobs is the whole win.
 #
 # NO APOSTROPHES in this block: it lives inside a single-quoted driver string, and one
 # terminates that string and stops the script parsing with an error pointing nowhere useful.
 
 fw_init=/build/initramfs/lib/firmware
-rm -rf "$fw_init" /build/regdb /build/fwinit
-mkdir -p "$fw_init" /build/regdb /build/fwinit
+rm -rf "$fw_init" /build/regdb
+mkdir -p "$fw_init" /build/regdb
 
 regdb_ver=2026.09.03
 tar -xJf "/sources/wireless-regdb-${regdb_ver}.tar.xz" -C /build/regdb 2>/dev/null \
@@ -432,41 +416,17 @@ cp -f "$_rdb" "$fw_init/regulatory.db"
 _rbin=$(find /build/regdb -name regulatory.bin | head -1)
 [ -n "$_rbin" ] && cp -f "$_rbin" "$fw_init/regulatory.bin"
 
-fw_ver=20260916
-fw_tar=linux-firmware-${fw_ver}-subset.tar.xz
-tar -xf "/sources/$fw_tar" -C /build/fwinit 2>/dev/null \
-  || { echo "FAIL: cannot unpack $fw_tar from /sources" >&2; exit 1; }
-_fwsrc=/build/fwinit/usr/lib/firmware
-[ -d "$_fwsrc" ] || { echo "FAIL: no usr/lib/firmware in $fw_tar" >&2; exit 1; }
-
-# iwlwifi: every curated blob, already reduced to the newest revision per chip family.
-for _f in "$_fwsrc"/iwlwifi-*; do
-    [ -f "$_f" ] && cp -p "$_f" "$fw_init/"
-done
-# rtw88: the whole family, it is under a megabyte.
-cp -a "$_fwsrc/rtw88" "$fw_init/rtw88"
-# rtw89: base blobs only. The -1/-2/-3 suffixed files are alternative revisions of the same
-# blob, and carrying all of them doubled the cost of this family for no extra coverage.
-mkdir -p "$fw_init/rtw89"
-for _f in "$_fwsrc"/rtw89/*_fw.bin; do cp -p "$_f" "$fw_init/rtw89/"; done
-# ath10k: board*.bin and firmware*.bin only. The tree also carries licence notices and
-# documentation that a driver never opens.
-mkdir -p "$fw_init/ath10k"
-( cd "$_fwsrc/ath10k" && find . -type f \( -name 'board*.bin' -o -name 'firmware*.bin' \) \
-    | while read -r _f; do
-          mkdir -p "$fw_init/ath10k/$(dirname "$_f")"
-          cp -p "$_f" "$fw_init/ath10k/$_f"
-      done )
-
-# The gate is a COUNT, because .config-style metadata has lied repeatedly in this project and
-# because a silently empty firmware directory inside an initramfs is indistinguishable from a
-# driver that is missing.
+# The gate is a COUNT and a NAME, because an empty firmware directory inside an initramfs is
+# indistinguishable from a driver that is missing, and a missing regulatory.db reintroduces the
+# exact failure this block exists to prevent.
 _init_n=$(find "$fw_init" -type f | wc -l)
-_init_mb=$(du -sm "$fw_init" | cut -f1)
-echo "   initramfs firmware: $_init_n files, $_init_mb MB (built-in drivers probe before the rootfs exists)"
-for _need in iwlwifi-8265-36.ucode regulatory.db rtw88/rtw8822c_fw.bin rtw89/rtw8852b_fw.bin ath10k/QCA9377/hw1.0/board-2.bin; do
-    [ -f "$fw_init/$_need" ] || { echo "FAIL: initramfs is missing $_need" >&2; exit 1; }
-done
+_init_mb=$(du -sk "$fw_init" | cut -f1 || echo 0)
+echo "   initramfs early assets: $_init_n files, $_init_kb KB"
+[ -f "$fw_init/regulatory.db" ] || { echo "FAIL: regulatory.db missing from the initramfs" >&2; exit 1; }
+# Guard against the 43 MB subset creeping back: the wireless drivers are modules now, so
+# anything beyond the regulatory database in here is a regression, not a feature.
+_init_big=$(find "$fw_init" -type f -size +256k | wc -l)
+[ "$_init_big" -eq 0 ] || { echo "FAIL: $_init_big file(s) over 256 KB in the initramfs; driver firmware" >&2; echo "      belongs on the rootfs now that the drivers are modules" >&2; exit 1; }
 
 { echo "dir /dev 0755 0 0"; echo "nod /dev/console 0600 0 0 c 5 1";
 # /media is the ISO root mount point. The init also does mkdir -p on it, so this is
