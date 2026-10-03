@@ -83,6 +83,27 @@ export XDG_RUNTIME_DIR="$runtime"
 export XDG_RUNTIME_DIR
 export CLAY_SESSION_USER="$SESSION_USER"
 
+# Which DRI driver Mesa loads, and why it has to be said.
+#
+# A CLAY guest can present MORE THAN ONE DRM CARD. Under QEMU that is virtio_gpu (which Mesa
+# drives with virtio_gpu_dri.so) alongside bochs-drm from the emulated VGA device, and Mesa has
+# no bochs DRI driver at all -- /usr/lib64/dri contains exactly kms_swrast_dri.so,
+# swrast_dri.so and virtio_gpu_dri.so. Mesa enumerates both cards, picks the bochs one, cannot
+# open a driver for it, and falls back to software:
+#
+#     MESA-LOADER: failed to open bochs-drm: /usr/lib64/dri/bochs-drm_dri.so: cannot open ...
+#     libEGL warning: NEEDS EXTENSION: falling back to kms_swrast
+#     [wlr] [backend/drm/renderer.c:104] Failed to import source buffer into multi-GPU renderer
+#     [sway] Backend commit failed
+#
+# and the session never reports ready. The override is set only when a card Mesa cannot drive is
+# actually present, so on real single-GPU hardware nothing changes and the variable is unset.
+if [ -e /sys/class/drm/card0/device/driver ]; then
+    if [ ! -e /usr/lib64/dri/bochs-drm_dri.so ] && [ -e /dev/dri/renderD128 ]; then
+        export MESA_LOADER_DRIVER_OVERRIDE=virtio_gpu
+    fi
+fi
+
 # The session log. Created HERE, as root, and chowned to the session user, because
 # clay-session-user cannot create a file in /var/log and needs somewhere to
 # record what the session did.

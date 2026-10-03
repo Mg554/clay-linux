@@ -499,6 +499,49 @@ fi
 
 # The real test: does the loader's literal search path actually reach the blobs? Follow the
 # path rather than trusting that every command above returned zero.
+# /lib/modules is the identical problem to /lib/firmware just below, reached for the same
+# reason and resolved with the same three-way branch: the module tree is owned at
+# /usr/lib/modules because no package may own a ./lib/... path on an image whose /lib is a
+# symlink, and on an installed root /lib is a REAL directory that needs a link of its own.
+#
+# This one matters more than firmware did. A missing modules.dep does not merely slow a driver
+# down, it makes modprobe fail outright, and every wireless driver is a module as of Phase A2.
+if [ -L "$mount_root/lib" ]; then
+  :
+elif [ -d "$mount_root/lib" ]; then
+  if [ -L "$mount_root/lib/modules" ]; then
+    :
+  elif [ -e "$mount_root/lib/modules" ]; then
+    rmdir "$mount_root/lib/modules" 2>/dev/null \
+      && ln -s /usr/lib/modules "$mount_root/lib/modules" \
+      || warn "/lib/modules exists and is not empty; left alone"
+  else
+    ln -s /usr/lib/modules "$mount_root/lib/modules" 2>/dev/null || warn "could not symlink /lib/modules"
+  fi
+else
+  mkdir -p "$mount_root/lib" 2>/dev/null || warn "could not create /lib"
+  ln -s /usr/lib/modules "$mount_root/lib/modules" 2>/dev/null || warn "could not symlink /lib/modules"
+fi
+
+# `|| true` is load-bearing, not decoration. This script runs under `set -eu` with
+# `set -o pipefail`, so `ls` on a directory that does not exist returns 2, the pipeline returns
+# 2, and the assignment kills the installer -- which is exactly what happened: the first
+# installed-root run with modules exited 2 with no message at all, because the module tree was
+# absent (no package carried it) and the only symptom was a non-zero status from a pipeline
+# buried inside a command substitution.
+_kver=$(ls -1 "$mount_root/usr/lib/modules" 2>/dev/null | head -1 || true)
+if [ -n "$_kver" ] && [ -d "$mount_root/lib/modules/$_kver" ]; then
+    _nko=$(find "$mount_root/lib/modules/$_kver" -name \*.ko\* 2>/dev/null | wc -l || true)
+    _ndep=$(wc -l < "$mount_root/lib/modules/$_kver/modules.dep" 2>/dev/null || echo 0)
+    say "  /lib/modules/$_kver resolves, $_nko modules, modules.dep has $_ndep entries"
+    [ "$_nko" -gt 0 ] || warn "MODULE TREE EMPTY: no .ko files under /lib/modules/$_kver"
+    [ -s "$mount_root/lib/modules/$_kver/modules.dep" ] \
+        || warn "NO modules.dep: modprobe will not be able to resolve dependencies"
+else
+    warn "MODULES MISSING: no module tree on the installed root. Every wireless driver is a"
+    warn "MODULES MISSING: module now, so no radio can load. Expected /usr/lib/modules/<kver>."
+fi
+
 if [ -e "$mount_root/lib/firmware/regulatory.db" ]; then
   # -L, and this was a real reporting bug rather than a cosmetic one. find does NOT follow a
   # symlink passed as its starting point, so "find $mount_root/lib/firmware -type f" walked

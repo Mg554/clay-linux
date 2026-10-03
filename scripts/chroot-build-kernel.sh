@@ -114,7 +114,8 @@ make defconfig > configure.log 2>&1
 # their own: they are promptless parents SELECTed by the symbols above. Passing --enable
 # for them appears to do nothing, and then works anyway.
 ./scripts/config \
-    --disable MODULES \
+    --enable MODULES \
+    --enable MODULE_UNLOAD \
     --disable DEBUG_INFO_BTF \
     --disable DEBUG_INFO_NONE \
     --enable EXPERT \
@@ -155,44 +156,44 @@ make defconfig > configure.log 2>&1
     --enable DRM_VIRTIO_GPU_KMS \
     --enable VGA_CONSOLE \
     --enable FIRMWARE_CLASS \
-    --enable IWLWIFI \
-    --enable IWL_MVM \
-    --enable MT7921E \
-    --enable MT76_CORE \
-    --enable MT7921_COMMON \
-    --enable ATH10K \
-    --enable ATH10K_PCI \
-    --enable RTW88 \
-    --enable RTW88_PCI \
-    --enable RTW88_CORE \
+    --module IWLWIFI \
+    --module IWL_MVM \
+    --module MT7921E \
+    --module MT76_CORE \
+    --module MT7921_COMMON \
+    --module ATH10K \
+    --module ATH10K_PCI \
+    --module RTW88 \
+    --module RTW88_PCI \
+    --module RTW88_CORE \
     --enable CFG80211 \
     --enable MAC80211 \
     --enable RFKILL \
-    --enable ATH11K \
-    --enable ATH11K_PCI \
-    --enable ATH12K \
-    --enable RTW89 \
-    --enable RTW89_CORE \
-    --enable RTW89_PCI \
-    --enable RTW89_8852B \
-    --enable RTW89_8852BE \
-    --enable RTW89_8852BT \
-    --enable RTW89_8852BTE \
-    --enable RTW89_8852C \
-    --enable RTW89_8852CE \
-    --enable RTW89_8922A \
-    --enable RTW89_8922AE \
-    --enable RTW88_8821CE \
-    --enable RTW88_8822BE \
-    --enable RTW88_8822CE \
-    --enable RTW88_8723DE \
-    --enable RTW88_8821AU \
-    --enable RTW88_8822BU \
-    --enable BT \
-    --enable BT_HCIBTUSB \
-    --enable BT_RFCOMM \
-    --enable BT_RFCOMM_TTY \
-    --enable BT_BNEP \
+    --module ATH11K \
+    --module ATH11K_PCI \
+    --module ATH12K \
+    --module RTW89 \
+    --module RTW89_CORE \
+    --module RTW89_PCI \
+    --module RTW89_8852B \
+    --module RTW89_8852BE \
+    --module RTW89_8852BT \
+    --module RTW89_8852BTE \
+    --module RTW89_8852C \
+    --module RTW89_8852CE \
+    --module RTW89_8922A \
+    --module RTW89_8922AE \
+    --module RTW88_8821CE \
+    --module RTW88_8822BE \
+    --module RTW88_8822CE \
+    --module RTW88_8723DE \
+    --module RTW88_8821AU \
+    --module RTW88_8822BU \
+    --module BT \
+    --module BT_HCIBTUSB \
+    --module BT_RFCOMM \
+    --module BT_RFCOMM_TTY \
+    --module BT_BNEP \
     --enable BT_HIDP
 # Realtek and Bluetooth, added after the first attempt built neither.
 #
@@ -228,6 +229,47 @@ make -j "$jobs" > make.log 2>&1
 # headers_install is NOT needed for booting; the bzImage is the deliverable
 cp -f arch/x86/boot/bzImage /build/bzImage
 echo "kernel: $(file /build/bzImage)"
+
+# Loadable modules. CONFIG_MODULES was off until Phase A2, when the wireless drivers had to
+# be built in to keep them in the kernel -- which made every one of them probe during kernel
+# init, BEFORE the root filesystem exists, and therefore unable to reach firmware that only
+# lives on the rootfs. The workaround was to copy 43 MB of blobs into the initramfs.
+#
+# Building them as modules removes the constraint instead of paying against it: a module is
+# loaded after switch_root, when /lib/modules is on a real mounted filesystem, so every
+# family can use the full rootfs payload and the initramfs goes back to being an initramfs.
+# kver is derived from the Makefile rather than hardcoded, because a hardcoded version
+# directory that does not match uname -r produces modules the kernel silently refuses.
+# No single quotes in this block: it lives inside a single-quoted driver string, and one
+# quote silently terminates that string. The first version used sed with a quoted script and
+# the build died at this line with "=: command not found", pointing at the assignment rather
+# than at the quoting. grep/cut with double quotes does the same job.
+_kv=$(grep -m1 "^VERSION = " Makefile | cut -d" " -f3)
+_kp=$(grep -m1 "^PATCHLEVEL = " Makefile | cut -d" " -f3)
+_ks=$(grep -m1 "^SUBLEVEL = " Makefile | cut -d" " -f3)
+kver="$_kv.$_kp.$_ks"
+echo "   kernel release from Makefile: $kver"
+case "$kver" in
+  [0-9]*.[0-9]*.[0-9]*) ;;
+  *) echo "FAIL: could not derive the kernel release, got [$kver]" >&2; exit 1 ;;
+esac
+echo "== kernel modules (kver $kver) =="
+rm -rf /build/modroot
+make -j "$jobs" modules > make-modules.log 2>&1 || { echo "FAIL: make modules" >&2; tail -20 make-modules.log >&2; exit 1; }
+make modules_install INSTALL_MOD_PATH=/build/modroot > modules-install.log 2>&1 \
+  || { echo "FAIL: make modules_install" >&2; tail -20 modules-install.log >&2; exit 1; }
+_nmod=$(find /build/modroot/lib/modules -name \*.ko\* | wc -l)
+echo "   $_nmod module objects installed under /build/modroot/lib/modules/$kver"
+[ "$_nmod" -gt 0 ] || { echo "FAIL: modules_install produced no .ko files" >&2; exit 1; }
+# modules.dep is NOT generated here, and the reason is worth recording. There is no depmod in
+# this chroot, and the busybox fallback pointed at /build/busybox-1.38.0/busybox, which does
+# not exist yet at this point in the driver -- the busybox build runs AFTER the kernel. So the
+# attempt failed and printed a warning claiming "modules will have no dependency index",
+# which was both true and misleading: mkunion.sh regenerates the index on the host, where kmod
+# is present, and gates on it. An index built for the wrong kernel release resolves nothing,
+# which is why it is built at image assembly against the tree that will actually be shipped.
+echo "   modules.dep will be generated by mkunion.sh on the host (kmod is present there)"
+echo "$kver" > /build/kver
 fi
 
 echo "== busybox 1.38.0: static build for the initramfs =="
@@ -462,6 +504,23 @@ if ! clay_run "$driver" | tee "$log"; then
 fi
 
 # --- host-side verification ---------------------------------------------------
+# modules.dep is generated HERE, on the host, because this is the only place kmod exists.
+# The chroot has no depmod and no kmod package, and the busybox fallback pointed at a busybox
+# that is not in the module build path, so the in-chroot attempt failed and the kernel-modules
+# package then correctly refused to build with "no modules.dep". An index built for the wrong
+# kernel release resolves nothing, which is why it is built against this tree, here, where the
+# release is known rather than typed in.
+_kver=$(cat "$native_dir/kver" 2>/dev/null || true)
+if [ -n "$_kver" ] && [ -d "$native_dir/modroot/lib/modules/$_kver" ]; then
+    depmod -b "$native_dir/modroot" "$_kver" || { echo "FAIL: depmod failed" >&2; exit 1; }
+    _ndep=$(wc -l < "$native_dir/modroot/lib/modules/$_kver/modules.dep" 2>/dev/null || echo 0)
+    echo "   host depmod: modules.dep $_ndep entries for $_kver"
+    [ "$_ndep" -gt 0 ] || { echo "FAIL: modules.dep is empty" >&2; exit 1; }
+else
+    echo "FAIL: no module tree at $native_dir/modroot/lib/modules/$_kver" >&2
+    exit 1
+fi
+
 for f in bzImage initramfs.cpio.gz; do
     [[ -s "$native_dir/$f" ]] || { echo "FAIL: $f missing in $native_dir" >&2; exit 1; }
 done

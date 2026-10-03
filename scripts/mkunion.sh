@@ -1253,6 +1253,72 @@ cp -f "$native_dir/bzImage" "$stage/boot/vmlinuz" \
     || { echo "FAIL mkunion: could not stage the kernel into the root filesystem" >&2; exit 1; }
 echo "  staged kernel + initramfs into the root filesystem /boot"
 
+# The kernel PACKAGE must carry the same kernel the image boots.
+#
+# This gate exists because it silently did not. The image stages $native_dir/bzImage, but an
+# installed root gets its kernel from the kernel .clay package, and that package is only
+# rebuilt when chroot-pkg-all.sh is run for it. Rebuilding the kernel alone therefore left the
+# package carrying the PREVIOUS bzImage, so the image booted a module-enabled kernel while
+# every installed disk booted the old one -- no /proc/modules, so modprobe returned ENOSYS and
+# no wireless driver could load, and every boot marker stayed green throughout.
+#
+# A stale kernel package is the second artefact in this project to fail exactly this way
+# (packages.img was the first), so the two are now compared rather than assumed.
+_ktar=$(ls "$pkg_dir"/kernel-*.clay 2>/dev/null | head -1)
+if [ -n "$_ktar" ]; then
+    _tmpk=$(mktemp -d)
+    if tar -xf "$_ktar" -C "$_tmpk" 2>/dev/null; then
+        _kin=$(find "$_tmpk" -name 'vmlinuz-*' | head -1)
+        if [ -n "$_kin" ]; then
+            _kmd5=$(md5sum "$_kin" | cut -d" " -f1)
+            _bmd5=$(md5sum "$native_dir/bzImage" | cut -d" " -f1)
+            if [ "$_kmd5" != "$_bmd5" ]; then
+                echo "FAIL mkunion: $(basename "$_ktar") carries a DIFFERENT kernel than bzImage" >&2
+                echo "       package $_kmd5" >&2
+                echo "       built    $_bmd5" >&2
+                echo "       Rebuild it: CLAY_PKGS=kernel bash scripts/chroot-pkg-all.sh" >&2
+                rm -rf "$_tmpk"
+                exit 1
+            fi
+            echo "  kernel package matches bzImage ($_kmd5)"
+        fi
+    fi
+    rm -rf "$_tmpk"
+else
+    echo "FAIL mkunion: no kernel-*.clay package; an installed root would have no kernel" >&2
+    exit 1
+fi
+
+# The module tree arrives as a PACKAGE (kernel-modules), extracted into the stage along with
+# everything else, so the image and an installed root receive it by the same path. An earlier
+# version staged it here by hand and installed roots got nothing -- the installer extracts
+# packages and nothing else, so content that exists only in the image is invisible to a real
+# install. That is the seventh time this project has met that gap.
+#
+# What remains here is verification, because a package can be built and still be wrong.
+kver=$(cat "$native_dir/kver" 2>/dev/null || true)
+if [ -n "$kver" ] && [ -d "$stage/usr/lib/modules/$kver" ]; then
+    _nko=$(find "$stage/usr/lib/modules/$kver" -name \*.ko\* | wc -l)
+    _ndep=$(wc -l < "$stage/usr/lib/modules/$kver/modules.dep" 2>/dev/null || echo 0)
+    echo "  verified $_nko modules under /usr/lib/modules/$kver (modules.dep: $_ndep entries)"
+    [ "$_nko" -gt 0 ] || { echo "FAIL mkunion: staged module tree is empty" >&2; exit 1; }
+    [ -s "$stage/usr/lib/modules/$kver/modules.dep" ] \
+        || { echo "FAIL mkunion: no modules.dep in the staged module tree" >&2; exit 1; }
+    # Real module names, read out of the tree the kernel actually produced. The first list
+    # asserted ath10k.ko, rtw88.ko and rtw89.ko, which do not exist: those are parent symbols
+    # and the loadable objects are ath10k_pci.ko, rtw88_pci.ko, rtw89_pci.ko and the per-chip
+    # modules beneath them. A gate asserting names nothing produces fails forever and gets
+    # ignored, which is worse than no gate at all.
+    for m in iwlwifi mt76 mt7921e ath10k_pci ath11k_pci ath12k rtw88_pci rtw89_pci btusb; do
+        find "$stage/usr/lib/modules/$kver" -name "${m}.ko*" -print -quit | grep -q . \
+            || { echo "FAIL mkunion: expected module ${m}.ko is NOT in the staged tree" >&2; exit 1; }
+    done
+else
+    echo "FAIL mkunion: no /usr/lib/modules/$kver in the staged tree." >&2
+    echo "       Run chroot-pkg-all.sh so the kernel-modules package is built." >&2
+    exit 1
+fi
+
 # --- Build root filesystem (ext4) ---
 root_fs="$native_dir/rootfs.ext4"
 # Root partition size in MiB: total - ESP - 1MiB (GPT header) - alignment

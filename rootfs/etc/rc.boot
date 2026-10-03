@@ -301,6 +301,56 @@ else
     echo "CLAY-FW-NONE-MISSING: no unsatisfied firmware requests in the kernel log"
 fi
 
+# MODULE LOADING, and it comes first because as of Phase A2 every wireless driver is a module.
+#
+# They used to be built in, which forced 43 MB of firmware blobs into the initramfs so that
+# drivers probing at t=1.9s could reach files that only exist on the rootfs. Making them
+# modules removes that constraint: a module is loaded after switch_root, when /lib/modules is
+# on a real mounted filesystem, so the whole 214 MB payload is usable and the initramfs goes
+# back to being small.
+#
+# busybox supplies insmod/modprobe/depmod/lsmod/modinfo in this image, so there is no kmod
+# package to build. What busybox modprobe needs is modules.dep next to the .ko files, and the
+# failure when it is absent is total rather than partial: nothing loads, silently.
+_kver=$(uname -r)
+if [ -d "/lib/modules/$_kver" ]; then
+    echo "CLAY-MODULES: /lib/modules/$_kver present, $(find /lib/modules/$_kver -name \*.ko\* 2>/dev/null | wc -l) modules, modules.dep $(wc -l < /lib/modules/$_kver/modules.dep 2>/dev/null || echo 0) entries"
+else
+    echo "CLAY-MODULES-MISSING: no /lib/modules/$_kver -- no module can load on this system"
+    echo "CLAY-MODULES-MISSING: kernel and module tree must be from the same build"
+fi
+
+# Load the wireless drivers. These are the REAL module names, read out of the built tree:
+# modprobe takes an object name, so "ath10k" and "rtw88" fail even where the driver works,
+# because the loadable objects are ath10k_pci, rtw88_pci and the per-chip modules. Each is
+# reported individually, because "the radio did not
+# appear" is the single least informative message a boot can print, and modprobe failing
+# versus modprobe succeeding and the hardware simply not being there are entirely different
+# situations.
+for drv in iwlwifi mt76 mt7921e ath10k_pci ath10k_core ath11k_pci ath12k rtw88_pci rtw88_8821ce rtw89_pci rtw89_8852be btusb; do
+    if [ ! -d "/lib/modules/$_kver" ]; then
+        echo "CLAY-MOD-SKIP: $drv (no module tree)"
+    elif modprobe "$drv" 2>/tmp/modprobe.$drv.err; then
+        # modprobe returning 0 is NOT proof the module is live. busybox modprobe exits 0 even
+        # when the kernel refused the insert, which happened here: btusb printed a page of
+        # "Unknown symbol hci_register_dev (err -2)" and modprobe still reported success. The
+        # only evidence that counts is the module being present in lsmod.
+        if lsmod 2>/dev/null | grep -q "^${drv} "; then
+            echo "CLAY-MOD-OK: $drv"
+        else
+            echo "CLAY-MOD-FAIL: $drv -- modprobe returned 0 but the module is not loaded"
+        fi
+    else
+        # ENOENT here is the normal case on a machine with no hardware for that driver, and
+        # calling it a failure would make every boot look broken. Anything else is real.
+        if grep -qi "No such file or directory\|not found" /tmp/modprobe.$drv.err 2>/dev/null; then
+            echo "CLAY-MOD-ABSENT: $drv not present on this machine (normal)"
+        else
+            echo "CLAY-MOD-FAIL: $drv -- $(tr "\n" " " < /tmp/modprobe.$drv.err 2>/dev/null | cut -c1-90)"
+        fi
+    fi
+done
+
 # Wireless bring-up, Phase B1. Reported separately from CLAY-NET-OK on purpose: the wired
 # path works and has worked since Phase 12, and a machine with no radio must not be made to
 # look broken. So this never fails the boot and never gates CLAY-NET-OK. What it does is make

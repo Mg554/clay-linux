@@ -722,6 +722,59 @@ cp -f /build/bzImage "$STAGE/kernel/boot/vmlinuz-6.12.110"
 printf "kernel|6.12.110|\n" >> "$BUILT"
 fi
 
+if want kernel-modules; then
+echo "== pkg: kernel-modules 6.12.110 =="
+# THE SEVENTH INSTANCE OF THE SAME GAP, and the one that matters most.
+#
+# mkunion.sh staged /usr/lib/modules into the image, and an installed root got nothing:
+# this driver is the only thing that puts content into a .clay, and no package carried the
+# module tree. The installer extracts packages and nothing else, so the tree simply did not
+# exist on a target disk. The symptom was not a tidy "no modules" message either -- the
+# installer exited 2 with no message at all, because `ls` on the absent directory returned 2
+# and `set -o pipefail` turned that into a fatal error inside a command substitution.
+#
+# So the modules are a package like everything else. mkunion no longer needs to stage them by
+# hand either: it extracts every package into the stage, so the image and an installed root
+# now receive the tree by the same path and cannot diverge.
+if [ ! -d /build/modroot/lib/modules/6.12.110 ]; then
+    echo "FATAL: /build/modroot/lib/modules/6.12.110 is missing." >&2
+    echo "       Modules are produced by scripts/chroot-build-kernel.sh, not here." >&2
+    echo "       Every wireless driver is a module as of Phase A2, so without this" >&2
+    echo "       package an installed system has no radio at all." >&2
+    exit 1
+fi
+rm -rf "$STAGE/kernel-modules"
+mkdir -p "$STAGE/kernel-modules/usr/lib/modules"
+cp -a /build/modroot/lib/modules/6.12.110 "$STAGE/kernel-modules/usr/lib/modules/6.12.110"
+# depmod here rather than in a later step: modules.dep built for the wrong kernel release
+# resolves nothing, and busybox modprobe -- which is what this image has, there being no kmod
+# package -- cannot resolve anything without it.
+# Only generate an index if the tree does not already carry one. chroot-build-kernel.sh runs
+# depmod on the HOST, where kmod exists, and the copied tree therefore already has a valid
+# modules.dep built for this exact release. Attempting depmod again here and warning when it
+# fails is noise that trains a reader to ignore warnings -- the first version did exactly that
+# while the package was in fact fine.
+[ -s "$STAGE/kernel-modules/usr/lib/modules/6.12.110/modules.dep" ] \
+  || depmod -b "$STAGE/kernel-modules/usr/lib/modules" 6.12.110 2>/dev/null \
+  || echo "WARN: no modules.dep and depmod unavailable here" >&2
+_nko=$(find "$STAGE/kernel-modules" -name \*.ko\* | wc -l)
+_ndep=$(wc -l < "$STAGE/kernel-modules/usr/lib/modules/6.12.110/modules.dep" 2>/dev/null || echo 0)
+echo "   packaged $_nko modules, modules.dep $_ndep entries"
+# Asserted, because an empty tree packages cleanly and fails at boot instead.
+[ "$_nko" -gt 0 ] || { echo "FATAL: kernel-modules package contains no .ko files" >&2; exit 1; }
+[ -s "$STAGE/kernel-modules/usr/lib/modules/6.12.110/modules.dep" ] \
+  || { echo "FATAL: no modules.dep in the kernel-modules package" >&2; exit 1; }
+# Every name here is a driver that was built in until Phase A2 and is a module now. A missing
+# one means the symbol silently reverted to built-in or was dropped, which is the failure mode
+# that has cost the most time in this project.
+for m in iwlwifi mt76 mt7921e ath10k_pci ath11k_pci ath12k rtw88_pci rtw89_pci btusb; do
+    find "$STAGE/kernel-modules" -name "${m}.ko*" -print -quit | grep -q . \
+      || { echo "FATAL: expected module ${m}.ko is missing from the package" >&2; exit 1; }
+done
+cp -a "$STAGE/kernel-modules/." /
+printf "kernel-modules|6.12.110|glibc\n" >> "$BUILT"
+fi
+
 if want kernelheaders; then
 echo "== pkg: kernelheaders 6.12.110 =="
 # The image shipped NO Linux UAPI headers, and the result was that gcc could not
