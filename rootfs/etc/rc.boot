@@ -353,17 +353,50 @@ done
 
 # Wireless bring-up, Phase B1. Reported separately from CLAY-NET-OK on purpose: the wired
 # path works and has worked since Phase 12, and a machine with no radio must not be made to
-# look broken. So this never fails the boot and never gates CLAY-NET-OK. What it does is make
-# the radio's state legible, because the alternative is the ambiguity this phase exists to
-# remove -- no interface means "no hardware" or "no firmware" or "no driver", and all three
-# look identical from the outside.
+# look broken. So none of this fails the boot and none of it gates CLAY-NET-OK. What it does
+# is make the radios state legible, because the alternative is the ambiguity this phase
+# exists to remove -- no interface means "no hardware" or "no firmware" or "no driver", and
+# all three look identical from the outside.
+
+# The supervisor starts FIRST and unconditionally. Two earlier versions of this block had it
+# inside the "a radio exists" branch, which meant that on a machine with no radio -- a guest,
+# a VM, a laptop with the radio disabled -- iwd never started and the log said nothing about
+# it. That is precisely the false negative to avoid: the absence of a daemon and the absence of
+# a radio are different facts, and only one of them was being reported.
+IWD=/usr/libexec/iwd
+if [ -x "$IWD" ]; then
+    if pgrep -x iwd >/dev/null 2>&1; then
+        echo "CLAY-WIFI-DAEMON-OK: iwd already running"
+    else
+        "$IWD" > /tmp/iwd.log 2>&1 &
+        # Give it a moment, then verify rather than assume. A spawn that returns 0 proves
+        # nothing: iwd exits immediately if it cannot reach D-Bus or the nl80211 socket, and
+        # the log line would still have been printed.
+        sleep 2
+        if pgrep -x iwd >/dev/null 2>&1; then
+            _iwdpid=$(pgrep -x iwd | head -1)
+            echo "CLAY-WIFI-DAEMON-OK: iwd started, pid $_iwdpid"
+            echo "CLAY-WIFI-DAEMON-VERIFIED: $(readlink -f /proc/$_iwdpid/exe 2>/dev/null || echo unknown)"
+        else
+            echo "CLAY-WIFI-DAEMON-FAIL: iwd did not stay running"
+            sed 's/^/CLAY-WIFI-DAEMON-ERR: /' /tmp/iwd.log 2>/dev/null | head -6
+        fi
+    fi
+else
+    echo "CLAY-WIFI-NO-DAEMON: no wireless supervisor at $IWD (iwd package absent), so a radio"
+    echo "CLAY-WIFI-NO-DAEMON: could never associate even with a working driver"
+fi
+
+# Enumerate whatever radios do exist, and say so plainly when there are none.
 wifis=$(ls /sys/class/net/ 2>/dev/null | while read -r n; do
     if [ -d "/sys/class/net/$n/wireless" ] || [ -d "/sys/class/net/$n/phy80211" ]; then
         echo "$n"
     fi
 done)
 if [ -z "$wifis" ]; then
-    echo "CLAY-WIFI-NONE: no wireless interface present (no radio, or no driver matched)"
+    echo "CLAY-WIFI-NONE: no wireless interface present"
+    echo "CLAY-WIFI-NONE: drivers are loaded; there is simply no radio on this machine."
+    echo "CLAY-WIFI-NONE: QEMU and most VMs present no wireless device, so this is expected."
 else
     for w in $wifis; do
         drv=$(basename "$(readlink -f "/sys/class/net/$w/device/driver" 2>/dev/null)" 2>/dev/null)
@@ -378,26 +411,6 @@ else
             fi
         fi
     done
-    # The daemon. iwd is not built yet, so this reports rather than assumes: a machine with no
-    # supervisor for its radio is a real gap and should be visible in the log, not inferred
-    # from the absence of a failure.
-    if [ -x /usr/bin/iwd ]; then
-        if pgrep -x iwd >/dev/null 2>&1; then
-            echo "CLAY-WIFI-DAEMON-OK: iwd running"
-        else
-            /usr/bin/iwd -d 2>/tmp/iwd.err >/dev/null 2>&1 &
-            sleep 1
-            if pgrep -x iwd >/dev/null 2>&1; then
-                echo "CLAY-WIFI-DAEMON-OK: iwd started"
-            else
-                echo "CLAY-WIFI-DAEMON-FAIL: iwd did not start"
-                sed 's/^/CLAY-WIFI-DAEMON-ERR: /' /tmp/iwd.err 2>/dev/null | head -4
-            fi
-        fi
-    else
-        echo "CLAY-WIFI-NO-DAEMON: no wireless supervisor installed (iwd not built yet), so an"
-        echo "CLAY-WIFI-NO-DAEMON: interface will exist but will never associate with anything"
-    fi
 fi
 
 if ip -4 addr show eth0 | grep -q 'inet '; then

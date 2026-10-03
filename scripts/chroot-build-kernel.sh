@@ -116,6 +116,18 @@ make defconfig > configure.log 2>&1
 ./scripts/config \
     --enable MODULES \
     --enable MODULE_UNLOAD \
+    --enable AF_ALG \
+    --enable CRYPTO_USER_API \
+    --enable CRYPTO_USER_API_HASH \
+    --enable CRYPTO_USER_API_HMAC \
+    --enable CRYPTO_SHA1 \
+    --enable CRYPTO_MD5 \
+    --enable CRYPTO_AES \
+    --enable CRYPTO_CBC \
+    --enable CRYPTO_ECB \
+    --enable CRYPTO_DES \
+    --enable CRYPTO_SHA256 \
+    --enable CRYPTO_SHA512 \
     --disable DEBUG_INFO_BTF \
     --disable DEBUG_INFO_NONE \
     --enable EXPERT \
