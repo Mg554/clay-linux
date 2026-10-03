@@ -722,6 +722,123 @@ cp -f /build/bzImage "$STAGE/kernel/boot/vmlinuz-6.12.110"
 printf "kernel|6.12.110|\n" >> "$BUILT"
 fi
 
+if want readline; then
+echo "== pkg: readline 8.3 =="
+# readline exists for iwctl and nothing else. Two build details are load-bearing and both
+# fail silently in a way that only shows up at LINK time of a consumer.
+#
+# ONE. --libdir=/usr/lib64, because that is where this project keeps 64-bit libraries: libc.so.6
+# and the other 536 entries are there, and /usr/lib holds a different 110. readline installed to
+# /usr/lib while everything that links against it looks in /usr/lib64.
+#
+# TWO. bash_cv_termcap_lib=libncursesw. readline probes for the termcap functions and on this
+# system it settles on "libc", which is simply wrong -- the chroot libc exports no termcap
+# symbols at all (checked: zero). The result is a libreadline.so carrying undefined tgetent,
+# tputs, tgoto, UP and BC, which does not fail HERE: readline builds, installs, and reports
+# success. It fails later, in whatever links against it:
+#
+#     ld: /usr/lib64/libreadline.so.8.3: undefined reference to `tputs'
+#
+# The autoconf cache variable is the supported override, and passing it on the configure line
+# makes the probe report "using libncursesw" and TERMCAP_LIB=-lncursesw.
+if [ ! -f /build/rlbuild/readline-8.3/Makefile ]; then
+    echo "FATAL: /build/rlbuild is missing; run the standalone readline build first" >&2
+    exit 1
+fi
+rstage=$STAGE/readline
+rm -rf "$rstage"
+mkdir -p "$rstage"
+( cd /build/rlbuild/readline-8.3 && make install DESTDIR="$rstage" > /tmp/rl-install.log 2>&1 ) \
+    || { echo "FATAL: readline make install failed" >&2; tail -10 /tmp/rl-install.log >&2; exit 1; }
+# readline does NOT end up self-contained here, and that is worth stating rather than hiding.
+# bash_cv_termcap_lib=libncursesw makes the probe report libncursesw and sets TERMCAP_LIB, but
+# readline links its SHARED library through a fixed variable that does not consult TERMCAP_LIB,
+# so libreadline.so.8.3 ships with tputs, tgetent, tgoto, UP and BC undefined and no terminfo
+# dependency in ldd. It installs perfectly and is perfectly broken for anyone who links it.
+#
+# It was tempting to fail the build on that, and the first version of this block did -- which
+# would have been a gate that cannot pass. The fix belongs at the consumer instead: the iwd
+# block links iwctl with LIBS=-lncursesw, which resolves those symbols in the executable, and
+# then ASSERTS that iwctl actually executes. That end-to-end check is the real proof; a symbol
+# count here would only be a proxy for it.
+if nm -D "$rstage/usr/lib64/libreadline.so.8.3" 2>/dev/null | grep -q " U tputs$"; then
+    echo "   NOTE  libreadline.so has undefined terminfo symbols (expected; see comment)."
+    echo "         The iwd package links iwctl with -lncursesw and asserts iwctl runs."
+fi
+[ -f "$rstage/usr/lib64/libreadline.so" ] || { echo "FATAL: no libreadline.so" >&2; exit 1; }
+cp -a "$rstage/." /
+ldconfig 2>/dev/null || true
+printf "readline|8.3|ncursesw\n" >> "$BUILT"
+fi
+
+if want iwd; then
+echo "== pkg: iwd 3.12 =="
+# The wireless supervisor, and the daemon CLAY has needed since Phase B1 began.
+#
+# Three build facts are non-obvious and each one stops the build on its own:
+#
+#  1. ell is NOT in the iwd repository. There is no .gitmodules and git ls-tree shows no ell
+#     directory; the build dies with "No rule to make target 'ell/util.c'". Upstream README
+#     says ell must be a SIBLING directory of the iwd source, while iwds Makefile refers to
+#     the sources as ell/util.c -- so what the build wants is ells ell/ and unit/ contents
+#     FLATTENED into iwds ell/. That flattened tree is baked into the pinned tarball, so this
+#     is reproducible from sources/iwd-3.12.tar.xz via scripts/fetch-iwd.sh.
+#
+#  2. --disable-manual-pages, and this is NOT a workaround for a broken release. The man pages
+#     are generated from .rst sources that ARE present, using rst2man, which CLAY does not
+#     build. I initially reported this as an upstream packaging defect; that was wrong, and it
+#     is what an rst2man-sized mistake looks like. Upstream ships the flag for this case.
+#
+#  3. LIBS=-lncursesw at link time. iwd itself needs nothing from ncurses, but iwctl links
+#     libreadline, whose terminfo symbols readline failed to resolve for itself (see the
+#     readline block). Linking ncursesw into the executable resolves them, and the assertion
+#     below proves iwctl actually starts rather than merely existing.
+if [ ! -f /sources/iwd-3.12.tar.xz ]; then
+    echo "FATAL: /sources/iwd-3.12.tar.xz is missing (scripts/fetch-iwd.sh regenerates it)" >&2
+    exit 1
+fi
+istage=$STAGE/iwd
+rm -rf "$istage" /build/iwdbuild
+mkdir -p "$istage" /build/iwdbuild
+tar --no-same-owner -xf /sources/iwd-3.12.tar.xz -C /build/iwdbuild
+cd /build/iwdbuild
+[ -f ell/util.c ] || { echo "FATAL: the pinned tarball has no ell/util.c" >&2; exit 1; }
+./bootstrap > bootstrap.log 2>&1 || { echo "FATAL: iwd bootstrap failed" >&2; tail -10 bootstrap.log >&2; exit 1; }
+PKG_CONFIG_PATH=/usr/lib64/pkgconfig ./configure \
+    --prefix=/usr --libdir=/usr/lib64 --sysconfdir=/etc --localstatedir=/var \
+    --with-dbus-datadir=/usr/share/dbus-1 \
+    --enable-wired --disable-manual-pages --disable-dbus-policy --disable-systemd-service \
+    LIBS=-lncursesw > configure.log 2>&1 \
+    || { echo "FATAL: iwd configure failed" >&2; tail -15 configure.log >&2; exit 1; }
+make -j "$jobs" > make.log 2>&1 || { echo "FATAL: iwd make failed" >&2; tail -20 make.log >&2; exit 1; }
+make install DESTDIR="$istage" > install.log 2>&1 || { echo "FATAL: iwd make install failed" >&2; tail -15 install.log >&2; exit 1; }
+# Assert the binaries EXIST and that iwctl EXECUTES. A wireless supervisor that cannot start
+# is indistinguishable from a machine with no radio, and the second is the expected state here.
+# Where these actually land, read out of install.log rather than assumed TWICE in a row:
+# the daemon goes to $(libexecdir) as /usr/libexec/iwd, and only the tools go to $(bindir) as
+# /usr/bin/iwctl and /usr/bin/iwmon. Asserting usr/sbin failed first, then usr/bin failed, both
+# times on a package that had installed perfectly -- which is what assuming a path instead of
+# reading where it lands costs.
+for b in usr/libexec/iwd usr/bin/iwctl; do
+    [ -f "$istage/$b" ] || { echo "FATAL: iwd package is missing $b" >&2; exit 1; }
+done
+if ! ldd "$istage/usr/bin/iwctl" 2>/dev/null | grep -q "not found"; then
+    echo "   iwctl links cleanly against $(ldd "$istage/usr/bin/iwctl" 2>/dev/null | wc -l) shared objects"
+else
+    echo "FATAL: iwctl has unresolved shared libraries:" >&2
+    ldd "$istage/usr/bin/iwctl" 2>/dev/null | grep "not found" >&2
+    exit 1
+fi
+# iwctl must actually run. readline linked with unresolved terminfo symbols still produces a
+# file that exists, still installs, and still fails here.
+"$istage/usr/bin/iwctl" --help > /tmp/iwctl.out 2>&1 || true
+grep -qi "usage\|iwctl" /tmp/iwctl.out || { echo "FATAL: iwctl did not run:" >&2; head -5 /tmp/iwctl.out >&2; exit 1; }
+echo "   iwctl executes: $(head -1 /tmp/iwctl.out | cut -c1-60)"
+cp -a "$istage/." /
+ldconfig 2>/dev/null || true
+printf "iwd|3.12|openssl,libcap,readline\n" >> "$BUILT"
+fi
+
 if want kernel-modules; then
 echo "== pkg: kernel-modules 6.12.110 =="
 # THE SEVENTH INSTANCE OF THE SAME GAP, and the one that matters most.

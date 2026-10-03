@@ -801,9 +801,19 @@ cache is a whole-image index, not an artifact any one package owns.
 
 | wireless-regdb | 2026.09.03 | wireless-regdb-2026.09.03.tar.xz | b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf58d | https://mirrors.edge.kernel.org/pub/software/network/wireless-regdb/wireless-regdb-2026.09.03.tar.xz |
 
-| iwd | 3.12 | iwd-3.12.tar.xz | 508dd5fe636428dd1c181d8014604941e135a7e84f68e17f0efe10126d1aa05b | derived:iwd@d003d0e593323b3de427f01284ede81ba61e9dcc |
+| iwd | 3.12 | iwd-3.12.tar.xz | 9ec46b15a7c14607f80d5ebb8e1ee1ee17d26350c689958308279afc3bdaced1 | derived:iwd@d003d0e593323b3de427f01284ede81ba61e9dcc |
 
 | libtool | 2.5.4 | libtool-2.5.4.tar.xz | f81f5860666b0bc7d84baddefa60d1cb9fa6fceb2398cc3baca6afaa60266675 | https://ftp.gnu.org/gnu/libtool/libtool-2.5.4.tar.xz |
+
+| readline | 8.3 | readline-8.3.tar.gz | fe5383204467828cd495ee8d1d3c037a7eba1389c22bc6a041f627976f9061cc | https://ftp.gnu.org/gnu/readline/readline-8.3.tar.gz |
+
+`readline` exists for exactly one consumer: `iwctl`, the iwd control utility. Without it iwd
+still runs as a supervisor, but there is no way to configure a network from a terminal, and a
+wireless stack you cannot join a network with is not a daily driver. The alternative was
+building iwd with `--disable-client` and driving it purely over D-Bus, which works and is
+meaningfully worse.
+
+It is a RUNTIME package, not a build tool: iwctl links it, so it produces a `.clay`.
 
 `libtool` is a BUILD TOOL, not a runtime package, and it is here for one reason: iwd is an
 automake project that uses `LT_PREREQ`, so its build needs libtool m4 macros. The chroot had
