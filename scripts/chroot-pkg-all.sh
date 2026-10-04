@@ -722,6 +722,61 @@ cp -f /build/bzImage "$STAGE/kernel/boot/vmlinuz-6.12.110"
 printf "kernel|6.12.110|\n" >> "$BUILT"
 fi
 
+if want llvm-runtime; then
+echo "== pkg: llvm-runtime (loader reachability for the LLVM runtime) =="
+# Mesa virtio_gpu_dri.so has DT_NEEDED libLLVM-17.so and NO RPATH and NO RUNPATH, so where
+# the loader finds it is decided entirely by the search path. The loader searches
+# /lib64, /usr/lib64, /lib, /usr/lib in that order, and this is not a uniform tree:
+#
+#     /usr/lib64    536 entries   libc.so.6 present   libLLVM-17.so absent
+#     /usr/lib      110 entries   libc.so.6 absent    libLLVM-17.so present
+#
+# The llvm package puts the runtime in /usr/lib, and clay-install COPIES it into /usr/lib64 on
+# an installed disk -- which is why installed disks render and the source image does not:
+#
+#     libEGL warning: MESA-LOADER: failed to open virtio_gpu: libLLVM-17.so: cannot open
+#     shared object file: No such file or directory
+#
+# The runtime was therefore content that existed only in the installer and in no .clay, which
+# is the same gap as the module tree and as regulatory.db, and it is fixed the same way: it
+# becomes a package, so the image and an installed root receive it by one path.
+#
+# SYMLINKS, not copies, and that is a deliberate 84 MB decision. The real file stays owned by
+# the llvm package in /usr/lib; this package only makes it reachable at the path the loader
+# searches FIRST. Copying it would duplicate 84 MB into a second package for no benefit, and
+# two copies of one library is two things that can drift apart.
+for l in libLLVM-17.so libLLVM.so; do
+    src="/usr/lib/$l"
+    [ -e "$src" ] || { echo "FATAL: $src is missing; the llvm package must build first" >&2; exit 1; }
+done
+lstage=$STAGE/llvm-runtime
+rm -rf "$lstage"
+mkdir -p "$lstage/usr/lib64"
+# Relative, so the link survives being copied to a different root by clay-install.
+ln -s ../lib/libLLVM-17.so "$lstage/usr/lib64/libLLVM-17.so"
+ln -s ../lib/libLLVM.so    "$lstage/usr/lib64/libLLVM.so"
+# Assert against the REAL root, not the stage. The link is ../lib/libLLVM-17.so, so inside
+# $lstage it points at $lstage/usr/lib/libLLVM-17.so -- which does not exist, because the real
+# file is owned by the llvm package in a different stage. Checking the stage would fail on a
+# package that is entirely correct once extracted. The first version of this block did exactly
+# that and reported "symlink does not resolve" for a link that resolves perfectly.
+_r=/usr/lib/libLLVM-17.so
+[ -f "$_r" ] || { echo "FATAL: $_r is missing; the llvm package must build first" >&2; exit 1; }
+_tgt=$(readlink "$lstage/usr/lib64/libLLVM-17.so")
+case "$_tgt" in
+  ../lib/*) ;;
+  *) echo "FATAL: llvm-runtime link must be RELATIVE (got $_tgt) so it survives clay-install" >&2; exit 1 ;;
+esac
+# Resolve it the way the installed root will: /usr/lib64/<link> -> /usr/lib/<file>.
+_resolved="/usr/lib64/$_tgt"
+[ -f "$_resolved" ] || { echo "FATAL: /usr/lib64/$_tgt does not resolve in the assembled root" >&2; exit 1; }
+echo "   /usr/lib64/libLLVM-17.so -> $_tgt ($(stat -c %s "$_resolved") bytes, owned by the llvm package)"
+echo "   resolves in the assembled root at $_resolved"
+cp -a "$lstage/." /
+ldconfig 2>/dev/null || true
+printf "llvm-runtime|17.0.6|\n" >> "$BUILT"
+fi
+
 if want readline; then
 echo "== pkg: readline 8.3 =="
 # readline exists for iwctl and nothing else. Two build details are load-bearing and both

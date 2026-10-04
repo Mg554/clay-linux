@@ -120,19 +120,51 @@ if [ -n "$parent" ]; then
 fi
 
 # The refusal that matters most: never the disk we booted from.
+#
+# The previous form was:
+#
+#     for p in /dev/* /dev/disk/by-id/*; do
+#         [ -b "$p" ] || continue
+#         if [ -e "$p/../$target" ] || [ "$(lsblk -no PKNAME "$p")" = "$(basename $target)" ]; then
+#             root_on_target=1
+#         fi
+#     done
+#
+# and the first test was unconditionally true for EVERY block device in /dev. "$p/../$target"
+# is "$p", then /../, then the target path -- and since $p is /dev/vdX, "$p/.." is /dev, so
+# "[ -e /dev/vda/../dev/vdc ]" reduces to "[ -e /dev/vdc ]", which holds whenever the target
+# exists at all. The intent was "is $p a partition of the target disk"; the path arithmetic
+# does not test that, it tests whether the target is reachable from /dev, which is always so.
+#
+# The symptom was that clay-install refused to install to ANY disk:
+#
+#     clay-install: REFUSING: the running root filesystem is on /dev/vdc.
+#
+# on a machine whose root was /dev/vda. Being a safety guard, failing shut is at least the
+# safe direction, but it made the installer unusable and sent the diagnosis after the wrong
+# subsystem entirely.
+#
+# What it should do: resolve the root filesystem up to its WHOLE disk and compare that to the
+# target. A partition of the target and the target itself resolve to the same disk, which is
+# exactly the case this guard exists to catch.
 root_src=$(findmnt -no SOURCE / 2>/dev/null || true)
-case "${root_src:-}" in
-    "$target"*)
-        die "REFUSING: $target is the disk this system is running from ($root_src is on it).
-       Installing would erase the running system. Boot from something else first." ;;
-esac
-# Also catch the case where root is a partition of the target (root=/dev/sda2).
-for p in /dev/* /dev/disk/by-id/*; do
-    [ -b "$p" ] || continue
-    if [ -e "$p/../$target" ] || [ "$(lsblk -no PKNAME "$p" 2>/dev/null | tr -d ' ')" = "$(basename "$target")" ]; then
-        root_on_target=1
-    fi
-done
+root_disk=""
+if [ -n "$root_src" ] && [ -e "$root_src" ]; then
+    root_disk=$root_src
+    while :; do
+        _pk=$(lsblk -no PKNAME "$root_disk" 2>/dev/null | head -1 | tr -d ' ')
+        [ -n "$_pk" ] || break
+        root_disk=/dev/$_pk
+    done
+fi
+if [ -n "$root_disk" ] && [ "$root_disk" = "$target" ]; then
+    die "REFUSING: $target is the disk this system is running from ($root_src -> $root_disk).
+       Installing would erase the running system. Boot from something else first."
+fi
+# Belt and braces, and cheap: say it explicitly rather than relying only on the resolution
+# above having been correct.
+root_on_target=0
+if [ -n "$root_src" ] && [ "$root_src" = "$target" ]; then root_on_target=1; fi
 [ "${root_on_target:-0}" -eq 0 ] || die "REFUSING: the running root filesystem is on $target."
 
 # Size, with a fallback. blockdev is the direct answer but it needs an open on the device,
@@ -301,14 +333,69 @@ topo_order() {
     _dir=$1
     _all=$(mktemp "${TMPDIR:-/tmp}/clay-install-all.XXXXXX")
     _pending=$(mktemp "${TMPDIR:-/tmp}/clay-install-pending.XXXXXX")
-    for _p in "$_dir"/*.clay; do
-        [ -f "$_p" ] || continue
-        _name=$(tar -xOf "$_p" .clay/manifest 2>/dev/null | awk -F': ' '/^name: /{print $2}')
-        _deps=$(tar -xOf "$_p" .clay/manifest 2>/dev/null | awk -F': ' '/^depends: /{print $2}')
-        [ -n "$_name" ] || continue
-        printf '%s|%s|%s\n' "$_name" "$_p" "$_deps" >> "$_all"
-    done
-    [ -s "$_all" ] || { rm -f "$_all" "$_pending"; return 1; }
+      # Manifests are EXTRACTED TO FILES, not piped out of tar, and that is not a style choice.
+      # `tar -xOf <pkg> .clay/manifest` reads the manifest through tar's extract-to-stdout path
+      # with a member filter, and that path does not work with every tar this image can present.
+      # When it produced nothing, the old code did this:
+      #
+      #     [ -n "$_name" ] || continue
+      #
+      # which turned "I could not read this package" into "this package does not exist", with
+      # 2>/dev/null swallowing the error. Every package was skipped, _all came out empty, and
+      # the installer died with the least informative message it has:
+      #
+      #     clay-install: could not order the packages in /mnt/pkgs/packages
+      #
+      # while partitioning, mkfs and mount had all already succeeded. The same 144 packages
+      # order in 6 passes on the host and every depends: name resolves, so the manifests were
+      # never the problem -- being unable to READ them was.
+      #
+      # Extracting to a file and asserting it is non-empty makes a read failure LOUD, and it
+      # also halves the work: one tar per package instead of two.
+      _mdir=$(mktemp -d "${TMPDIR:-/tmp}/clay-manifests.XXXXXX")
+      mkdir -p "$_mdir/w"
+      for _p in "$_dir"/*.clay; do
+          [ -f "$_p" ] || continue
+          _m="$_mdir/$(basename "$_p").manifest"
+          rm -f "$_m" "$_mdir/w/.clay/manifest"
+          tar -xf "$_p" -C "$_mdir/w" .clay/manifest 2>/dev/null || true
+          if [ -f "$_mdir/w/.clay/manifest" ]; then
+              mv "$_mdir/w/.clay/manifest" "$_m"
+          fi
+          if [ ! -s "$_m" ]; then
+              echo "FATAL: could not read the manifest from $(basename "$_p")" >&2
+              echo "       Every package must contribute its name: and depends: to the order." >&2
+              echo "       Refusing to continue -- skipping it silently would produce an" >&2
+              echo "       install that is missing packages and still reports success." >&2
+              rm -rf "$_mdir"
+              return 1
+          fi
+          _name=$(awk -F': ' '/^name: /{print $2}' "$_m")
+          _deps=$(awk -F': ' '/^depends: /{print $2}' "$_m")
+          if [ -z "$_name" ]; then
+              echo "FATAL: $(basename "$_p") has a manifest with no name: field" >&2
+              rm -rf "$_mdir"
+              return 1
+          fi
+          printf '%s|%s|%s\n' "$_name" "$_p" "$_deps" >> "$_all"
+      done
+      rm -rf "$_mdir"
+    # Loud, because the silent version of this is what cost an afternoon. If the glob matched
+    # nothing -- an unmounted packages disk, a wrong --packages path, a directory with no .clay
+    # files -- the loop simply continued past every entry, _all stayed empty, and the installer
+    # died with "could not order the packages in <dir>", which reads like a dependency cycle and
+    # is not one. Name the directory, count the files, and say whether the glob expanded.
+    if [ ! -s "$_all" ]; then
+        _seen=0
+        for _q in "$_dir"/*.clay; do [ -f "$_q" ] && _seen=$(( _seen + 1 )); done
+        echo "FATAL: read no manifests from $_dir" >&2
+        echo "       directory exists : $([ -d "$_dir" ] && echo yes || echo NO)" >&2
+        echo "       .clay files found: $_seen" >&2
+        set -- "$_dir"/*.clay
+        echo "       glob expanded   : $([ -e "$1" ] && echo yes || echo NO)" >&2
+        rm -f "$_all" "$_pending"; rm -rf "$_mdir"
+        return 1
+    fi
 
     _done=" "
     cp "$_all" "$_pending"
