@@ -294,10 +294,17 @@ run partprobe "$target" || warn "partprobe failed; the kernel may not have re-re
 # --- 3. format -----------------------------------------------------------------------------
 say "==> formatting"
 run mkfs.vfat -F 32 -n CLAYESP "$esp_part"
-run mkfs.ext4 -q -L "$root_label" -O ^has_journal "$root_part"
-# ^has_journal is deliberate: a journal on a freshly created filesystem costs more than it
-# buys, and the installer's own writes are recoverable by re-running it. It is noted here
-# because it will look like a typo to the first person to read it.
+# Journalling is LEFT ON, reversing a deliberate earlier choice, because the payload proved the
+# choice wrong. The old comment said a journal on a fresh filesystem costs more than it buys.
+# Measured, it costs the install: go-1.22.5.clay alone holds 14313 members (12896 files,
+# 1415 directories), and the whole set is well over a hundred thousand inodes. Without a journal
+# every one of those metadata writes has nowhere to batch, and mkunion saw the result as a
+# silent stall -- clay-install sitting in do_wait on a tar that was making almost no progress.
+#
+# The space this buys back is small: an ext4 journal is a fixed file, sized as a percentage of
+# the filesystem, not a per-inode cost. A few hundred MiB on a multi-gigabyte root is a far
+# better trade than an install that cannot finish.
+run mkfs.ext4 -q -L "$root_label" "$root_part"
 
 # --- 4. mount and populate ------------------------------------------------------------------
 say "==> mounting"
@@ -474,14 +481,19 @@ else
          written; the target is untouched."
     fi
     _n=0
+    _total=$(wc -l < "$order")
     while read -r pkg; do
         [ -f "$pkg" ] || continue
         tar -xpf "$pkg" -C "$mount_root" --exclude='./.clay' --exclude='.clay' \
             || die "extracting $(basename "$pkg") failed"
         _n=$(( _n + 1 ))
-        [ $(( _n % 25 )) -eq 0 ] && say "  extracted $_n packages"
+        # EVERY package, named. Reporting every 25 was the single most expensive mistake in
+        # this installer: one archive with 14k members is invisible for its whole duration, so
+        # the longest step looked identical to a hang, and the log said nothing at all for tens
+        # of minutes. Naming each one costs 144 lines and makes the wait legible.
+        say "  extracted $_n/$_total: $(basename "$pkg")"
     done < "$order"
-    say "  extracted $_n packages"
+    say "  extracted $_n/$_total packages"
     rm -f "$order"
 fi
 
