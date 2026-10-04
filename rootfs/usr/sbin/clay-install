@@ -80,6 +80,50 @@ done
 # Every side effect in this script goes through here. That is the whole mechanism behind
 # the dry run: there is one place that decides whether a command happens, so the dry run
 # exercises the same code that the real run uses.
+# ---------------------------------------------------------------------------
+# INVESTIGATION INSTRUMENTATION -- append-only, no behaviour change.
+#
+# DEFINITIONS MUST PRECEDE EVERY CALL SITE. The first attempt placed this block just before
+# topo_order() at line ~356 while INSTALL_START is emitted at line ~249, so the very first
+# call hit an undefined function and the installer exited 127 before doing anything at
+# all -- which read, in the log, exactly like the thing it was built to detect.
+#
+# The serial console is NOT authoritative. Its reader dies on BrokenPipeError and has been
+# observed capturing 2 of 180 polls, so "no more output" has never been distinguishable from
+# "no more work". Missing serial output is treated here as evidence of NOTHING.
+#
+# State therefore goes to a dedicated virtio disk when one is attached, because a virtio-blk
+# write lands in the host-side image file immediately -- the host can read it at any moment,
+# while the guest is still running, with no sync and no cooperation from the guest. Falling
+# back to a path on the target root is honest but weaker: the guest's page cache means the
+# host cannot see it until something syncs, so the fallback is clearly labelled in every line
+# as WRITEBEHIND.
+#
+# This adds appends and two timestamp reads per package. It changes no extraction, ordering,
+# compression or filesystem behaviour.
+instlog() {
+    if [ -n "${INSTLOG_DIR:-}" ] && [ -d "${INSTLOG_DIR:-}" ]; then
+        printf '%s\n' "$*" >> "$INSTLOG_DIR/clay-install.log"
+    fi
+}
+instlog_t0=""
+instlog_now() { date +%s 2>/dev/null || echo 0; }
+# Elapsed milliseconds between two instlog_now values, without bc.
+instlog_ms() { echo $(( ($1 - $2) * 1000 )); }
+
+# An EXIT trap, not a success-only record. The question this exists to answer is "did the
+# installer stop, and where", and a record written only on success cannot answer it -- a crash
+# or an exit() would leave no trace at all, which is exactly the case we are trying to see.
+# Recording $? on the way out costs nothing and distinguishes "exited" from "stopped".
+instlog_rc_recorded=0
+clay_install_exit_trap() {
+    _rc=$?
+    [ "$instlog_rc_recorded" = 1 ] && return 0
+    instlog_rc_recorded=1
+    if [ "$_rc" = 0 ]; then instlog "INSTALL_EXIT rc=0"; else instlog "INSTALL_FAILED rc=$_rc"; fi
+}
+trap clay_install_exit_trap EXIT
+
 run() {
     if [ "$dry_run" -eq 1 ]; then
         printf '  DRY-RUN  %s\n' "$*"
@@ -246,6 +290,7 @@ cleanup() {
 trap cleanup EXIT
 
 # --- 2. partition table -----------------------------------------------------------------
+instlog "INSTALL_START target=$target packages_dir=$packages_dir root=$mount_root"
 say "==> partitioning $target"
 # A GPT protective MBR plus two partitions. The start/size are explicit rather than
 # percentages: percentages are computed by libfdisk against a table that does not exist
@@ -484,9 +529,14 @@ else
     _total=$(wc -l < "$order")
     while read -r pkg; do
         [ -f "$pkg" ] || continue
+        _bn=$(basename "$pkg")
+        _t0=$(instlog_now)
+        instlog "PACKAGE_START $_n/$_total $_bn t=$_t0"
         tar -xpf "$pkg" -C "$mount_root" --exclude='./.clay' --exclude='.clay' \
-            || die "extracting $(basename "$pkg") failed"
+            || { instlog "PACKAGE_FAIL $_n/$_total $_bn rc=$?"; die "extracting $_bn failed"; }
         _n=$(( _n + 1 ))
+        _t1=$(instlog_now)
+        instlog "PACKAGE_END $_n/$_total $_bn dur_s=$(( _t1 - _t0 ))"
         # EVERY package, named. Reporting every 25 was the single most expensive mistake in
         # this installer: one archive with 14k members is invisible for its whole duration, so
         # the longest step looked identical to a hang, and the log said nothing at all for tens
@@ -494,6 +544,7 @@ else
         say "  extracted $_n/$_total: $(basename "$pkg")"
     done < "$order"
     say "  extracted $_n/$_total packages"
+    instlog "EXTRACTION_COMPLETE $_n/$_total"
     rm -f "$order"
 fi
 
@@ -734,6 +785,51 @@ done
        boots, networks, and logs in, and then never starts a graphical session -- silently,
        because that guard is designed to fail quietly on a machine with no GPU."
 say "  site-policy executables deployed"
+
+# The D-Bus configuration. THE SIXTH instance of the gap above, and the only one where the
+# downstream symptom names a different program than the cause:
+#
+#     Missing configuration file in /usr/share/dbus-1/system.conf +1
+#     Exiting due to fatal error: -131        (clay-busd, on the installed disk)
+#     WARN: system bus socket exists but is not answering      (rc.boot)
+#     CLAY-WIFI-DAEMON-ERR: Failed to initialize D-Bus          (iwd)
+#
+# /usr/share/dbus-1/system.conf is site policy: mkunion.sh copies it from rootfs/ into the
+# stage, and NO package ships it -- the dbus package contains only include/ and doc/, because
+# the configuration is per-installation, not per-library. So the live image had a bus and the
+# installed root had none.
+#
+# What made this expensive is that clay-busd's own failure is invisible by construction. rc.boot
+# starts it with >/dev/null 2>&1, so the "missing configuration file" line went to /dev/null.
+# What reached the console was the socket left behind by the failed launch -- dbus-broker-launch
+# binds the socket and *then* discovers it cannot read its config, so the socket genuinely
+# existed, the rc.boot readiness probe genuinely connected to nothing, and the message named
+# the socket. Every layer above the fault was reporting accurately about itself.
+#
+# Copied as a directory glob for the same reason the LLVM libraries are: the failure mode of
+# missing one is a daemon that exits with a code that says nothing about which file, and
+# enumerating them is how the list goes stale.
+say "==> deploying the D-Bus configuration"
+dbus_conf_deployed=""
+for f in /usr/share/dbus-1/*.conf; do
+    [ -f "$f" ] || continue
+    mkdir -p "$mount_root/usr/share/dbus-1"
+    if cp -p "$f" "$mount_root$f" 2>/dev/null; then
+        dbus_conf_deployed="$dbus_conf_deployed $(basename "$f")"
+    else
+        warn "could not copy $f"
+    fi
+done
+# Verified rather than assumed. Without this check the installer reports success and the
+# machine comes up with no system bus; iwd then fails to initialise D-Bus and the only clue is
+# a WARN about a socket, which points at rc.boot rather than at this omission.
+if [ ! -s "$mount_root/usr/share/dbus-1/system.conf" ]; then
+    die "no /usr/share/dbus-1/system.conf to install: the running system has none.
+       clay-busd is started with stderr discarded, so a missing config produces only
+       'system bus socket exists but is not answering' from rc.boot and
+       'Failed to initialize D-Bus' from iwd -- neither of which names the missing file."
+fi
+say "  D-Bus configuration deployed:$dbus_conf_deployed"
 
 # Mesa's runtime shared libraries. THE FIFTH instance of this gap, and the one that
 # actually stopped the session:

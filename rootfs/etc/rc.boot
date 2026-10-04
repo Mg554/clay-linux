@@ -399,11 +399,52 @@ fi
 #
 # Not fatal on failure: a machine with no bus is degraded, not unbootable, and
 # this script's own console output is how a failure gets reported.
+
+# Replay whatever clay-busd wrote to its error log. Both failure branches below call this,
+# because both were silent about the actual cause and both are fatal to iwd in the same way.
+bus_report_failure() {
+    [ -s /tmp/clay-busd.err ] || return 0
+    echo "WARN: clay-busd said:"
+    sed 's/^/WARN:   /' /tmp/clay-busd.err
+}
+
 if [ -x /usr/bin/clay-busd ] && [ -s /etc/machine-id ]; then
     mkdir -p /run/dbus
+    # Remove any socket file left behind in the image BEFORE starting the broker. This is the
+    # whole reason the bus was unreachable on an installed disk while it worked on the live one.
+    #
+    # The image ships a socket inode at /run/dbus/system_bus_socket, an artefact of the
+    # filesystem being built with that path present. On a live boot /run is a fresh tmpfs and
+    # the artefact is gone; on an INSTALLED root /run is a real directory copied from the image,
+    # so the stale socket survives into the boot. The wait loop below tests
+    #
+    #     [ -S /run/dbus/system_bus_socket ] && break
+    #
+    # which a stale socket satisfies immediately, before clay-busd has bound anything. The loop
+    # therefore never actually waited, the readiness test then found a socket with no listener,
+    # and the result was:
+    #
+    #     WARN: system bus socket exists but is not answering
+    #     Failed to initialize D-Bus            (iwd, on the installed disk)
+    #
+    # So the presence of a file was being read as proof that the broker was up. Deleting it
+    # first makes the test mean what it says: the socket appears when, and only when, something
+    # binds it.
+    rm -f /run/dbus/system_bus_socket
+    # clay-busd's diagnostics are kept, not discarded. The bus is started in the background,
+    # so its stderr has nowhere to go; sending it to /dev/null meant that a fatal launch error
+    # was unreportable, and the only thing that reached the console was the socket the failed
+    # launch left behind. dbus-broker-launch binds the socket and only then discovers whether it
+    # can read its config, so the file existed while nothing was listening -- and the message
+    # the operator saw named the socket, not the missing config file that caused it. That is
+    # how a one-line omission cost a full install/boot/debug cycle to find.
+    #
+    # Kept in a file rather than folded into the console so a chatty broker cannot bury the boot
+    # log, and replayed only on failure so the real reason is the last thing printed.
+    : > /tmp/clay-busd.err
     /usr/bin/clay-busd --scope=system \
         --address=unix:path=/run/dbus/system_bus_socket \
-        --config=/usr/share/dbus-1/system.conf >/dev/null 2>&1 &
+        --config=/usr/share/dbus-1/system.conf 2>>/tmp/clay-busd.err &
     # Wait for the socket instead of sleeping blindly: the bus is usable the
     # moment the launcher has bound it.
     i=0
@@ -421,9 +462,11 @@ if [ -x /usr/bin/clay-busd ] && [ -s /etc/machine-id ]; then
             echo CLAY-SYSTEM-BUS-OK
         else
             echo "WARN: system bus socket exists but is not answering"
+            bus_report_failure
         fi
     else
         echo "WARN: system bus did not create its socket"
+        bus_report_failure
     fi
 else
     echo "NOTE: clay-busd or /etc/machine-id missing -- no system bus"
