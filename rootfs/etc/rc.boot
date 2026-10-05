@@ -354,36 +354,114 @@ else
     mark "CLAY-MODULES-MISSING: kernel and module tree must be from the same build"
 fi
 
-# Load the wireless drivers. These are the REAL module names, read out of the built tree:
-# modprobe takes an object name, so "ath10k" and "rtw88" fail even where the driver works,
-# because the loadable objects are ath10k_pci, rtw88_pci and the per-chip modules. Each is
-# reported individually, because "the radio did not
-# appear" is the single least informative message a boot can print, and modprobe failing
-# versus modprobe succeeding and the hardware simply not being there are entirely different
-# situations.
-for drv in iwlwifi mt76 mt7921e ath10k_pci ath10k_core ath11k_pci ath12k rtw88_pci rtw88_8821ce rtw89_pci rtw89_8852be btusb; do
-    if [ ! -d "/lib/modules/$_kver" ]; then
-        mark "CLAY-MOD-SKIP: $drv (no module tree)"
-    elif modprobe "$drv" 2>/tmp/modprobe.$drv.err; then
-        # modprobe returning 0 is NOT proof the module is live. busybox modprobe exits 0 even
-        # when the kernel refused the insert, which happened here: btusb printed a page of
-        # "Unknown symbol hci_register_dev (err -2)" and modprobe still reported success. The
-        # only evidence that counts is the module being present in lsmod.
-        if lsmod 2>/dev/null | grep -q "^${drv} "; then
-            mark "CLAY-MOD-OK: $drv"
-        else
-            mark "CLAY-MOD-FAIL: $drv -- modprobe returned 0 but the module is not loaded"
+# --- module validation ---------------------------------------------------------
+#
+# The contract being checked, stated before the check so the check cannot drift from it:
+#
+#   For every required driver module, after an explicit load attempt, the module must be
+#   LOADED -- present in /sys/module AND listed in /proc/modules -- and every dependency
+#   depmod declared for it in modules.dep must also be loaded.
+#
+# That is the whole contract. It is what "the driver is available to the kernel" means, and
+# nothing beyond it is asserted.
+#
+# WHAT WAS WRONG BEFORE, because it is the reason this block was rewritten:
+#
+# The previous check trusted `modprobe` exit status and `lsmod`, and its comment asserted that
+# "busybox modprobe exits 0 even when the kernel refused the insert". That claim was never
+# tested. It is FALSE. A controlled experiment on this exact system established:
+#
+#     modprobe ath10k_pci        -> rc 0, /sys/module/ath10k_pci PRESENT, whole chain loaded
+#     modprobe <nonexistent>     -> rc 1, "module not found"          <-- rc IS informative
+#     insmod /nonexistent.ko     -> rc 1, "can't read: No such file"
+#
+# And from a verified-empty baseline, `modprobe ath10k_pci` alone loaded ath10k_pci, ath10k_core
+# and ath. busybox modprobe DOES resolve the dependency chain. The ~386 "Unknown symbol" lines
+# that this was blamed for are transient rejections inside modprobe's own resolution, retried
+# until they succeed: they appeared in one boot out of seven and were absent from the other six,
+# while every required module was loaded on all seven. A module that is "Live" in /proc/modules
+# cannot have unresolved symbols, because its dependencies must be present to supply them.
+#
+# So the old comment described a defect that does not exist, and the real risk was the opposite
+# one: a marker whose stated rationale was wrong, which would make a future reader distrust the
+# whole boot log. The old check also had two genuine gaps. It never verified that DEPENDENCIES
+# were loaded, which is the part most likely to break silently. And it reported a missing module
+# FILE as "CLAY-MOD-ABSENT: not present on this machine (normal)" -- conflating a packaging gap
+# with a statement about hardware, which are unrelated facts.
+#
+# PASS / FAIL / UNKNOWN, defined precisely:
+#
+#   PASS     loading was attempted; the module is in /sys/module AND /proc/modules; and every
+#            dependency in modules.dep is loaded.
+#   FAIL     any of the above is false, or modprobe returned non-zero, or the module file is
+#            absent from the tree (that last is a packaging failure, and is now labelled as one
+#            rather than disguised as a hardware observation).
+#   UNKNOWN  the question cannot be asked: no module tree, or no readable modules.dep. This is
+#            never silently converted into PASS.
+#
+# The unresolved-symbol count is reported as CLAY-MOD-NOISY and deliberately does NOT affect the
+# verdict. Gating PASS on a zero error count would be asserting something that is not part of the
+# contract -- a self-healed intermediate rejection does not mean the driver failed to load, and
+# the evidence above is that it did not. Asserting beyond the contract produces a test that is
+# red for a healthy system, which is worse than no test.
+CLAY_MOD_REQUIRED="iwlwifi mt76 mt7921e ath10k_pci ath10k_core ath11k_pci ath12k rtw88_pci rtw88_8821ce rtw89_pci rtw89_8852be btusb"
+# depmod records module NAMES in modules.dep with underscores and the kernel registers them the
+# same way, so both sides must be compared underscored. Checking /proc/modules for the hyphenated
+# filename spelling finds nothing and reports a healthy module as dependency-less -- a false FAIL
+# that this rig produced once before it was corrected.
+_clay_modname() { echo "$1" | tr '-' '_'; }
+_clay_mod_loaded() { [ -d "/sys/module/$1" ] && grep -q "^$1 " /proc/modules 2>/dev/null; }
+_clay_mod_ok=0; _clay_mod_fail=0; _clay_mod_unknown=0; _clay_mod_noisy=0
+
+for drv in $CLAY_MOD_REQUIRED; do
+    if [ ! -d "/lib/modules/$_kver" ] || [ ! -r "/lib/modules/$_kver/modules.dep" ]; then
+        # Rule: missing evidence is UNKNOWN, never PASS.
+        mark "CLAY-MOD-UNKNOWN: $drv (no module tree or unreadable modules.dep; cannot determine)"
+        _clay_mod_unknown=$((_clay_mod_unknown + 1))
+        continue
+    fi
+
+    if [ -z "$(find "/lib/modules/$_kver" -name "$drv.ko" 2>/dev/null | head -1)" ]; then
+        # A packaging fact, stated as one. The previous marker called this "not present on this
+        # machine (normal)", implying a hardware observation it had not made.
+        mark "CLAY-MOD-NOFILE: $drv -- no $drv.ko under /lib/modules/$_kver (packaging gap, not a hardware statement)"
+        _clay_mod_fail=$((_clay_mod_fail + 1))
+        continue
+    fi
+
+    modprobe "$drv" 2>"/tmp/modprobe.$drv.err"
+    _clay_mod_rc=$?
+
+    if _clay_mod_loaded "$drv"; then
+        _clay_depmiss=""
+        for _clay_depline in $(grep "/$(_clay_modname "$drv")\.ko:" "/lib/modules/$_kver/modules.dep" 2>/dev/null | cut -d: -f2); do
+            for _clay_d in $_clay_depline; do
+                _clay_h=$(_clay_modname "$(echo "$_clay_d" | sed 's#.*/##; s#\.ko$##')")
+                _clay_mod_loaded "$_clay_h" || _clay_depmiss="$_clay_depmiss $_clay_h"
+            done
+        done
+        if [ -n "$_clay_depmiss" ]; then
+            mark "CLAY-MOD-FAIL: $drv is loaded but its declared dependencies are not:$_clay_depmiss"
+            _clay_mod_fail=$((_clay_mod_fail + 1))
+            continue
         fi
+        mark "CLAY-MOD-OK: $drv"
+        _clay_mod_ok=$((_clay_mod_ok + 1))
+        # Diagnostic only. Counts errors logged for THIS module that self-healed.
+        _clay_n=$(dmesg 2>/dev/null | grep -c "\] $drv: Unknown symbol")
+        if [ "$_clay_n" -gt 0 ]; then
+            mark "CLAY-MOD-NOISY: $drv loaded, but $_clay_n unresolved-symbol error(s) were logged for it during resolution; self-healed, verdict unaffected"
+            _clay_mod_noisy=$((_clay_mod_noisy + 1))
+        fi
+    elif [ "$_clay_mod_rc" -ne 0 ]; then
+        mark "CLAY-MOD-FAIL: $drv -- modprobe rc=$_clay_mod_rc and the module is not loaded: $(tr '\n' ' ' < "/tmp/modprobe.$drv.err" 2>/dev/null | cut -c1-80)"
+        _clay_mod_fail=$((_clay_mod_fail + 1))
     else
-        # ENOENT here is the normal case on a machine with no hardware for that driver, and
-        # calling it a failure would make every boot look broken. Anything else is real.
-        if grep -qi "No such file or directory\|not found" /tmp/modprobe.$drv.err 2>/dev/null; then
-            mark "CLAY-MOD-ABSENT: $drv not present on this machine (normal)"
-        else
-            mark "CLAY-MOD-FAIL: $drv -- $(tr "\n" " " < /tmp/modprobe.$drv.err 2>/dev/null | cut -c1-90)"
-        fi
+        mark "CLAY-MOD-FAIL: $drv -- modprobe rc=0 but the module is not loaded"
+        _clay_mod_fail=$((_clay_mod_fail + 1))
     fi
 done
+mark "CLAY-MOD-SUMMARY: ok=$_clay_mod_ok fail=$_clay_mod_fail unknown=$_clay_mod_unknown noisy=$_clay_mod_noisy of $(echo $CLAY_MOD_REQUIRED | wc -w) required"
 
 # Wireless bring-up, Phase B1. Reported separately from CLAY-NET-OK on purpose: the wired
 # path works and has worked since Phase 12, and a machine with no radio must not be made to
