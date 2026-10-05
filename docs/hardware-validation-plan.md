@@ -38,15 +38,23 @@ test has an observed result.
 
 ### 1. Wi-Fi — P0, and currently **doubly blocked**
 
-Blocked by two independent defects, in order:
+**The software blocker that was assumed here has been refuted.**
+`docs/module-loader-investigation.md` measured it: `busybox modprobe` **does** honour
+`modules.dep`. From a verified-empty baseline, `modprobe ath10k_pci` alone loads the entire
+three-module chain. All 12 required modules load, with every declared dependency, on 9 of 9
+clean boots — including the boots that emitted the ~386 `Unknown symbol` lines. Those lines are
+transient, self-healing rejections inside the loader's dependency resolution.
 
-1. **Module ordering (software).** `busybox modprobe` does not honour `modules.dep`, so
-   `mt7921e`, `ath10k_pci`, `ath11k_pci`, `rtw88_*`, `rtw89_*` and `btusb` all fail on first
-   load with 386 `Unknown symbol` errors. A radio will enumerate at the PCI level and then
-   produce **no driver**, so `ip link` will show nothing and the failure will look like "no
-   network". This must be fixed and re-verified in QEMU *before* the lab is booked, or the lab
-   session will be wasted diagnosing a known software bug.
-2. **Radio association.** Genuinely untestable without a radio and an AP.
+So Wi-Fi is blocked by **one** thing, not two:
+
+1. **Radio association.** Genuinely untestable without a radio and an AP. `MT7921E` additionally
+   has no upstream firmware at all and can never work; that is a hardware-compatibility fact and
+   not a module problem.
+
+The lab is therefore **no longer blocked** by a known software defect. One caveat carries over:
+the ~386 error lines appear in some boots and not others, so a hardware session that sees them
+should check `lsmod` before concluding the driver failed — the end state has been correct every
+time.
 
 Minimum hardware matrix — at least one device from **each** family CLAY ships drivers for,
 because each has a distinct dependency chain and a distinct firmware layout:
@@ -114,8 +122,10 @@ Test: CPU governor behaviour, frequency scaling, and battery status on a laptop.
 
 ## Lab prerequisites before the first session
 
-1. The module-ordering P0 is fixed and re-verified **in QEMU**. Non-negotiable.
-2. `CLAY-MOD-OK` reports truthfully, so a driver that fails to load says so.
+1. ~~The module-ordering P0 is fixed~~ — **no longer applicable; the premise was refuted by
+   measurement.** Module loading is verified working across 9 clean boots.
+2. `CLAY-MOD-OK` reports truthfully — **done.** The validation was redesigned around a stated
+   contract and demonstrated to produce FAIL and UNKNOWN, not just PASS.
 3. A scripted capture harness that records serial **and** a durable on-disk log, because
    kernel printk destroys console markers by interleaving mid-token.
 4. At least two machines, so a failed flash can be recovered.

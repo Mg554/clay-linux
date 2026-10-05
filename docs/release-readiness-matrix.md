@@ -44,12 +44,23 @@ CLAY's minimum viable release, as measured by this audit, is:
 Everything else — browser, display manager, ISO, package *updates* — is P2 or P3 and is
 **not** on the critical path. No implementation of those is authorised by this document.
 
-Two hard prerequisites for calling anything shippable, both currently unmet:
+Prerequisite 1 is **MET and was previously reported as unmet in error**: every wireless driver
+does load, with all declared dependencies, on every clean boot measured — see
+`docs/module-loader-investigation.md`, which retracts the earlier claim.
 
-1. **Every wireless driver must load.** It does not (see KERNEL/MODULES). A laptop is the
-   target platform and none of the 6 Wi-Fi families load on first boot.
-2. **The kernel's module loading must be trustworthy.** `CLAY-MOD-OK` currently reports PASS
-   for modules the kernel rejected in the same boot.
+Prerequisite 2 is **now met**: the module validation was redesigned to state its contract and
+demonstrated to fail, not merely to pass.
+
+What genuinely remains unmet, and is what should gate a release:
+
+1. **No physical radio has ever been validated.** Module *loading* is proven; *association*,
+   firmware matching and driver behaviour against real silicon are UNKNOWN and cannot be
+   resolved without hardware.
+2. **Package signatures are generated and never verified.** `clay-install` performs no
+   signature check, so the supply chain is unauthenticated while appearing verified.
+3. **No privilege path for an ordinary user** (no PAM, no sudo/doas) and **no recovery path**.
+   Both are desktop-usability blockers.
+4. **No reproducible-build check and no SBOM.**
 
 ---
 
@@ -71,7 +82,8 @@ Two hard prerequisites for calling anything shippable, both currently unmet:
 
 | Subsystem | P | STATUS | EVIDENCE | TEST METHOD | BLOCKER | NEXT TEST |
 |---|---|---|---|---|---|---|
-| **Kernel module loading** | **P0** | **FAIL — NOT FIXED, highest priority** | 386 `Unknown symbol ... (err -2)` lines on every boot. `ath10k_pci`, `ath11k_pci`, `btusb`, `mt7921e`, `rtw88_8821ce`, `rtw88_pci`, `rtw89_8852be`, `rtw89_pci` all fail on first modprobe | Live guest: `modprobe` each dependency library **alone** → all `ok`; then `modprobe` the driver → `modprobe-rc0`, `in-lsmod=1`, and all appear in `ls /sys/module` | `modprobe` is busybox (`/usr/bin/modprobe -> busybox`) and **does not honour `modules.dep` dependency ordering**. `modules.dep` itself is correct and complete — verified on the host: all 21 declared deps exist on disk, and re-running `depmod` reproduces the same file | **This blocks Wi-Fi and Bluetooth entirely on real hardware.** Fix: load modules in dependency order (topological walk of `modules.dep`), or ship kmod |
+| **Kernel module loading** | **P0 (retracted)** | **NO DEFECT — premise refuted** | 9 clean boots: 12/12 required modules loaded with every declared dependency, **including the boots that emitted 386 `Unknown symbol` errors**. From a verified-empty baseline, `modprobe ath10k_pci` alone loads the whole three-module chain (rc 0, no stderr). Control: `modprobe <nonexistent>` → rc 1 "module not found", so the exit status *is* informative | `debugfs` read of a guest-written evidence disk; 5-boot clean reproduction; deliberate baseline removal then reload | **None.** See `docs/module-loader-investigation.md` | The residual, still-open item is the *intermittent* error storm (0 or 386 lines across identical boots, most consistent with a race between rc.boot's loop and kernel autoloading). Not confirmed, and it does not affect the end state |
+| **Unresolved-symbol error noise** | P2 | **OPEN — not a functional defect** | Emitted in 2 of 9 boots, ~386 lines, always self-healing. A healthy boot looks catastrophically broken, which is what sent this project chasing a phantom P0 | Same evidence as above | Mechanism unconfirmed; needs loader-internal instrumentation | Fix for diagnosability only |
 | **Boot-marker truthfulness** | **P0** | **FAIL — NOT FIXED** | The same 8 modules that emit `Unknown symbol` errors also emit `CLAY-MOD-OK`. 12 `CLAY-MOD-OK` lines on a boot with 386 module load failures | Read `CLAY-MOD-*` and `Unknown symbol` lines from one boot log, ordered by position | `CLAY-MOD-OK` trusts `modprobe` exit status **and** `lsmod`, and busybox `modprobe` returns 0 on a module the kernel rejected | Make `CLAY-MOD-OK` require the driver to be present in `/sys/module` *and* to have registered its expected bus/PHY, and emit `CLAY-MOD-FAIL` otherwise |
 | **Boot-marker durability** | P1 | **FIXED — verified 5/5** | Marker observed as `CLAY-SESSION-R[ 11.698604] ath10k_pci: Unknown symbol …` / `EADY (sway IPC s…` — never contiguous on the wire | Single boot, kernel printk interleaving userspace on the same tty | Root cause: kernel console spam interleaves **by the byte**; de-interleaving is impossible because it happens mid-token | `rc.boot` and `clay-session-run` append every marker to `/var/log/clay-boot.log`; the harness reads it from the installed disk with `debugfs`. 31 lines read from disk on all 5 cycles |
 
