@@ -1,7 +1,22 @@
 # CLAY Release Readiness Matrix
 
-Status: **audit in progress — Phase 1 regression running**
+Status: **Phase 1 complete — 5/5 consecutive clean cycles. Phase 2 audit delivered.**
 Generated: 2026-10-05
+
+## Phase 1 result: 5/5
+
+| Cycle | Result | Wall | Durable boot log | Markers | WARN |
+|---|---|---|---|---|---|
+| 1 | PASS | 856 s | 31 lines | 14 | 0 |
+| 2 | PASS | 866 s | 31 lines | 14 | 0 |
+| 3 | PASS | 1018 s | 31 lines | 14 | 0 |
+| 4 | PASS | 829 s | 31 lines | 14 | 0 |
+| 5 | PASS | 870 s | 31 lines | 14 | 0 |
+
+Each cycle is a complete wipe → install → standalone cold boot, asserting: `INSTALL_EXIT rc=0`,
+144/144 `PACKAGE_END`, `e2fsck rc=0`, the four release-gating markers read from
+**`/var/log/clay-boot.log` on the installed disk**, a `GetId` round-trip for the bus, iwd's
+`net.connman.iwd` bus registration, and zero WARN lines. Serial is corroboration only.
 
 Every row states what was *observed*, not what is intended. A row is PASS only when the
 evidence is a real end-to-end check. "The daemon started" is explicitly not accepted as
@@ -56,9 +71,9 @@ Two hard prerequisites for calling anything shippable, both currently unmet:
 
 | Subsystem | P | STATUS | EVIDENCE | TEST METHOD | BLOCKER | NEXT TEST |
 |---|---|---|---|---|---|---|
-| **Kernel module loading** | **P0** | **FAIL** | 386 `Unknown symbol ... (err -2)` lines on every boot. `ath10k_pci`, `ath11k_pci`, `btusb`, `mt7921e`, `rtw88_8821ce`, `rtw88_pci`, `rtw89_8852be`, `rtw89_pci` all fail on first modprobe | Live guest: `modprobe` each dependency library **alone** → all `ok`; then `modprobe` the driver → `modprobe-rc0`, `in-lsmod=1`, and all appear in `ls /sys/module` | `modprobe` is busybox (`/usr/bin/modprobe -> busybox`) and **does not honour `modules.dep` dependency ordering**. `modules.dep` itself is correct and complete — verified on the host: all 21 declared deps exist on disk, and re-running `depmod` reproduces the same file | **This blocks Wi-Fi and Bluetooth entirely on real hardware.** Fix: load modules in dependency order (topological walk of `modules.dep`), or ship kmod |
-| **Boot-marker truthfulness** | **P0** | **FAIL** | The same 8 modules that emit `Unknown symbol` errors also emit `CLAY-MOD-OK`. 12 `CLAY-MOD-OK` lines on a boot with 386 module load failures | Read `CLAY-MOD-*` and `Unknown symbol` lines from one boot log, ordered by position | `CLAY-MOD-OK` trusts `modprobe` exit status **and** `lsmod`, and busybox `modprobe` returns 0 on a module the kernel rejected | Make `CLAY-MOD-OK` require the driver to be present in `/sys/module` *and* to have registered its expected bus/PHY, and emit `CLAY-MOD-FAIL` otherwise |
-| **Boot-marker durability** | P1 | **FIXED, verifying** | Marker observed as `CLAY-SESSION-R[ 11.698604] ath10k_pci: Unknown symbol …` / `EADY (sway IPC s…` — never contiguous on the wire | Single boot, kernel printk interleaving userspace on the same tty | Root cause: kernel console spam interleaves **by the byte**; de-interleaving is impossible because it happens mid-token | `rc.boot` now appends every marker to `/var/log/clay-boot.log`; harness reads it from the installed disk with `debugfs`. Verifying in the 5-cycle run |
+| **Kernel module loading** | **P0** | **FAIL — NOT FIXED, highest priority** | 386 `Unknown symbol ... (err -2)` lines on every boot. `ath10k_pci`, `ath11k_pci`, `btusb`, `mt7921e`, `rtw88_8821ce`, `rtw88_pci`, `rtw89_8852be`, `rtw89_pci` all fail on first modprobe | Live guest: `modprobe` each dependency library **alone** → all `ok`; then `modprobe` the driver → `modprobe-rc0`, `in-lsmod=1`, and all appear in `ls /sys/module` | `modprobe` is busybox (`/usr/bin/modprobe -> busybox`) and **does not honour `modules.dep` dependency ordering**. `modules.dep` itself is correct and complete — verified on the host: all 21 declared deps exist on disk, and re-running `depmod` reproduces the same file | **This blocks Wi-Fi and Bluetooth entirely on real hardware.** Fix: load modules in dependency order (topological walk of `modules.dep`), or ship kmod |
+| **Boot-marker truthfulness** | **P0** | **FAIL — NOT FIXED** | The same 8 modules that emit `Unknown symbol` errors also emit `CLAY-MOD-OK`. 12 `CLAY-MOD-OK` lines on a boot with 386 module load failures | Read `CLAY-MOD-*` and `Unknown symbol` lines from one boot log, ordered by position | `CLAY-MOD-OK` trusts `modprobe` exit status **and** `lsmod`, and busybox `modprobe` returns 0 on a module the kernel rejected | Make `CLAY-MOD-OK` require the driver to be present in `/sys/module` *and* to have registered its expected bus/PHY, and emit `CLAY-MOD-FAIL` otherwise |
+| **Boot-marker durability** | P1 | **FIXED — verified 5/5** | Marker observed as `CLAY-SESSION-R[ 11.698604] ath10k_pci: Unknown symbol …` / `EADY (sway IPC s…` — never contiguous on the wire | Single boot, kernel printk interleaving userspace on the same tty | Root cause: kernel console spam interleaves **by the byte**; de-interleaving is impossible because it happens mid-token | `rc.boot` and `clay-session-run` append every marker to `/var/log/clay-boot.log`; the harness reads it from the installed disk with `debugfs`. 31 lines read from disk on all 5 cycles |
 
 ## 3. NOT VALIDATED — no evidence either way
 
