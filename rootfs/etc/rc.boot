@@ -2,7 +2,41 @@
 # rc.boot — boot logic for the installed CLAY system (child of clay-init,
 # or legacy PID-1 fallback on images without /sbin/init).
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
-echo CLAY-INSTALLED-ROOT-OK
+# mark() -- emit a boot marker to the console AND to a durable log.
+#
+# The console alone is not a trustworthy channel for these markers, and this is not a
+# hypothetical concern. The kernel writes to the same serial console with its own timestamps,
+# and the two streams are interleaved BY THE BYTE. A marker came out as:
+#
+#     clay-session-run: CLAY-SESSION-R[   11.698604] ath10k_pci: Unknown symbol ath10k_ce_a
+#     EADY (sway IPC s[   11.702900] ath10k_pci: Unknown symbol ath10k_warn (err -2)
+#
+# "CLAY-SESSION-READY" was never present on the wire in any contiguous form. The subsystem was
+# fine; the evidence was destroyed in transit. No amount of harness cleverness recovers a
+# marker the kernel has overwritten, and de-interleaving cannot work because the interleaving
+# happens mid-token.
+#
+# The volume of kernel output that caused it was itself a defect (386 unresolved-symbol errors
+# during module load), so that will be fixed at the source. But a marker that only exists on a
+# console shared with kernel printk is fragile by construction, and the same reasoning already
+# applies to the installer, whose state log lives on its own disk for exactly this reason.
+#
+# Appended to /var/log/clay-boot.log, which is on the installed disk, so the host can read the
+# boot result with debugfs without depending on a serial connection at all. Console output is
+# unchanged: the log is additional, never a replacement.
+mark() {
+    printf '%s\n' "$*"
+    printf '%s\n' "$*" >> "$_clay_boot_log" 2>/dev/null || true
+}
+# /var/log is created explicitly rather than assumed. If it is missing, every append fails
+# silently, the durable log never appears, and the boot looks unverifiable from the host -- a
+# failure mode that would be easy to misread as "the disk did not get written" when in fact
+# only the log directory was absent.
+mkdir -p /var/log 2>/dev/null || true
+_clay_boot_log=/var/log/clay-boot.log
+: > "$_clay_boot_log" 2>/dev/null || true
+
+mark CLAY-INSTALLED-ROOT-OK
 
 # Phase 8: the image ships root-owned (the chroot userns build maps every
 # staged file to uid 0). The system is real now, so give each named user
@@ -91,10 +125,10 @@ done
 pty_final=$(stat -c '%a' /dev/pts/ptmx 2>/dev/null || echo absent)
 case "$pty_final" in
     666*)
-        echo "CLAY-PTMX-OK (pts/ptmx=$pty_final, /dev/ptmx -> $(readlink /dev/ptmx 2>/dev/null))"
+        mark "CLAY-PTMX-OK (pts/ptmx=$pty_final, /dev/ptmx -> $(readlink /dev/ptmx 2>/dev/null))"
         ;;
     *)
-        echo "CLAY-PTMX-FAIL (pts/ptmx=$pty_final after $pty_tries tries)"
+        mark "CLAY-PTMX-FAIL (pts/ptmx=$pty_final after $pty_tries tries)"
         echo "  no unprivileged process can allocate a PTY; no terminal emulator will work"
         ;;
 esac
@@ -124,12 +158,12 @@ if [ -x /usr/lib/systemd/systemd-udevd ] && [ -x /usr/bin/udevadm ]; then
     udevadm trigger --action=add >/dev/null 2>&1
     udevadm settle --timeout=15 >/dev/null 2>&1
     if [ -d /run/udev/data ] && [ -n "$(ls -A /run/udev/data 2>/dev/null)" ]; then
-        echo CLAY-UDEV-OK
+        mark CLAY-UDEV-OK
     else
-        echo "WARN: udevd started but /run/udev/data is empty (PipeWire will not see sound cards)"
+        mark "WARN: udevd started but /run/udev/data is empty (PipeWire will not see sound cards)"
     fi
 else
-    echo "NOTE: udevd not installed -- PipeWire will not enumerate ALSA hardware"
+    mark "NOTE: udevd not installed -- PipeWire will not enumerate ALSA hardware"
 fi
 
 # /etc/machine-id -- the D-Bus bus derives its identity from this, and
@@ -146,9 +180,9 @@ if [ ! -s /etc/machine-id ]; then
         mkdir -p /var/lib/dbus
         cp -f /etc/machine-id /var/lib/dbus/machine-id
         chmod 444 /var/lib/dbus/machine-id
-        echo CLAY-MACHINEID-OK
+        mark CLAY-MACHINEID-OK
     else
-        echo "WARN: could not generate /etc/machine-id (dbus-uuidgen missing?)"
+        mark "WARN: could not generate /etc/machine-id (dbus-uuidgen missing?)"
     fi
 fi
 
@@ -264,7 +298,7 @@ mkdir -p /run/chrony /var/log/chrony
 # 1-in-3 failure was the one stream thrown away. A daemon that starts cleanly
 # says nothing, so nothing is printed; a daemon that fails says exactly why.
 if ! chronyd 2>/tmp/chronyd.err; then
-    echo CLAY-CHRONY-START-FAIL: $(head -1 /tmp/chronyd.err 2>/dev/null)
+    mark CLAY-CHRONY-START-FAIL: $(head -1 /tmp/chronyd.err 2>/dev/null)
 fi
 # Bounded wait for the control socket, because "chronyd started" is a claim worth
 # checking rather than assuming. CLAY-CHRONY-OK or CLAY-CHRONY-FAIL, 60s ceiling.
@@ -275,13 +309,13 @@ while [ $i -lt 60 ]; do
     sleep 1
 done
 if [ "$i" -ge 60 ]; then
-    echo CLAY-CHRONY-FAIL
+    mark CLAY-CHRONY-FAIL
     # Print chronyd's own error, not just the verdict. A boot that says FAIL and nothing
     # else is a report that cannot be acted on, and this one already cost a phase to be
     # diagnosable.
     sed 's/^/CLAY-CHRONY-ERR: /' /tmp/chronyd.err 2>/dev/null | head -4
 else
-    echo CLAY-CHRONY-OK
+    mark CLAY-CHRONY-OK
 fi
 
 # Firmware transparency. Phase B1 introduces radios, and a radio with no blob and a radio
@@ -293,12 +327,12 @@ fi
 # disturb the Ethernet path that already works. This prints the truth and continues.
 fwmiss=$(dmesg 2>/dev/null | grep -iE "firmware: (failed to load|request)|Direct firmware load for .* failed" | head -6)
 if [ -n "$fwmiss" ]; then
-    echo "CLAY-FW-MISSING: the kernel asked for firmware this image does not carry:"
+    mark "CLAY-FW-MISSING: the kernel asked for firmware this image does not carry:"
     printf '%s\n' "$fwmiss" | sed 's/^/CLAY-FW-MISSING:   /'
-    echo "CLAY-FW-MISSING: a missing blob and a missing driver look identical -- both mean"
-    echo "CLAY-FW-MISSING: the interface never appears. Check the driver before the blobs."
+    mark "CLAY-FW-MISSING: a missing blob and a missing driver look identical -- both mean"
+    mark "CLAY-FW-MISSING: the interface never appears. Check the driver before the blobs."
 else
-    echo "CLAY-FW-NONE-MISSING: no unsatisfied firmware requests in the kernel log"
+    mark "CLAY-FW-NONE-MISSING: no unsatisfied firmware requests in the kernel log"
 fi
 
 # MODULE LOADING, and it comes first because as of Phase A2 every wireless driver is a module.
@@ -314,10 +348,10 @@ fi
 # failure when it is absent is total rather than partial: nothing loads, silently.
 _kver=$(uname -r)
 if [ -d "/lib/modules/$_kver" ]; then
-    echo "CLAY-MODULES: /lib/modules/$_kver present, $(find /lib/modules/$_kver -name \*.ko\* 2>/dev/null | wc -l) modules, modules.dep $(wc -l < /lib/modules/$_kver/modules.dep 2>/dev/null || echo 0) entries"
+    mark "CLAY-MODULES: /lib/modules/$_kver present, $(find /lib/modules/$_kver -name \*.ko\* 2>/dev/null | wc -l) modules, modules.dep $(wc -l < /lib/modules/$_kver/modules.dep 2>/dev/null || echo 0) entries"
 else
-    echo "CLAY-MODULES-MISSING: no /lib/modules/$_kver -- no module can load on this system"
-    echo "CLAY-MODULES-MISSING: kernel and module tree must be from the same build"
+    mark "CLAY-MODULES-MISSING: no /lib/modules/$_kver -- no module can load on this system"
+    mark "CLAY-MODULES-MISSING: kernel and module tree must be from the same build"
 fi
 
 # Load the wireless drivers. These are the REAL module names, read out of the built tree:
@@ -329,24 +363,24 @@ fi
 # situations.
 for drv in iwlwifi mt76 mt7921e ath10k_pci ath10k_core ath11k_pci ath12k rtw88_pci rtw88_8821ce rtw89_pci rtw89_8852be btusb; do
     if [ ! -d "/lib/modules/$_kver" ]; then
-        echo "CLAY-MOD-SKIP: $drv (no module tree)"
+        mark "CLAY-MOD-SKIP: $drv (no module tree)"
     elif modprobe "$drv" 2>/tmp/modprobe.$drv.err; then
         # modprobe returning 0 is NOT proof the module is live. busybox modprobe exits 0 even
         # when the kernel refused the insert, which happened here: btusb printed a page of
         # "Unknown symbol hci_register_dev (err -2)" and modprobe still reported success. The
         # only evidence that counts is the module being present in lsmod.
         if lsmod 2>/dev/null | grep -q "^${drv} "; then
-            echo "CLAY-MOD-OK: $drv"
+            mark "CLAY-MOD-OK: $drv"
         else
-            echo "CLAY-MOD-FAIL: $drv -- modprobe returned 0 but the module is not loaded"
+            mark "CLAY-MOD-FAIL: $drv -- modprobe returned 0 but the module is not loaded"
         fi
     else
         # ENOENT here is the normal case on a machine with no hardware for that driver, and
         # calling it a failure would make every boot look broken. Anything else is real.
         if grep -qi "No such file or directory\|not found" /tmp/modprobe.$drv.err 2>/dev/null; then
-            echo "CLAY-MOD-ABSENT: $drv not present on this machine (normal)"
+            mark "CLAY-MOD-ABSENT: $drv not present on this machine (normal)"
         else
-            echo "CLAY-MOD-FAIL: $drv -- $(tr "\n" " " < /tmp/modprobe.$drv.err 2>/dev/null | cut -c1-90)"
+            mark "CLAY-MOD-FAIL: $drv -- $(tr "\n" " " < /tmp/modprobe.$drv.err 2>/dev/null | cut -c1-90)"
         fi
     fi
 done
@@ -365,20 +399,20 @@ wifis=$(ls /sys/class/net/ 2>/dev/null | while read -r n; do
     fi
 done)
 if [ -z "$wifis" ]; then
-    echo "CLAY-WIFI-NONE: no wireless interface present"
-    echo "CLAY-WIFI-NONE: drivers are loaded; there is simply no radio on this machine."
-    echo "CLAY-WIFI-NONE: QEMU and most VMs present no wireless device, so this is expected."
+    mark "CLAY-WIFI-NONE: no wireless interface present"
+    mark "CLAY-WIFI-NONE: drivers are loaded; there is simply no radio on this machine."
+    mark "CLAY-WIFI-NONE: QEMU and most VMs present no wireless device, so this is expected."
 else
     for w in $wifis; do
         drv=$(basename "$(readlink -f "/sys/class/net/$w/device/driver" 2>/dev/null)" 2>/dev/null)
-        echo "CLAY-WIFI-IF: $w driver=${drv:-unknown}"
+        mark "CLAY-WIFI-IF: $w driver=${drv:-unknown}"
         # A radio that is DOWN is a different problem from a radio with no firmware, and
         # conflating the two is how a working card gets reported as broken.
         if ip link show "$w" 2>/dev/null | grep -q 'state DOWN'; then
             if ip link set "$w" up 2>/dev/null; then
-                echo "CLAY-WIFI-UP: $w"
+                mark "CLAY-WIFI-UP: $w"
             else
-                echo "CLAY-WIFI-UP-FAIL: $w could not be brought up"
+                mark "CLAY-WIFI-UP-FAIL: $w could not be brought up"
             fi
         fi
     done
@@ -386,9 +420,9 @@ fi
 
 if ip -4 addr show eth0 | grep -q 'inet '; then
     ip -4 addr show eth0 | grep 'inet '
-    echo CLAY-NET-OK
+    mark CLAY-NET-OK
 else
-    echo CLAY-NET-FAIL
+    mark CLAY-NET-FAIL
 fi
 
 # --- system D-Bus bus (Phase 14) ----------------------------------------------
@@ -404,72 +438,89 @@ fi
 # because both were silent about the actual cause and both are fatal to iwd in the same way.
 bus_report_failure() {
     [ -s /tmp/clay-busd.err ] || return 0
-    echo "WARN: clay-busd said:"
+    mark "WARN: clay-busd said:"
     sed 's/^/WARN:   /' /tmp/clay-busd.err
 }
 
 if [ -x /usr/bin/clay-busd ] && [ -s /etc/machine-id ]; then
     mkdir -p /run/dbus
-    # Remove any socket file left behind in the image BEFORE starting the broker. This is the
-    # whole reason the bus was unreachable on an installed disk while it worked on the live one.
+    # Readiness is ASKED, not INFERRED.
     #
-    # The image ships a socket inode at /run/dbus/system_bus_socket, an artefact of the
-    # filesystem being built with that path present. On a live boot /run is a fresh tmpfs and
-    # the artefact is gone; on an INSTALLED root /run is a real directory copied from the image,
-    # so the stale socket survives into the boot. The wait loop below tests
+    # This block previously did two things, and both were answered by the FILESYSTEM:
     #
-    #     [ -S /run/dbus/system_bus_socket ] && break
+    #     rm -f /run/dbus/system_bus_socket
+    #     /usr/bin/clay-busd ... &
+    #     while [ $i -lt 50 ]; do [ -S /run/dbus/system_bus_socket ] && break; ...; done
+    #     if [ -S /run/dbus/system_bus_socket ]; then
+    #         if dbus-send ... GetId; then OK; else "socket exists but is not answering"; fi
+    #     else
+    #         "system bus did not create its socket"
+    #     fi
     #
-    # which a stale socket satisfies immediately, before clay-busd has bound anything. The loop
-    # therefore never actually waited, the readiness test then found a socket with no listener,
-    # and the result was:
+    # and neither question was "is the bus usable". dbus-broker-launch creates and binds that
+    # socket as its first act and only afterwards opens its config, so the inode is present
+    # during the window in which the bus is guaranteed NOT to work -- and it stays present
+    # indefinitely after a fatal config error, because the process exits and leaves the file
+    # behind. "The socket exists" therefore carries no information at all about the broker.
     #
-    #     WARN: system bus socket exists but is not answering
-    #     Failed to initialize D-Bus            (iwd, on the installed disk)
+    # The replacement asks the only question that matters: can a client complete a method call?
+    # GetId on org.freedesktop.DBus is the standard liveness call. It names no service that has
+    # to exist first, and dbus-daemon itself is what answers it, so a successful reply proves
+    # three separate things at once: the broker is running, it parsed its configuration, and a
+    # client can connect and get an answer. No test can pass while the bus is unusable.
     #
-    # So the presence of a file was being read as proof that the broker was up. Deleting it
-    # first makes the test mean what it says: the socket appears when, and only when, something
-    # binds it.
-    rm -f /run/dbus/system_bus_socket
-    # clay-busd's diagnostics are kept, not discarded. The bus is started in the background,
-    # so its stderr has nowhere to go; sending it to /dev/null meant that a fatal launch error
-    # was unreportable, and the only thing that reached the console was the socket the failed
-    # launch left behind. dbus-broker-launch binds the socket and only then discovers whether it
-    # can read its config, so the file existed while nothing was listening -- and the message
-    # the operator saw named the socket, not the missing config file that caused it. That is
-    # how a one-line omission cost a full install/boot/debug cycle to find.
+    # The stale socket is still removed first, but for a different reason than before: not to
+    # make a file-existence test meaningful, but because an inode shipped in an image is a file
+    # this boot's broker did not create. Leaving it behind is exactly what let a filesystem test
+    # report success, and removing it also gives the diagnostic below something honest to say.
     #
-    # Kept in a file rather than folded into the console so a chatty broker cannot bury the boot
-    # log, and replayed only on failure so the real reason is the last thing printed.
+    # clay-busd's stderr is captured rather than discarded. Started in the background it has
+    # nowhere to go, and >/dev/null 2>&1 made a fatal launch error unreportable -- the console
+    # only ever saw the socket the failed launch left behind, so the message named the socket
+    # and not the missing config file that caused it. One omission cost a full
+    # install/boot/debug cycle to find. Held in a file rather than folded into the console so a
+    # chatty broker cannot bury the boot log, and replayed only on failure so the real reason is
+    # the last thing printed.
     : > /tmp/clay-busd.err
+    rm -f /run/dbus/system_bus_socket
     /usr/bin/clay-busd --scope=system \
         --address=unix:path=/run/dbus/system_bus_socket \
         --config=/usr/share/dbus-1/system.conf 2>>/tmp/clay-busd.err &
-    # Wait for the socket instead of sleeping blindly: the bus is usable the
-    # moment the launcher has bound it.
+
+    # One predicate, used for both the wait and the verdict, so "ready" means the same thing
+    # at both points. Greps for the quoted unique-name that GetId prints; dbus-send exits 0 on
+    # a successful reply and non-zero on any failure, so the exit status alone would do, but
+    # the empty-output case is guarded explicitly because a bus that hung up mid-call can exit 0
+    # with nothing to show.
+    bus_is_up() {
+        DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket \
+            dbus-send --system --print-reply --reply-timeout=3000 \
+                --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+                org.freedesktop.DBus.GetId 2>/dev/null | grep -q '"'
+    }
     i=0
     while [ "$i" -lt 50 ]; do
-        [ -S /run/dbus/system_bus_socket ] && break
+        bus_is_up && break
         i=$((i + 1))
         sleep 1
     done
-    if [ -S /run/dbus/system_bus_socket ]; then
-        if DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket \
-            dbus-send --system --print-reply --reply-timeout=3000 \
-                --dest=org.freedesktop.DBus /org/freedesktop/DBus \
-                org.freedesktop.DBus.GetId >/dev/null 2>&1
-        then
-            echo CLAY-SYSTEM-BUS-OK
-        else
-            echo "WARN: system bus socket exists but is not answering"
-            bus_report_failure
-        fi
+    if bus_is_up; then
+        mark CLAY-SYSTEM-BUS-OK
     else
-        echo "WARN: system bus did not create its socket"
+        # Socket state is a DIAGNOSTIC here, never the verdict. "present, no reply to GetId"
+        # versus "no socket bound" separates "the broker died after binding" from "the broker
+        # never started", which are different faults with different causes. The old message
+        # reported the diagnostic AS the verdict, which is how a missing config file came to be
+        # investigated as a socket problem.
+        if [ -S /run/dbus/system_bus_socket ]; then
+            mark "WARN: system bus is not answering (socket present, no reply to GetId)"
+        else
+            mark "WARN: system bus is not answering (no socket bound)"
+        fi
         bus_report_failure
     fi
 else
-    echo "NOTE: clay-busd or /etc/machine-id missing -- no system bus"
+    mark "NOTE: clay-busd or /etc/machine-id missing -- no system bus"
 fi
 
 # iwd starts HERE, after clay-busd, and that ordering is the entire fix.
@@ -492,26 +543,70 @@ export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
 # a radio are different facts, and only one of them was being reported.
 IWD=/usr/libexec/iwd
 if [ -x "$IWD" ]; then
-    if pgrep -x iwd >/dev/null 2>&1; then
-        echo "CLAY-WIFI-DAEMON-OK: iwd already running"
+    # Readiness is the daemon's OWN claim to be serving, not the presence of a process.
+    #
+    # This used to be `sleep 2; pgrep -x iwd`. A process check proves only that a PID exists,
+    # and it was reading PASS off the one condition that matters least: iwd forks, binds its
+    # netlink socket and connects to the system bus as a CLIENT, and every one of those steps
+    # can fail after the PID appears. That is not hypothetical -- with no system bus iwd exited
+    # with "Failed to initialize D-Bus", and a pgrep taken at the wrong moment would have called
+    # that a working wireless supervisor.
+    #
+    # The real question is whether iwd has reached the bus and claimed its well-known name.
+    # A ListNames reply containing that name is an assertion BY the daemon that it is up, that
+    # its D-Bus client is connected, and that initialisation completed. It transitively proves
+    # the bus is answering too, since the call goes to org.freedesktop.DBus on that same bus. An
+    # alive-but-useless process cannot make this return success.
+    #
+    # The name is net.connman.iwd, read off a live system rather than assumed:
+    #
+    #     dbus-send --system --print-reply --dest=org.freedesktop.DBus \
+    #         /org/freedesktop/DBus org.freedesktop.DBus.ListNames
+    #     ->  string "net.connman.iwd"
+    #
+    # It was briefly written as net.wifi, on the assumption that iwd owned a name derived from
+    # the wireless stack. It does not, and the effect was a check that could never pass on any
+    # machine: every boot reported "iwd is running but never claimed net.wifi" while iwd was
+    # healthy and connected. A stricter check is not an improvement if it is stricter than the
+    # truth -- it converts a passing subsystem into a permanent false alarm, and the correct
+    # response to a red light is to check the light, not to keep staring at it.
+    iwd_is_serving() {
+        dbus-send --system --print-reply --reply-timeout=3000 \
+            --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+            org.freedesktop.DBus.ListNames 2>/dev/null | grep -q 'net\.connman\.iwd'
+    }
+    if iwd_is_serving; then
+        _iwdpid=$(pgrep -x iwd | head -1)
+        mark "CLAY-WIFI-DAEMON-OK: iwd already serving on the system bus, pid $_iwdpid"
+        mark "CLAY-WIFI-DAEMON-VERIFIED: $(readlink -f /proc/$_iwdpid/exe 2>/dev/null || echo unknown)"
     else
         "$IWD" > /tmp/iwd.log 2>&1 &
-        # Give it a moment, then verify rather than assume. A spawn that returns 0 proves
-        # nothing: iwd exits immediately if it cannot reach D-Bus or the nl80211 socket, and
-        # the log line would still have been printed.
-        sleep 2
-        if pgrep -x iwd >/dev/null 2>&1; then
+        # Bounded poll instead of a fixed sleep: stop waiting the moment it is serving, and
+        # still finish on a known deadline rather than hanging the boot.
+        i=0
+        while [ "$i" -lt 15 ]; do
+            iwd_is_serving && break
+            i=$((i + 1))
+            sleep 1
+        done
+        if iwd_is_serving; then
             _iwdpid=$(pgrep -x iwd | head -1)
-            echo "CLAY-WIFI-DAEMON-OK: iwd started, pid $_iwdpid"
-            echo "CLAY-WIFI-DAEMON-VERIFIED: $(readlink -f /proc/$_iwdpid/exe 2>/dev/null || echo unknown)"
+            mark "CLAY-WIFI-DAEMON-OK: iwd serving on the system bus as net.connman.iwd, pid $_iwdpid"
+            mark "CLAY-WIFI-DAEMON-VERIFIED: $(readlink -f /proc/$_iwdpid/exe 2>/dev/null || echo unknown)"
         else
-            echo "CLAY-WIFI-DAEMON-FAIL: iwd did not stay running"
+            # Names WHICH condition failed: alive-but-not-serving and not-alive need different
+            # investigations, and collapsing both into "did not stay running" hid that.
+            if pgrep -x iwd >/dev/null 2>&1; then
+                mark "CLAY-WIFI-DAEMON-FAIL: iwd is running but never claimed net.connman.iwd on the system bus"
+            else
+                mark "CLAY-WIFI-DAEMON-FAIL: iwd exited without ever claiming net.connman.iwd on the system bus"
+            fi
             sed 's/^/CLAY-WIFI-DAEMON-ERR: /' /tmp/iwd.log 2>/dev/null | head -6
         fi
     fi
 else
-    echo "CLAY-WIFI-NO-DAEMON: no wireless supervisor at $IWD (iwd package absent), so a radio"
-    echo "CLAY-WIFI-NO-DAEMON: could never associate even with a working driver"
+    mark "CLAY-WIFI-NO-DAEMON: no wireless supervisor at $IWD (iwd package absent), so a radio"
+    mark "CLAY-WIFI-NO-DAEMON: could never associate even with a working driver"
 fi
 
 # Phase 6: as clay-init's CHILD, just return — PID 1 spawns the console

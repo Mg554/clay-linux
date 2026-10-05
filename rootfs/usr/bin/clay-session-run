@@ -23,6 +23,12 @@ export PATH
 say() {
     echo "clay-session-run: $*"
     echo "clay-session-run: $*" > /dev/ttyS0 2>/dev/null || true
+    # Also durable. rc.boot writes its markers to /var/log/clay-boot.log, and this process
+    # starts BEFORE rc.boot has finished -- often before it has reached the bus section -- so
+    # without this the session marker existed on a console and nowhere else. That is how
+    # CLAY-SESSION-READY came to be reported absent on a boot where the session was demonstrably
+    # up: the evidence was in the guest's page cache and nowhere on the disk.
+    echo "clay-session-run: $*" >> /var/log/clay-boot.log 2>/dev/null || true
 }
 
 # --- wait for preconditions ----------------------------------------------------
