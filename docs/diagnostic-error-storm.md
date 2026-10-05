@@ -1,0 +1,206 @@
+# Diagnostic Error Storm — Classification
+
+**Status: ATTRIBUTION CONFIRMED. Internal mechanism UNKNOWN.**
+**Classification: diagnostic integrity issue. NOT a functional failure. Does not block hardware
+validation.**
+
+Date: 2026-10-05
+
+Governing rules: [`testing-principles.md`](testing-principles.md) §9.1–§9.4 (a diagnostic is not
+a functional failure; a clean result does not invalidate a diagnostic problem; no root cause
+without a reproducer).
+
+The module loader investigation is **closed** and is not reopened here. This document answers a
+narrower question: the modules load on every boot, so why does the boot log carry up to 386
+`Unknown symbol` lines on some boots and none on others?
+
+---
+
+## 1. Findings
+
+| Question | Answer | Confidence |
+|---|---|---|
+| Exact emitter | **`rc.boot`'s explicit `modprobe` loop** | **CONFIRMED** |
+| Do kernel autoloading messages originate them | **No** | **CONFIRMED** |
+| Does udev trigger another load | **No** | **CONFIRMED** |
+| Are two load attempts **concurrent** | **No — sequential retries** | **CONFIRMED** |
+| Do the messages correspond to transient failed attempts | **Yes** | **CONFIRMED** |
+| Exact timestamp / ordering | Per-module bursts, 11.03 s → 13.62 s, matching the loop order | **CONFIRMED** |
+| Why the count varies 0 ↔ 386 between identical boots | — | **UNKNOWN** |
+| Can it be reproduced deterministically | **No** | **CONFIRMED** (it is intermittent) |
+
+## 2. Evidence
+
+All captured in-guest and read from the host via `debugfs`, so serial interleaving could not
+affect the record.
+
+### 2.1 There is no wireless hardware, so the kernel has no reason to autoload
+
+```
+lspci devices matching any driver family shipped by CLAY:   (none)
+lspci total devices:                                          10
+USB devices matching those families:                          (none)
+```
+
+CLAY ships drivers for Qualcomm/Atheros, MediaTek, Realtek and Intel. **No device on this machine
+matches any of them.** The kernel calls `request_module()` when a driver needs a subsystem it
+lacks; with no matching hardware, there is nothing to trigger it.
+
+### 2.2 The kernel autoloaded nothing at all
+
+```
+kernel lines matching request_module|insmod|load_module:  count: 0
+```
+
+Not one. Whatever loaded these modules, it was not the kernel's own module autoloading.
+
+### 2.3 udev saw no wireless device
+
+```
+udevd running:                     yes
+udev database entries created:     203
+entries naming a wireless/net device: (none)
+```
+
+udev populated 203 entries and **none** of them reference `ath10k`, `mt7921`, `rtw88`, `rtw89`,
+`iwlwifi` or `bluetooth`. udev is active and is not the source.
+
+### 2.4 The bursts are sequential and follow the loop order exactly
+
+`rc.boot`'s driver list is:
+
+```
+iwlwifi mt76 mt7921e ath10k_pci ath10k_core ath11k_pci ath12k
+rtw88_pci rtw88_8821ce rtw89_pci rtw89_8852be btusb
+```
+
+Observed error bursts, in order, with no overlap between them:
+
+| Module | First | Last |
+|---|---|---|
+| `mt7921e` | 11.028859 | 11.281978 |
+| `ath10k_pci` | 11.434898 | 11.685862 |
+| `ath11k_pci` | 11.859668 | 12.238300 |
+| `rtw88_pci` | 12.670483 | 12.802958 |
+| `rtw88_8821ce` | 12.894272 | 12.910937 |
+| `rtw89_pci` | 13.015316 | 13.105736 |
+| `rtw89_8852be` | 13.264016 | 13.299090 |
+| `btusb` | 13.467518 | 13.620275 |
+
+Every burst begins after the previous one has finished, and they appear in the order the loop
+lists them. **This is a sequential loop issuing one `modprobe` at a time — it is not two callers
+racing.** A concurrent second loader would interleave timestamps inside a burst, not produce
+clean non-overlapping windows in list order.
+
+### 2.5 Each burst precedes a successful load
+
+For the representative driver, `modprobe ath10k_pci` from a verified-empty baseline:
+
+```
+exit 0, no stdout, no stderr
+dmesg delta +80, in TWO rounds:
+  round 1   52.298566 .. 52.393362
+  --- 10.5 ms gap, no interleaving ---
+  round 2   52.403929 .. 52.495758
+/sys/module/ath10k_pci: PRESENT
+/proc/modules:          ath10k_pci, ath10k_core, ath — all Live
+```
+
+The rounds are separated by ~10 ms with nothing interleaved. Sequential retry, confirmed
+numerically rather than asserted.
+
+## 3. Mechanism, and the limit of what is known
+
+**Confirmed:** the sequence per driver is *attempt → kernel rejects with unresolved symbols →
+dependencies get loaded → retry succeeds*. The emitter is `rc.boot`'s loop. The attempts are
+sequential. The end state is correct.
+
+**Not confirmed — and this is where honesty matters:** why some boots produce 386 lines and others
+produce **zero**.
+
+The same command from the same verified-empty baseline produced 80 error lines in one experiment
+and **0** in another (`dmesg delta = 0`, no new kernel output). Both ended with the module loaded.
+A deterministic loader bug cannot behave that way.
+
+Establishing the variable would require instrumenting busybox `modprobe`'s internal resolution
+order — which means reading or tracing the busybox binary, or strace-like facility CLAY does not
+currently have. **That work has not been done, so no mechanism is claimed.**
+
+The earlier suggestion that this was a race between `rc.boot` and kernel autoloading is
+**withdrawn**: §2.2 shows the kernel autoloaded nothing, and §2.4 shows the bursts are sequential
+and loop-ordered. There is no second caller in evidence. That hypothesis was offered before the
+attribution was measured, and it does not survive the measurement.
+
+## 4. Intermittency across boots
+
+| Boots | Unknown-symbol lines | Modules loaded |
+|---|---|---|
+| 5 consecutive clean boots | 0 | 12/12 |
+| 1 clean boot (dmesg control) | 0 | 12/12 |
+| 1 clean boot (experiment lab) | 386 | 12/12 |
+| 1 clean boot (marker integration) | 386 | 12/12 |
+| 1 clean boot (this attribution run) | 386 | 12/12 |
+| 1 falsifiability run | 386 (8 modules noisy) | 12/12 |
+
+**Every boot loaded every module.** The functional verdict is independent of the error count, and
+that is now demonstrated rather than asserted: boots with 386 lines and boots with 0 produce
+identical module state.
+
+## 5. Why this is a real problem anyway
+
+The system is correct. The *evidence* is not, and that is worth fixing on its own merits:
+
+A boot log containing 386 `Unknown symbol (err -2)` lines from eight drivers reads as a
+catastrophic failure. It is indistinguishable, to any reader including every future agent, from
+the kernel being unable to load its wireless stack. That is not hypothetical — **it is exactly
+what happened.** This P0 was investigated in good faith, written into the readiness matrix,
+committed, and acted upon before anyone checked whether the modules ended up loaded.
+
+So the cost of this noise was not a broken subsystem. It was an entire investigation of a healthy
+one, plus a false P0 in the project's own status documents.
+
+`CLAY-MOD-NOISY` now reports the condition truthfully — loaded, N errors logged, self-healed,
+verdict unaffected — so the log states the fact instead of implying a fault.
+
+## 6. Recommendation, not action
+
+Per the instruction not to modify the loader or drivers yet:
+
+**Worth fixing, for diagnosability only.** Loading each module's dependencies *before* the module
+itself — a topological walk of `modules.dep` instead of a flat list — would eliminate the rejected
+first attempts and with them the noise, at the cost of a few lines in `rc.boot`.
+
+**Explicitly not claimed:** that this would change any functional outcome. It would not. The
+modules already load.
+
+**Blocked on:** deciding whether the remaining intermittency is worth understanding first. If the
+count can vary between 0 and 386 for reasons not yet identified, suppressing the symptom without
+explaining it would be treating a measurement rather than a cause — which
+[`testing-principles.md`](testing-principles.md) §9.3 specifically forbids.
+
+Recommended order: instrument the resolution order → establish why the round count varies → then
+decide whether suppression is appropriate or whether the variability is itself the finding.
+
+## 7. Harness integrity
+
+| Check | Result |
+|---|---|
+| Evidence transport | Guest → virtio disk → host `debugfs`. Immune to serial interleaving |
+| `lspci` reliability | Total device count returned (10), so the tool worked; the full inventory listing did not render in capture. The **assertion** — no device matching any shipped family — is from the match query and is unaffected |
+| Host failure excluded | Preflight passed; no OOM, no stale QEMU, guest synced and unmounted before snapshot |
+| Attribution basis | Positive **and** negative controls: the absence of wireless hardware and of autoload events is what *excludes* autoloading, rather than its absence being assumed |
+
+**One rig gap, recorded rather than hidden:** the "round structure" gap-analysis subsection
+printed no output (its `grep`/`awk` pipeline did not match). The conclusion it was meant to
+support — sequential, not concurrent — is instead established by the per-module spans in §2.4
+and the 10.5 ms inter-round gap in §2.5, both of which are captured. The failed subsection is
+not load-bearing.
+
+## 8. Related
+
+- [`module-loader-investigation.md`](module-loader-investigation.md) — the closed functional
+  investigation whose false premise this noise produced
+- [`release-readiness-matrix.md`](release-readiness-matrix.md) — module loading, retracted then
+  confirmed
+- [`testing-principles.md`](testing-principles.md) — §9, why a diagnostic and a functional
+  verdict are reported separately

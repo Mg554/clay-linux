@@ -10,6 +10,12 @@ it first.
 
 ## Method note
 
+
+> **Governing document.** This document does not restate the project's testing rules; they live
+> in one place and are enforced from there: [`docs/testing-principles.md`](testing-principles.md).
+> If anything below appears to state a testing rule differently, that is a defect in this file —
+> report it rather than following the local wording.
+
 These tests must be run through the **durable log disk**, never inferred from the serial
 console. Two reasons, both observed:
 
@@ -148,8 +154,8 @@ Each row must record the state log, the exit code, and a host-side filesystem ve
 
 | | |
 |---|---|
-| **EXPECTED** | An installed-but-incomplete system must be visibly incomplete. This is the failure mode that produced `CLAY-WIFI-DAEMON-OK` for an iwd with no bus, and `CLAY-MOD-OK` for drivers the kernel rejected. |
-| **ACTUAL** | **Two real instances found and now instrumented**, both of the same shape — a subsystem reported healthy while broken: <br>• `CLAY-MOD-OK` printed for 8 modules that emitted `Unknown symbol ... (err -2)` in the same boot. <br>• `CLAY-WIFI-DAEMON-OK` previously came from `pgrep -x iwd`, which cannot distinguish a connected daemon from a doomed one. <br>Both checks now verify against the bus or the kernel rather than a PID. The module check is **still wrong** — see the matrix, it is a P0. |
+| **EXPECTED** | An installed-but-incomplete system must be visibly incomplete. This is the failure mode that produced `CLAY-WIFI-DAEMON-OK` for an iwd with no system bus — a genuine false pass, since fixed. |
+| **ACTUAL** | **One real instance found and fixed; one retracted.** `CLAY-WIFI-DAEMON-OK` was emitted from `pgrep -x iwd`, which cannot distinguish a connected daemon from a doomed one — a genuine false pass, found by reading the log instead of the marker, and now replaced by a bus probe for `net.connman.iwd`. The module case is **retracted, not fixed**: `CLAY-MOD-OK` was retired because its documented rationale was false, but the modules loaded on every single boot, so nothing was reporting a broken subsystem. See `docs/module-loader-investigation.md`. |
 | **RECOVERY** | Re-run install. |
 | **DATA LOSS** | Target partial. |
 | **BOOTABLE AFTER** | Yes — and dangerously so, which is the real risk: a partially-installed CLAY boots and looks fine. |
@@ -163,13 +169,18 @@ Each row must record the state log, the exit code, and a host-side filesystem ve
 obviously — `die`, non-zero exit, a dirty filesystem. They are comparatively low risk because
 they cannot be mistaken for success.
 
-Rows 8, 11 and 12 are the opposite: the system **boots** while something is wrong. Every real
-defect found in this phase was of that kind, and every one of them was found only because a
-marker was checked rather than assumed:
+Rows 8, 11 and 12 are the opposite: the system **boots** while something is wrong. The real
+defects found in this phase were of that kind, and every one was found only because a marker was
+checked rather than assumed — including the two cases that were later retracted:
 
-- 386 `Unknown symbol` errors behind 12 `CLAY-MOD-OK` lines
-- `CLAY-WIFI-DAEMON-OK` from `pgrep`, while iwd was failing to initialise D-Bus
-- A boot that "worked" while the system bus had no config file
+- `CLAY-WIFI-DAEMON-OK` from `pgrep`, while iwd was failing to initialise D-Bus — a genuine
+  false pass, found and fixed
+- A boot that "worked" while the system bus had no config file — a genuine false pass, found
+  and fixed
+- **Retracted:** 386 `Unknown symbol` errors "behind" 12 `CLAY-MOD-OK` lines. The error lines were
+  real and are still intermittently emitted, but the modules loaded on every boot, so no false
+  pass occurred here — only a marker whose stated rationale was untrue. Recorded rather than
+  quietly deleted, because the reasoning error is the reusable part.
 
 **The single most valuable thing this project has built is the habit of not believing a green
 marker.** That habit, not any individual fix, is what makes the system measurable.

@@ -9,6 +9,12 @@ hardening that is neither reviewed nor understood.
 
 ## Executive summary
 
+
+> **Governing document.** This document does not restate the project's testing rules; they live
+> in one place and are enforced from there: [`docs/testing-principles.md`](testing-principles.md).
+> If anything below appears to state a testing rule differently, that is a defect in this file —
+> report it rather than following the local wording.
+
 The most important result is not a vulnerability, it is an **absence**: there is no privilege
 escalation path for an ordinary user, no PAM, and no recovery path. CLAY currently cannot be
 compromised *by its own user* very easily, largely because there is very little there to

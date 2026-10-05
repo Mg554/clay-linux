@@ -12,6 +12,12 @@ CLAY has been validated exclusively under QEMU with `virtio-gpu`, `virtio-blk`, 
 radio. That environment exercises the *installer*, the *filesystem*, the *boot chain* and the
 *bus*. It cannot exercise a single physical device class. Specifically:
 
+
+> **Governing document.** This document does not restate the project's testing rules; they live
+> in one place and are enforced from there: [`docs/testing-principles.md`](testing-principles.md).
+> If anything below appears to state a testing rule differently, that is a defect in this file —
+> report it rather than following the local wording.
+
 > No radio, no Bluetooth adapter, no real GPU, no audio codec, no USB device, no NVMe/SATA/SD
 > controller, and no suspend/resume path exists inside QEMU.
 

@@ -5,6 +5,12 @@ Generated: 2026-10-05
 
 ## Phase 1 result: 5/5
 
+
+> **Governing document.** This document does not restate the project's testing rules; they live
+> in one place and are enforced from there: [`docs/testing-principles.md`](testing-principles.md).
+> If anything below appears to state a testing rule differently, that is a defect in this file —
+> report it rather than following the local wording.
+
 | Cycle | Result | Wall | Durable boot log | Markers | WARN |
 |---|---|---|---|---|---|
 | 1 | PASS | 856 s | 31 lines | 14 | 0 |
@@ -84,7 +90,7 @@ What genuinely remains unmet, and is what should gate a release:
 |---|---|---|---|---|---|---|
 | **Kernel module loading** | **P0 (retracted)** | **NO DEFECT — premise refuted** | 9 clean boots: 12/12 required modules loaded with every declared dependency, **including the boots that emitted 386 `Unknown symbol` errors**. From a verified-empty baseline, `modprobe ath10k_pci` alone loads the whole three-module chain (rc 0, no stderr). Control: `modprobe <nonexistent>` → rc 1 "module not found", so the exit status *is* informative | `debugfs` read of a guest-written evidence disk; 5-boot clean reproduction; deliberate baseline removal then reload | **None.** See `docs/module-loader-investigation.md` | The residual, still-open item is the *intermittent* error storm (0 or 386 lines across identical boots, most consistent with a race between rc.boot's loop and kernel autoloading). Not confirmed, and it does not affect the end state |
 | **Unresolved-symbol error noise** | P2 | **OPEN — not a functional defect** | Emitted in 2 of 9 boots, ~386 lines, always self-healing. A healthy boot looks catastrophically broken, which is what sent this project chasing a phantom P0 | Same evidence as above | Mechanism unconfirmed; needs loader-internal instrumentation | Fix for diagnosability only |
-| **Boot-marker truthfulness** | **P0** | **FAIL — NOT FIXED** | The same 8 modules that emit `Unknown symbol` errors also emit `CLAY-MOD-OK`. 12 `CLAY-MOD-OK` lines on a boot with 386 module load failures | Read `CLAY-MOD-*` and `Unknown symbol` lines from one boot log, ordered by position | `CLAY-MOD-OK` trusts `modprobe` exit status **and** `lsmod`, and busybox `modprobe` returns 0 on a module the kernel rejected | Make `CLAY-MOD-OK` require the driver to be present in `/sys/module` *and* to have registered its expected bus/PHY, and emit `CLAY-MOD-FAIL` otherwise |
+| **Module-validation truthfulness** | **P0 (RESOLVED)** | **RESOLVED** | The retired marker printed `CLAY-MOD-OK` for modules whose *first* load attempt was rejected, which read as "12 OK lines on a boot with 386 module load failures". That framing was itself wrong: the modules did load, so the marker was not lying about its contract — but its documented rationale was false, asserting a busybox behaviour the control disproved | `docs/module-loader-investigation.md`; falsifiability exercised against the real rc.boot block: real tree `ok=12`, bad kver `unknown=12`, unloaded dep `FAIL`, missing `.ko` `NOFILE` | — | Replacement validation passes on every clean boot; see the investigation for the contract and for why the error count is deliberately excluded from the verdict |
 | **Boot-marker durability** | P1 | **FIXED — verified 5/5** | Marker observed as `CLAY-SESSION-R[ 11.698604] ath10k_pci: Unknown symbol …` / `EADY (sway IPC s…` — never contiguous on the wire | Single boot, kernel printk interleaving userspace on the same tty | Root cause: kernel console spam interleaves **by the byte**; de-interleaving is impossible because it happens mid-token | `rc.boot` and `clay-session-run` append every marker to `/var/log/clay-boot.log`; the harness reads it from the installed disk with `debugfs`. 31 lines read from disk on all 5 cycles |
 
 ## 3. NOT VALIDATED — no evidence either way

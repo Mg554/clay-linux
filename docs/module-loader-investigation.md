@@ -10,6 +10,12 @@ load. **That premise is refuted.** All 12 required driver modules load, with eve
 depmod declares for them, on every clean boot observed — including the boots that emitted the
 ~386 `Unknown symbol` lines the premise was built on.
 
+
+> **Governing document.** This document does not restate the project's testing rules; they live
+> in one place and are enforced from there: [`docs/testing-principles.md`](testing-principles.md).
+> If anything below appears to state a testing rule differently, that is a defect in this file —
+> report it rather than following the local wording.
+
 What those error lines actually are: transient rejections *inside* busybox `modprobe`'s own
 dependency resolution, which retries until they succeed. They are a **quality and noise
 problem**, not a functional one, and they are **intermittent**.
@@ -194,8 +200,10 @@ become a false conclusion had the evidence been accepted at face value.
 
 ## Marker integrity
 
-The old `CLAY-MOD-OK` is **retired**. It is not merely "too weak" — its documented rationale
-was false. Its comment asserted busybox modprobe exits 0 on a refused insert, which the control
+The previous **implementation** of `CLAY-MOD-OK` is retired. The marker *name* is deliberately
+kept, because the redesigned check asserts a strictly stronger contract under the same name and a
+consumer watching for `CLAY-MOD-OK` should not silently stop hearing from it. What was retired is
+the old logic and, more seriously, its documented rationale — which was false. Its comment asserted busybox modprobe exits 0 on a refused insert, which the control
 experiment disproved. A marker whose stated justification is untrue is worse than no marker,
 because it makes a reader distrust the whole boot log.
 
