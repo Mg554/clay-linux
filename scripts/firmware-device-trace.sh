@@ -20,6 +20,18 @@
 #   scripts/firmware-device-trace.sh <vendor:device>[:<subdevice>]
 #   scripts/firmware-device-trace.sh --lab-device
 #
+# Exit codes, each a distinct answer rather than a pass/fail:
+#   0  the blob is selected correctly and present in the staged image
+#   2  usage
+#   3  DIVERGENT -- no blob exists upstream under the name this kernel requests
+#   4  selection correct, but the staged image predates it
+#   5  UNKNOWN -- the family is not derivable from a PCI id (runtime transport choice)
+#   6  COMPILED OUT -- the PCI id entry is inside a #if IS_ENABLED() block whose symbol
+#      this kernel does not enable, so the entry is absent from iwlwifi.ko and the device
+#      cannot bind no matter what firmware ships. Added after finding that the lab device
+#      8086:088e (drv.c:205, inside the CONFIG_IWLDVM block) resolved cleanly through
+#      every hop while being unreachable from the built module.
+#
 # Only the SUBSYSTEM DEVICE is matched, never the subsystem vendor. IWL_PCI_DEVICE expands
 # to
 #     .vendor = PCI_VENDOR_ID_INTEL, .device = (dev),
@@ -85,13 +97,79 @@ for m in pat.finditer(src):
     best = (m.start(), d, s, cfg)
 if best:
     line = src[:best[0]].count("\n") + 1
-    print("%d\t%s\t%s\t%s" % (line, best[1], best[2], best[3]))
+    # WHICH #if BLOCK the entry sits in, and therefore which Kconfig symbol has to be
+    # enabled for the entry to exist in the compiled table at all. The whole
+    # iwl_hw_card_ids[] array is two conditional blocks (pcie/drv.c:37 and :226) and this
+    # tool used to read the file as flat text, so it resolved ids that the preprocessor
+    # removes. See the COMPILED OUT arm below for what that cost.
+    guard = "-"
+    for gm in re.finditer(r"#if\s+IS_ENABLED\(\s*(CONFIG_\w+)\s*\)", src):
+        endm = re.compile(r"#endif").search(src, gm.end())
+        if not endm:
+            continue
+        gstart = src[:gm.start()].count("\n") + 1
+        gend = src[:endm.start()].count("\n") + 1
+        if gstart <= line <= gend:
+            guard = gm.group(1)
+            break
+    print("%d\t%s\t%s\t%s\t%s" % (line, best[1], best[2], best[3], guard))
 PY
 ) || die "could not read the PCI id table"
 [ -n "$row" ] || die "no IWL_PCI_DEVICE entry matches device $dev${sub_dev:+ subdevice $sub_dev}"
-IFS=$'\t' read -r line dhex shex cfg <<< "$row"
+IFS=$'\t' read -r line dhex shex cfg guard <<< "$row"
 say "  1. drv.c:$line  IWL_PCI_DEVICE($dhex, $shex, $cfg)"
 say "     .vendor = PCI_VENDOR_ID_INTEL ($ven), .subvendor = PCI_ANY_ID"
+
+# --- hop 1b: is the entry even compiled into this kernel ----------------------------------
+# Reading the table as source text is not reading the table the kernel ships. Both
+# conditional blocks in iwl_hw_card_ids[] are keyed on an opmode symbol, and CLAY
+# configures CONFIG_IWLMVM only. An id in the IWLDVM block is therefore absent from
+# iwlwifi.ko entirely -- the PCI core will never match it, and no amount of firmware
+# makes the device work.
+#
+# This omission was not theoretical. The hardware lab's own device, 8086:088e, is at
+# drv.c:205 inside `#if IS_ENABLED(CONFIG_IWLDVM)`, and this tool reported a clean
+# four-hop resolution for it: entry, cfg, family iwlwifi-6000g2b, blob EXACT in the
+# inventory. Every hop was true of the SOURCE and none of them was true of the BUILT
+# module. Verified against the module built with IWLMVM enabled: 291 PCI aliases, none
+# of them 8086:088e. So the resolution was true and the device still could not bind, and
+# the write-up that quoted this tool inherited the error.
+#
+# A trace that answers for a device the kernel cannot bind is worse than no trace: it
+# converts an unanswerable question into a confident wrong one, and it does so with
+# evidence attached.
+if [ "$guard" != "-" ]; then
+    cfgfile_path="$project_root/build/phase2-native/linux-6.12.110/.config"
+    if [ -f "$cfgfile_path" ]; then
+        # `awk -v s="$guard" '$1==s'` is WRONG for this file and silently yields the
+        # empty string: .config lines are "CONFIG_IWLMVM=m", so $1 is the WHOLE line, not
+        # the key, and the comparison never matches. That reported CONFIG_IWLMVM -- which
+        # IS enabled, and which guards the 291 aliases the fix restored -- as "not set",
+        # and flagged a perfectly bindable 7260 as COMPILED OUT. A wrong answer with a
+        # confident label, from a three-line parse. The key must be matched as a PREFIX of
+        # the line, and an unset symbol has no "CONFIG_x=" line at all -- it appears as
+        # "# CONFIG_x is not set", which is why an empty result means "not set" and not
+        # "unknown". The distinction is the whole point of this arm.
+        state=$(grep -m1 "^${guard}=" "$cfgfile_path" 2>/dev/null | cut -d= -f2)
+        say "     guarded by #if IS_ENABLED($guard)  (pcie/drv.c block)"
+        say "     $guard in this kernel .config: ${state:-not set}"
+    else
+        say "     guarded by #if IS_ENABLED($guard)  (pcie/drv.c block)"
+        say "     kernel .config not available, so the guard state is UNKNOWN"
+    fi
+    if [ -f "$cfgfile_path" ] && [ "$state" != "m" ] && [ "$state" != "y" ]; then
+        say ""
+        say "RESULT: COMPILED OUT."
+        say "        The entry above exists in the source but not in iwlwifi.ko: it sits"
+        say "        inside the ${guard} block and that symbol is not enabled here. The"
+        say "        PCI core matches against the module's alias list, so this device"
+        say "        cannot be claimed by iwlwifi regardless of what firmware ships."
+        say "        Enabling $guard is a kernel-configuration change with a firmware"
+        say "        surface attached, not a firmware finding, so it is reported rather"
+        say "        than silently resolved to a blob."
+        exit 6
+    fi
+fi
 
 # --- honest UNKNOWN for the runtime-resolved devices -------------------------------------
 # 69 of the entries name a `struct iwl_cfg_trans_params`, not an `struct iwl_cfg`. Those
