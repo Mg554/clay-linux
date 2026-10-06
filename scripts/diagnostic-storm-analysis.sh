@@ -142,6 +142,14 @@ cat <<'NOTE'
 NOTE
 say ""
 say "  Remaining UNKNOWN: the round-count variable. No claim is made about it."
+say ""
+say "  Related, not part of this question: CLAY's kernel is configured without CONFIG_IWLMVM"
+say "  (the symbol was misspelled IWL_MVM in the build script), so the iwlwifi analysed here"
+say "  has no opmode objects at all. That is a separate defect with its own remediation and its"
+say "  own evidence. It is the reason iwlwifi appears CLEAN above for the wrong reason, and it"
+say "  does not affect the analysis of the other eleven modules, whose chains are intact."
+say ""
+say "  Not tested here: physical radio behaviour, association, or traffic. No hardware was touched."
 
 # --- an artifact of the CURRENT tree, which this analysis must not misreport ------------------
 # iwlwifi shows CLEAN here with "no declared dependency", and that is TRUE of this tree -- but
