@@ -101,12 +101,45 @@ packages_dir=${CLAY_PACKAGES:-/packages}
 # that used it can never be mistaken for a verified one.
 verify=1
 verify_override=
+
+# --- the administrator credential --------------------------------------------------------
+#
+# An installed CLAY must have exactly one way in, chosen by whoever installs it. The image
+# deliberately has none: both accounts are locked in /etc/shadow, because a release
+# configuration that ships a working credential has no security property at all. See
+# docs/privilege-model.md -- the previous image published the plaintext "clay" together with
+# the openssl invocation that hashed it.
+#
+# This is a hard requirement with an explicit, recorded escape, not a warning. The three
+# paths are:
+#
+#   --admin-password-file FILE   read the password from FILE (first line)
+#   --admin-password PW          given on the command line. Accepted because automation needs
+#                                it, and it is documented as leaking into `ps`; the file form
+#                                is the one to prefer.
+#   (prompt)                    if stdin is a terminal and neither was given
+#   --no-credential             install a machine with no administrator access, deliberately.
+#                                The install log records it. This is how you build an image
+#                                you are going to provision later; it is NOT a way to skip the
+#                                question.
+#
+# Without one of these the installer refuses. It does not fall back to a default, because a
+# default is what this whole change exists to remove.
+admin_password=
+admin_password_src=
+no_credential=0
+admin_user=root
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --target)      target=${2:-}; shift 2 ;;
         --esp-size)    esp_size=${2:-}; shift 2 ;;
         --root-label)  root_label=${2:-}; shift 2 ;;
         --packages)    packages_dir=${2:-}; shift 2 ;;
+        --admin-password-file) admin_password_file=${2:-}; shift 2 ;;
+        --admin-password) admin_password=${2:-}; admin_password_src="--admin-password"; shift 2 ;;
+        --admin-user)  admin_user=${2:-}; shift 2 ;;
+        --no-credential) no_credential=1; shift ;;
         --dry-run|--test) dry_run=1; shift ;;
         --yes|-y)      assume_yes=1; shift ;;
         --allow-unverified)
@@ -120,6 +153,45 @@ while [ $# -gt 0 ]; do
         *)             die "unknown argument: $1 (try --help)" ;;
     esac
 done
+
+# Read the credential BEFORE anything is written. Doing it here means a refusal costs
+# nothing: no partition table has been touched, no filesystem created.
+if [ -n "${admin_password_file:-}" ]; then
+    [ -f "$admin_password_file" ] || die "no such file: $admin_password_file"
+    admin_password=$(head -n1 "$admin_password_file")
+    admin_password_src="$admin_password_file"
+    [ -n "$admin_password" ] || die "$admin_password_file is empty"
+elif [ -z "$admin_password" ] && [ "$no_credential" -eq 0 ]; then
+    # No --no-credential and nothing supplied: prompt if there is a terminal, refuse if not.
+    # Refusing on a non-TTY is the important half -- silently installing an unadministrable
+    # machine on a CI run is how that state becomes normal.
+    if [ -t 0 ] && [ "$dry_run" -eq 0 ]; then
+        printf 'Set a password for %s on the installed system: ' "$admin_user"
+        stty -echo 2>/dev/null || true
+        IFS= read -r admin_password
+        stty echo 2>/dev/null || true
+        printf '\n'
+        [ -n "$admin_password" ] || die "an empty password is not accepted; use --no-credential to install without administrator access"
+        admin_password_src="interactive prompt"
+    else
+        say ""
+        say "This installer sets an administrator credential on the installed system."
+        say "The image ships with both accounts LOCKED, so without one the installed"
+        say "system cannot be logged into at all."
+        say ""
+        say "  --admin-password-file FILE   read the password from FILE"
+        say "  --admin-password PW          give it on the command line (visible in ps)"
+        say "  --no-credential              install with NO way in, deliberately"
+        say ""
+        die "no administrator credential supplied and no terminal to prompt on.
+       Nothing has been written: no partition table was touched and no filesystem created.
+       See docs/privilege-model.md for why CLAY ships no default password."
+    fi
+fi
+
+if [ "$no_credential" -eq 1 ] && [ -n "$admin_password" ]; then
+    die "--no-credential and --admin-password are contradictory"
+fi
 
 [ -n "$target" ] || die "no --target given (try --help)"
 case "$esp_size" in
@@ -1157,6 +1229,104 @@ else
     # verification off still gets a working system, and the install log records why.
     warn "no trusted keyring to deploy: the running system has none at $trust_dir."
     warn "  The installed root will not be able to verify packages later."
+fi
+
+# --- the administrator credential, written to the INSTALLED root -------------------------
+#
+# This is the only place a usable CLAY credential comes into existence. It is written here,
+# not earlier, because writing a password before the filesystem is populated would leave it
+# in an overlay that later extraction could replace; and not later, because /etc/shadow is
+# deployed by the /etc-overlay step above and must not be overwritten afterwards.
+#
+# The IMAGE's own /etc/shadow is never written to. Both accounts are locked there, and they
+# stay locked: an installation medium that gains a password partway through a failed install
+# is a medium with a way in that nobody chose.
+say "==> setting the administrator credential"
+if [ "$dry_run" -eq 1 ]; then
+    if [ "$no_credential" -eq 1 ]; then
+        say_cmd "install with NO administrator access (--no-credential)"
+    else
+        say_cmd "set the $admin_user password in the installed root's /etc/shadow"
+        say_cmd "  (from $admin_password_src; not printed)"
+    fi
+elif [ "$no_credential" -eq 1 ]; then
+    warn "installing with NO administrator access, as requested (--no-credential)."
+    warn "  The installed system has no way to log in until a credential is set from a"
+    warn "  console with \`passwd\`. This install MUST NOT be described as usable."
+    instlog "ADMIN none (--no-credential)"
+    say "  NO administrator credential set -- this system cannot be logged into"
+else
+    # No empty password is ever accepted, whatever produced the empty string. This check is
+    # here and not only in the argument handling because the credential can arrive from four
+    # places -- a file, a flag, a prompt, or nothing at all -- and a future fifth path that
+    # forgets to check would set an EMPTY hash field, which shadow reads as "no password
+    # required". That is an authentication bypass, not a convenience.
+    [ -n "$admin_password" ] || die "refusing to set an EMPTY password for $admin_user.
+       An empty hash field means no password is required, which would make the account
+       reachable by anyone at the console. The account remains LOCKED."
+    [ -f "$mount_root/etc/shadow" ] || die "no /etc/shadow on the new root to update"
+
+    # The hash is computed HERE with openssl and written into the field, rather than by
+    # running the target's own `passwd` under chroot.
+    #
+    # chroot was the first attempt and it does not work, for a reason worth recording:
+    # `chroot $mount_root /usr/bin/passwd` needs the TARGET's dynamic loader and libraries
+    # resolved through the target's own /lib and /lib64. It fails, the fallback runs, and the
+    # result is a hash produced by a tool whose output nobody checked. One step, followed by
+    # reading the field back, is what the "did it work?" question actually needed.
+    #
+    # A fresh RANDOM salt per installation, which is strictly better than the fixed salts this
+    # file used to carry: one system's shadow file then reveals nothing about another's, and
+    # the same password on two machines does not produce the same hash.
+    _hash=$(printf '%s' "$admin_password" | openssl passwd -6 -stdin 2>/dev/null || true)
+    case "$_hash" in
+        '$6$'*) ;;
+        *) die "could not compute a password hash for $admin_user.
+       openssl passwd -6 produced [$_hash]. The account remains LOCKED, so the installed
+       system has no way in rather than an unknown one. Nothing has been half-written." ;;
+    esac
+
+    # Back up, write to a temp file, then move it into place. An interrupted write to
+    # /etc/shadow leaves a file login cannot parse, and a machine that cannot parse its own
+    # password database cannot be logged into even with the right password -- which reads as
+    # a broken login rather than as a broken install.
+    cp -p "$mount_root/etc/shadow" "$mount_root/etc/shadow.clay-install.bak"
+    awk -F: -v OFS=: -v u="$admin_user" -v h="$_hash" \
+        '$1 == u { $2 = h } { print }' "$mount_root/etc/shadow" > "$mount_root/etc/shadow.new" \
+        || die "could not rewrite $mount_root/etc/shadow"
+    # Field count must be preserved. `awk -F: -v OFS=:` cannot change it, but a line that did
+    # not parse at all is emitted with fewer fields, and that is checked here rather than
+    # discovered at the next login.
+    _old_n=$(awk -F: -v u="$admin_user" '$1 == u { print NF; exit }' "$mount_root/etc/shadow")
+    _new_n=$(awk -F: -v u="$admin_user" '$1 == u { print NF; exit }' "$mount_root/etc/shadow.new")
+    if [ "$_old_n" != "$_new_n" ]; then
+        rm -f "$mount_root/etc/shadow.new"
+        die "rewriting /etc/shadow changed the field count for $admin_user ($_old_n -> $_new_n).
+       Refusing to write it. The account remains LOCKED."
+    fi
+    cat "$mount_root/etc/shadow.new" > "$mount_root/etc/shadow"
+    rm -f "$mount_root/etc/shadow.new"
+    chmod 600 "$mount_root/etc/shadow"
+    # Read the field back and confirm it is a real hash, not the locked marker that was
+    # there before. "chmod 600 && assume it worked" is not verification.
+    _field=$(awk -F: -v u="$admin_user" '$1 == u { print $2; exit }' "$mount_root/etc/shadow")
+    case "$_field" in
+        '$'*)
+            say "  $admin_user credential set (hash field verified; the password is not printed)" ;;
+        '!'|''|'*')
+            die "$admin_user is still LOCKED after setting its password. Refusing to report
+       a working install: the system would have no way in. The original /etc/shadow is at
+       $mount_root/etc/shadow.clay-install.bak" ;;
+        *)
+            die "$admin_user has an unrecognised password field after setting. Refusing to
+       report a working install." ;;
+    esac
+    # Overwrite the backup: it holds the previous file, and on a real install the previous
+    # file is the locked one, but leaving a second copy of /etc/shadow on the target is a
+    # habit worth not forming.
+    rm -f "$mount_root/etc/shadow.clay-install.bak"
+    instlog "ADMIN $admin_user set from ${admin_password_src}"
+    say "  $admin_user credential set"
 fi
 
 # Home directories, for the same reason the overlay above had to be deployed at all:

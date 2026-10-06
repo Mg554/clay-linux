@@ -15,9 +15,13 @@ tgt="x86_64-clay-linux-gnu"
 [[ -d "$rootfs/usr" ]] || { echo 'ERROR: run scripts/init-rootfs.sh first' >&2; exit 1; }
 
 # Phase 8: real accounts — root + the first non-root user "clay" (uid/
-# gid 1000, wheel). Passwords are in /etc/shadow (mode 600 below): both use the
-# documented default password "clay" (SHA-512, deterministic salts) — change
-# them with `passwd`. GECOS keeps the historical one-word pattern.
+# gid 1000, wheel).
+#
+# NEITHER ACCOUNT HAS A PASSWORD. Both are locked in /etc/shadow (see the comment there);
+# the administrator credential is set by clay-install on the installed root. A release
+# configuration must not ship a working credential, and this repository used to publish
+# one in plain sight. See docs/privilege-model.md.
+# GECOS keeps the historical one-word pattern.
 cat > "$rootfs/etc/passwd" <<'EOF'
 root:x:0:0:root:/root:/bin/sh
 clay:x:1000:1000:clay:/home/clay:/bin/sh
@@ -89,11 +93,39 @@ EOF
 
 # /etc/shadow — the password database. Mode 600 and root-owned in the image
 # (mke2fs inside the chroot userns records everything as root), so the clay
-# user cannot read it; setuid login/passwd (euid 0) can. Deterministic SHA-512:
-# the same password ("clay") with a fixed per-user salt reproduces bit-for-bit.
+# user cannot read it; setuid login/passwd (euid 0) can.
+#
+# BOTH ACCOUNTS ARE LOCKED. This is the remediation for the credential finding, and the
+# previous contents of this file were the finding:
+#
+#     root:$6$CLAYSALT$H2IoN1ax...
+#     clay:$6$CLAYUSR1$sQC49fru...
+#
+# Two different hashes, two different salts -- so the security audit's "shared root
+# password" was imprecise -- but BOTH derived from the plaintext "clay", published in this
+# project's own documentation together with the openssl passwd invocation that produced
+# them. Anyone who read the repository had the credential for every CLAY system built from
+# it. A published plaintext is not a weak configuration, it is the absence of one.
+#
+# A LOCKED ACCOUNT IS NOT A MISSING PASSWORD, and the difference is the whole point:
+#
+#     `!`      an impossible hash. `login` refuses it, and so does `passwd -u`, so the
+#              account cannot be reached by guessing, by an empty password, or by any
+#              tool that tries to unlock it.
+#     (empty)  an EMPTY hash field, which on most shadow implementations means "no
+#              password required" -- i.e. the account is WIDE OPEN. Writing an empty field
+#              while intending to disable the account is one of the oldest ways to produce
+#              an authentication bypass, and `!` exists precisely to avoid it.
+#
+# VERIFIED rather than asserted: scripts/verify-privilege-model.sh re-derives a hash for
+# each documented password and checks that neither stored value matches, so a future edit
+# that reintroduces a real hash fails the build instead of shipping.
+#
+# The administrator credential is set by clay-install on the INSTALLED root, never here.
+# The image is a medium, not a system: it must not carry a way in.
 cat > "$rootfs/etc/shadow" <<'EOF'
-root:$6$CLAYSALT$H2IoN1axLnHEaLtUh6sIYDQPjx/P3YH.B5h4TUPvv1BvJPSG.Uys57iY6UNh4YfhSwxmV1G8LSTgBC1sBQkaM0:20719:0:99999:7:::
-clay:$6$CLAYUSR1$sQC49fruusLxHUDXD0wdw.NLayTvQFPEbNURsyL4Xv8.GiZtRLGUa3gFb2/rDXbS3jlw/caz8fKDxSes7b1nz0:20719:0:99999:7:::
+root:!:20719:0:99999:7:::
+clay:!:20719:0:99999:7:::
 EOF
 chmod 600 "$rootfs/etc/shadow"
 

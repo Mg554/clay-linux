@@ -27,18 +27,27 @@
 #   Format: name|url|enabled (1/0)
 #   Index: <url>/index.txt with lines: name|version|arch|deps|sha256|description
 #
-# The public signing key must be available at /etc/clay/clay-pkg-signing-key.asc
-# (installed by mkunion.sh from keys/clay-pkg-signing-key.asc).
+# The trusted public keys must be available at /usr/lib/clay/trusted-keys/*.pub
+# (installed by clay-install from the running system, and shipped with CLAY itself).
+# This is the SAME trust anchor clay-install uses, deliberately: two verifiers with two
+# trust anchors means one of them is not trusted by the system, and which one is decided by
+# which code path the caller happened to use.
+#
+# A keyring delivered beside the packages it signs proves nothing. It is installed as part of
+# CLAY and is not delivered by a medium or a repository.
 
 set -eu
 set -o pipefail
 export LC_ALL=C
 
 STATE_DIR="/var/lib/clay/installed"
-KEY_FILE="/etc/clay/clay-pkg-signing-key.asc"
+# The trusted keyring is a DIRECTORY of public keys, not a single file. That is what makes
+# key rotation possible without a new mechanism: add the new key, keep the old one while
+# systems are being upgraded, remove it afterwards. A single KEY_FILE makes every rotation a
+# flag day, which is why distributions that use one tend not to rotate at all.
+TRUST_DIR="/usr/lib/clay/trusted-keys"
 REPO_FILE="/etc/clay/repos.conf"
 INDEX_DIR="/var/lib/clay/index"
-TMP_KEYRING="/tmp/clay-pkg-keyring-$$"
 HISTORY_FILE="/var/lib/clay/history.log"
 
 usage() {
@@ -48,7 +57,7 @@ clay-pkg — CLAY package manager
 Usage: clay-pkg <command> [args...]
 
 Commands:
-  install <file.clay>     Install a package (verifies GPG signature, checks deps)
+  install <file.clay>     Install a package (verifies the Ed25519 signature, checks deps)
   remove <name>           Remove an installed package
   upgrade <file.clay>     Upgrade an installed package
   upgrade-all             Upgrade all installed packages to latest versions
@@ -76,30 +85,71 @@ warn() { printf 'WARN: %s\n' "$*" >&2; }
 mkdir -p "$STATE_DIR"
 mkdir -p "$INDEX_DIR"
 
-# Setup temporary keyring for verification
-setup_keyring() {
-    [[ -f "$KEY_FILE" ]] || die "Public key not found at $KEY_FILE. Is this a CLAY system?"
-    rm -rf "$TMP_KEYRING"
-    mkdir -p "$TMP_KEYRING"
-    chmod 700 "$TMP_KEYRING"
-    gpg --homedir "$TMP_KEYRING" --import "$KEY_FILE" >/dev/null 2>&1
-}
 
-cleanup_keyring() {
-    rm -rf "$TMP_KEYRING"
-}
-trap cleanup_keyring EXIT
 
-# Verify a .clay package's detached signature
+# Verify a .clay package's detached signature.
+#
+# Same scheme as clay-install, and deliberately the SAME code shape rather than a similar
+# one: this is the second path that reaches the target filesystem, and a verifier that
+# verifies only one of the two paths leaves the other open. Two independent implementations
+# would also drift, and the drift would be invisible until one of them accepted something.
+#
+# Ed25519 via openssl, over the byte string "clay-package-v1 <sha256 of the .clay file>".
+# The previous implementation used `gpg --verify` against an imported keyring, which cannot
+# run on a CLAY system at all: measured on the installed root, gpg/gpgv/sqv are all absent.
+# The signature check in clay-pkg was therefore unreachable code on every shipped CLAY --
+# it would have died at setup_keyring on every call.
+#
+# The message goes in a FILE, never down a pipe: `openssl pkeyutl -rawin` stat()s its input
+# for the length, and a pipe has no size, so it fails on byte-identical content. That was
+# also a real defect in clay-install until it was found by a genuine package being rejected.
+#
+# States, matching clay-install:
+#   VERIFIED  signature valid against a trusted key
+#   REJECTED  signature present, does not verify -- never overridable
+#   UNKNOWN   no signature, empty signature, or no trusted key -- a hard stop by default
 verify_signature() {
     local pkg="$1"
     local sig="${pkg}.sig"
-    [[ -f "$sig" ]] || die "No signature file $sig for $pkg"
-    setup_keyring
-    if ! gpg --homedir "$TMP_KEYRING" --verify "$sig" "$pkg" >/dev/null 2>&1; then
-        die "Signature verification FAILED for $pkg"
+    local msgf key verdict=""
+
+    if [[ ! -f "$sig" ]]; then
+        die "UNVERIFIED $(basename "$pkg"): no signature at ${sig##*/}.
+       A package CLAY cannot authenticate is not a package CLAY will install."
     fi
-    msg "Signature OK: $(basename "$pkg")"
+    if [[ ! -s "$sig" ]]; then
+        die "UNVERIFIED $(basename "$pkg"): the signature file is empty.
+       That is what an interrupted signing run leaves behind."
+    fi
+    [[ -d "$TRUST_DIR" ]] || die "No trusted keyring at $TRUST_DIR.
+       A key delivered beside the packages it signs proves nothing."
+    local nkeys
+    nkeys=$(find "$TRUST_DIR" -name '*.pub' 2>/dev/null | wc -l)
+    [[ "$nkeys" -gt 0 ]] || die "The trusted keyring at $TRUST_DIR contains no public key."
+
+    command -v openssl >/dev/null 2>&1 || die "openssl is required to verify package
+       signatures and is not present. Refusing rather than installing unverified."
+    command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required to verify package
+       signatures and is not present. Refusing rather than installing unverified."
+
+    msgf="${TMPDIR:-/tmp}/.clay-pkg-sigmsg.$$"
+    printf 'clay-package-v1 %s' "$(sha256sum "$pkg" | cut -d' ' -f1)" > "$msgf" \
+        || { rm -f "$msgf"; die "could not hash $pkg"; }
+
+    for key in "$TRUST_DIR"/*.pub; do
+        [[ -f "$key" ]] || continue
+        if openssl pkeyutl -verify -pubin -inkey "$key" -rawin \
+                -in "$msgf" -sigfile "$sig" >/dev/null 2>&1; then
+            verdict="VERIFIED"
+            msg "Signature OK: $(basename "$pkg") (key: $(basename "$key"))"
+            rm -f "$msgf"
+            return 0
+        fi
+    done
+    rm -f "$msgf"
+    die "REJECTED $(basename "$pkg"): the signature does not verify against any of $nkeys
+       trusted key(s). Either the package was altered after signing, or it was signed by a
+       key CLAY does not trust."
 }
 
 # Extract manifest from a .clay package
@@ -344,18 +394,72 @@ cmd_verify() {
 }
 
 # Verify all installed packages
+# NOTE on what this does and does not check. The help text used to say "Verify all
+# installed packages signatures", and the body only checked that three state files existed.
+# That is exactly the marker that claims more than it checks (testing-principles 3.3): a
+# tampered file on an installed system reported "OK: <name> (state intact)".
+#
+# What CAN be checked is the manifest's recorded hashes against the files on disk, which is
+# the real question: has anything on this system changed since it was installed? Whether each
+# file's original DETACHED SIGNATURE is also re-checkable depends on the .sig having been kept
+# beside the package, and CLAY does not keep packages after installation. So signature
+# coverage is reported as a separate, honestly-labelled line rather than implied.
 cmd_verify_installed() {
-    msg "Verifying installed packages..."
+    msg "Verifying installed packages against their manifest hashes..."
+    local n_ok=0 n_bad=0 n_sig=0 n_total=0
     for d in "$STATE_DIR"/*/manifest; do
         [[ -f "$d" ]] || continue
-        local name
+        local name pkgdir
         name=$(basename "$(dirname "$d")")
-        if [[ -f "$STATE_DIR/$name/files" && -f "$STATE_DIR/$name/version" ]]; then
-            msg "OK: $name (state intact)"
+        pkgdir="$(dirname "$d")"
+        n_total=$((n_total+1))
+        if [[ ! -f "$pkgdir/files" || ! -f "$pkgdir/version" ]]; then
+            warn "Incomplete state for $name (manifest present, files/version missing)"
+            n_bad=$((n_bad+1))
+            continue
+        fi
+        # Re-derive every recorded hash. The file list is "<path> <sha256|-> <mode>";
+        # directories and symlinks carry "-" and are checked for existence only.
+        local bad=0 missing=0 checked=0
+        while read -r path hash mode; do
+            [[ -n "$path" ]] || continue
+            [[ "$hash" == "-" ]] && continue
+            local target="/$path"
+            if [[ -e "$target" ]]; then
+                local actual
+                actual=$(sha256sum "$target" 2>/dev/null | cut -d' ' -f1)
+                checked=$((checked+1))
+                if [[ "$actual" != "$hash" ]]; then
+                    bad=$((bad+1))
+                    printf '    MODIFIED %s/%s\n' "$name" "$path" >&2
+                fi
+            else
+                missing=$((missing+1))
+            fi
+        done < "$pkgdir/files"
+        if [[ -f "$pkgdir/package.sig" ]]; then
+            n_sig=$((n_sig+1))
+        fi
+        if [[ "$bad" -gt 0 || "$missing" -gt 0 ]]; then
+            warn "$name: $bad modified, $missing missing (of $checked hashed files)"
+            n_bad=$((n_bad+1))
         else
-            warn "Incomplete state for $name"
+            msg "OK: $name ($checked file hashes match; state intact)"
+            n_ok=$((n_ok+1))
         fi
     done
+    echo
+    # The honest statement of what this did and did not establish.
+    msg "checked $n_total package(s): $n_ok intact, $n_bad with problems"
+    if [[ "$n_sig" -gt 0 ]]; then
+        msg "$n_sig package(s) retained their .sig; run clay-pkg verify FILE to check one"
+    else
+        msg "0 packages retained their original .sig, so no detached signature could be"
+        msg "re-verified here. This check proves the FILES match the manifest recorded at"
+        msg "install time -- the manifest of a package whose signature was verified then."
+        msg "It is NOT a fresh authenticity check."
+    fi
+    [[ "$n_bad" -eq 0 ]] || die "$n_bad package(s) do not match their recorded state"
 }
 
 # Sync repository indexes

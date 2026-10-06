@@ -920,9 +920,35 @@ for f in etc/default/useradd etc/udhcpc/default.script; do
     mkdir -p "$stage/$(dirname "$f")"
     cp -f "$project_root/rootfs/$f" "$stage/$f"
 done
-# clay-pkg public signing key (for on-box package verification)
+# CLAY's TRUSTED KEYRING. This is the trust anchor for package signature verification on the
+# installed system, and it is staged as SITE POLICY from the repository -- deliberately NOT
+# from the package set and never from a medium.
+#
+# The distinction is the whole design. A key delivered alongside the packages it signs is not
+# a trust anchor, it is part of the payload: anyone who can replace one .clay on the medium
+# can replace the key that says the replacement is fine. The keyring ships with CLAY itself.
+#
+# It is a DIRECTORY of *.pub, not one file, so key rotation needs no mechanism: add the new
+# key, keep the old one while systems upgrade, remove it afterwards.
+#
+# Asserted after staging rather than assumed: a missing keyring produces a system on which
+# every package install fails with "no trusted keyring", which is a confusing first symptom
+# for a packaging omission.
+mkdir -p "$stage/usr/lib/clay/trusted-keys"
+_ntrust=0
+for k in "$project_root"/rootfs/usr/lib/clay/trusted-keys/*.pub; do
+    [ -f "$k" ] || continue
+    cp -f "$k" "$stage/usr/lib/clay/trusted-keys/"
+    chmod 644 "$stage/usr/lib/clay/trusted-keys/$(basename "$k")"
+    _ntrust=$((_ntrust+1))
+done
+[ "$_ntrust" -gt 0 ] || { echo "FAIL mkunion: no trusted keyring in rootfs/usr/lib/clay/trusted-keys" >&2
+                         echo "       an image without one cannot verify a single package" >&2
+                         exit 1; }
+echo "== trust anchor: $_ntrust trusted package-signing key(s) at /usr/lib/clay/trusted-keys =="
+
+# /etc/clay holds per-installation configuration (repos.conf). Not the keyring.
 mkdir -p "$stage/etc/clay"
-cp -f "$project_root/keys/clay-pkg-signing-key.asc" "$stage/etc/clay/clay-pkg-signing-key.asc"
 
   # --- poweroff / reboot / halt: real commands, not busybox applets -----------------
   # Installed here rather than by a package, and the reasoning is in the script itself.
