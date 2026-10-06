@@ -1,0 +1,78 @@
+# CLAY firmware inventory -- the reviewed contract between the pinned kernel and
+# the pinned linux-firmware revision. Regenerate with `firmware-curation.py
+# inventory`, read the diff, and commit it. A change to either pin changes this
+# file, and fetch-firmware.sh refuses to build when it does not match.
+#
+# family	kernel_api_max	upstream_revisions	shipped_blob	status
+#
+# An empty field is written as `-`, never left blank. Tab is IFS whitespace, so a# run of two tabs collapses in `read -r a b c d e` and a row with two empty fields# silently shifts every field after them -- a DIVERGENT row then reads as# status='' and a consumer switching on the status sees an unknown state.# Observed here: 24 DIVERGENT rows reported as 'no blob, no status'.
+#
+# EXACT              the shipped blob is the API revision the kernel asks for first
+# FALLBACK           shipped revision is below api_max but >= api_min, so the
+#                    driver's own iwl_request_firmware() retry path accepts it
+# DIVERGENT          no blob exists upstream under the family name this kernel
+#                    requests; these devices are not supported by this pin pair
+# TOO-OLD            shipped revision is below api_min: a real defect, FAIL
+# FALLBACK-UNPROVEN  api_min could not be read from the driver source: FAIL
+
+iwlwifi-100	5	5	iwlwifi-100-5.ucode	EXACT
+iwlwifi-1000	5	5	iwlwifi-1000-5.ucode	EXACT
+iwlwifi-105	6	6	iwlwifi-105-6.ucode	EXACT
+iwlwifi-135	6	6	iwlwifi-135-6.ucode	EXACT
+iwlwifi-2000	6	6	iwlwifi-2000-6.ucode	EXACT
+iwlwifi-2030	6	6	iwlwifi-2030-6.ucode	EXACT
+iwlwifi-3160	17	17	iwlwifi-3160-17.ucode	EXACT
+iwlwifi-3168	29	29	iwlwifi-3168-29.ucode	EXACT
+iwlwifi-5000	5	5	iwlwifi-5000-5.ucode	EXACT
+iwlwifi-5150	2	2	iwlwifi-5150-2.ucode	EXACT
+iwlwifi-6000	6	4	iwlwifi-6000-4.ucode	FALLBACK
+iwlwifi-6000g2a	6	6	iwlwifi-6000g2a-6.ucode	EXACT
+iwlwifi-6000g2b	6	6	iwlwifi-6000g2b-6.ucode	EXACT
+iwlwifi-6050	5	5	iwlwifi-6050-5.ucode	EXACT
+iwlwifi-7260	17	17	iwlwifi-7260-17.ucode	EXACT
+iwlwifi-7265	17	17	iwlwifi-7265-17.ucode	EXACT
+iwlwifi-7265D	29	29	iwlwifi-7265D-29.ucode	EXACT
+iwlwifi-8000C	36	34,36	iwlwifi-8000C-36.ucode	EXACT
+iwlwifi-8265	36	34,36	iwlwifi-8265-36.ucode	EXACT
+iwlwifi-9000-pu-b0-jf-b0	46	34,38,46	iwlwifi-9000-pu-b0-jf-b0-46.ucode	EXACT
+iwlwifi-9260-th-b0-jf-b0	46	34,38,46	iwlwifi-9260-th-b0-jf-b0-46.ucode	EXACT
+iwlwifi-Qu-b0-hr-b0	77	50,59,66,72,73,74,77	iwlwifi-Qu-b0-hr-b0-77.ucode	EXACT
+iwlwifi-Qu-b0-jf-b0	77	50,59,66,72,73,74,77	iwlwifi-Qu-b0-jf-b0-77.ucode	EXACT
+iwlwifi-Qu-c0-hr-b0	77	50,59,66,72,73,74,77	iwlwifi-Qu-c0-hr-b0-77.ucode	EXACT
+iwlwifi-Qu-c0-jf-b0	77	50,59,66,72,73,74,77	iwlwifi-Qu-c0-jf-b0-77.ucode	EXACT
+iwlwifi-QuZ-a0-hr-b0	77	50,59,66,72,73,74,77	iwlwifi-QuZ-a0-hr-b0-77.ucode	EXACT
+iwlwifi-QuZ-a0-jf-b0	77	50,59,66,72,73,74,77	iwlwifi-QuZ-a0-jf-b0-77.ucode	EXACT
+iwlwifi-br-a0-pe-a0	96	-	-	DIVERGENT
+iwlwifi-br-a0-petc-a0	96	-	-	DIVERGENT
+iwlwifi-bz-a0-fm-b0	93	-	-	DIVERGENT
+iwlwifi-bz-a0-fm-c0	93	-	-	DIVERGENT
+iwlwifi-bz-a0-fm4-b0	93	-	-	DIVERGENT
+iwlwifi-bz-a0-gf-a0	93	-	-	DIVERGENT
+iwlwifi-bz-a0-gf4-a0	93	-	-	DIVERGENT
+iwlwifi-bz-a0-hr-b0	93	-	-	DIVERGENT
+iwlwifi-cc-a0	77	50,59,66,72,73,74,77	iwlwifi-cc-a0-77.ucode	EXACT
+iwlwifi-dr-a0-pe-a0	96	-	-	DIVERGENT
+iwlwifi-gl-b0-fm-b0	93	-	-	DIVERGENT
+iwlwifi-gl-c0-fm-c0	93	83,86,90,92,94,96,97,98,100,101	iwlwifi-gl-c0-fm-c0-101.ucode	FALLBACK
+iwlwifi-ma-a0-gf-a0	89	-	-	DIVERGENT
+iwlwifi-ma-a0-gf4-a0	89	-	-	DIVERGENT
+iwlwifi-ma-a0-hr-b0	89	-	-	DIVERGENT
+iwlwifi-ma-a0-mr-a0	89	-	-	DIVERGENT
+iwlwifi-ma-b0-gf-a0	89	83,86,89	iwlwifi-ma-b0-gf-a0-89.ucode	EXACT
+iwlwifi-ma-b0-gf4-a0	89	83,86,89	iwlwifi-ma-b0-gf4-a0-89.ucode	EXACT
+iwlwifi-ma-b0-hr-b0	89	83,86,89	iwlwifi-ma-b0-hr-b0-89.ucode	EXACT
+iwlwifi-ma-b0-mr-a0	89	-	-	DIVERGENT
+iwlwifi-sc-a0-fm-b0	93	-	-	DIVERGENT
+iwlwifi-sc-a0-fm-c0	93	-	-	DIVERGENT
+iwlwifi-sc-a0-gf-a0	93	100	iwlwifi-sc-a0-gf-a0-100.ucode	FALLBACK
+iwlwifi-sc-a0-gf4-a0	93	-	-	DIVERGENT
+iwlwifi-sc-a0-hr-b0	93	-	-	DIVERGENT
+iwlwifi-sc-a0-wh-a0	93	-	-	DIVERGENT
+iwlwifi-sc2-a0-fm-c0	93	-	-	DIVERGENT
+iwlwifi-sc2-a0-wh-a0	93	-	-	DIVERGENT
+iwlwifi-sc2f-a0-fm-c0	93	-	-	DIVERGENT
+iwlwifi-sc2f-a0-wh-a0	93	-	-	DIVERGENT
+iwlwifi-so-a0-gf-a0	89	72,73,74,77,78,79,81,83,84,86,89	iwlwifi-so-a0-gf-a0-89.ucode	EXACT
+iwlwifi-so-a0-hr-b0	89	72,73,74,77,79,81,83,84,86,89	iwlwifi-so-a0-hr-b0-89.ucode	EXACT
+iwlwifi-so-a0-jf-b0	89	72,73,74,77	iwlwifi-so-a0-jf-b0-77.ucode	FALLBACK
+iwlwifi-ty-a0-gf-a0	89	59,66,72,73,74,77,78,79,81,83,84,86,89	iwlwifi-ty-a0-gf-a0-89.ucode	EXACT

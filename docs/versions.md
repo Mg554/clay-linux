@@ -797,7 +797,15 @@ cache is a whole-image index, not an artifact any one package owns.
 | graphene | 1.10.8 | graphene-1.10.8.tar.xz | a37bb0e78a419dcbeaa9c7027bcff52f5ec2367c25ec859da31dfde2928f279a | https://download.gnome.org/sources/graphene/1.10/graphene-1.10.8.tar.xz |
 | gtk3 | 3.24.51 | gtk-3.24.51.tar.xz | 0013877c6bd23c2dbe42ad7c70a053d0e449be66736574e37867c49c5f905a4f | https://download.gnome.org/sources/gtk/3.24/gtk-3.24.51.tar.xz |
 | xdpportalgtk | 1.15.3 | xdg-desktop-portal-gtk-1.15.3.tar.xz | 47a3743d2419a8601e691db37e85bb5fac5ae4b26842177065cd5f22ada23b37 | http://deb.debian.org/debian/pool/main/x/xdg-desktop-portal-gtk/xdg-desktop-portal-gtk_1.15.3.orig.tar.xz |
-| firmware | 20260916 | linux-firmware-20260916-subset.tar.xz | bc66f50e4f09f8cfa76338e47d77199a734501562012c3ed5ff2ca59dc4abfb8 | derived:linux-firmware@ab23307cfe7f9366c819025ca3e4778299bc2db2 (scripts/fetch-firmware.sh) |
+| firmware | 20260916 | linux-firmware-20260916-subset.tar.xz | 4cf87455258a392fe7aba09f2a4ec1a936d02f1dd269e9e656e53be57c42999a | derived:linux-firmware@ab23307cfe7f9366c819025ca3e4778299bc2db2 (scripts/fetch-firmware.sh) |
+
+The firmware subset's sha256 changed from `bc66f50e…` to `4cf87455…` when the curation rule was
+replaced. The upstream tag and commit are unchanged, so this is not a new upstream revision: the
+**selection** changed, because the previous selector could not name 173 of 199 files and discarded
+them. The pin moved deliberately after reading the diff, which is the procedure the row above
+describes. The per-family contract between this pin and the pinned kernel is
+[`docs/firmware-inventory.tsv`](firmware-inventory.tsv), which `fetch-firmware.sh` re-derives and
+enforces on every run.
 
 | wireless-regdb | 2026.09.03 | wireless-regdb-2026.09.03.tar.xz | b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf58d | https://mirrors.edge.kernel.org/pub/software/network/wireless-regdb/wireless-regdb-2026.09.03.tar.xz |
 

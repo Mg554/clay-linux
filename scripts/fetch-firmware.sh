@@ -15,10 +15,21 @@
 #
 # CURATION RULES, and why each is not just "whatever fit"
 #
-#   1. iwlwifi keeps only the NEWEST API revision per device family.
-#      Upstream ships 190 .ucode files across 17 families -- every historical revision of
-#      every chip. The driver loads the highest revision it supports and never falls back to
-#      older ones, so the rest is dead weight: 286 MB -> 12 MB, verified by file count.
+#   1. iwlwifi keeps only the NEWEST API revision per device family, and the family is
+#      named by the DRIVER, not by a pattern invented here.
+#      Upstream carries 199 files: every historical revision of every chip, plus the .pnvm
+#      module data. scripts/firmware-curation.py does the selection, derives the family
+#      list from the pinned kernel's own MODULE_FIRMWARE() declarations, and refuses to
+#      classify any file it does not recognise.
+#
+#      THIS RULE REPLACED A REGEX THAT WAS SILENTLY DROPPING 173 OF 199 FILES. The old
+#      selector was
+#          re.match(r"iwlwifi-(\d+)-(\d+)\.ucode$", f)
+#      whose family component is digits-only, so every descriptively named family
+#      (6000g2a, 6000g2b, 7265D, 8000C, 9000-pu-b0-jf-b0, so-a0-jf-b0, Qu-b0-hr-b0, ...)
+#      matched nothing and was discarded without a word. The script printed
+#      "199 upstream files -> 26 kept" and exited 0. Among the discarded files were
+#      iwlwifi-6000g2b-6.ucode -- the exact blob the project's own hardware lab needs.
 #
 #   2. Intel blobs are FLATTENED to the top of /lib/firmware.
 #      Upstream moved them to intel/iwlwifi/, but the kernel requests "iwlwifi-100-5.ucode"
@@ -33,6 +44,13 @@
 #   4. LICENSES/ ships with the blobs.
 #      linux-firmware is licensed per-directory. Redistributing a subset without the licence
 #      text is not redistributing it properly.
+#
+# THE INVENTORY GATE
+#
+# docs/firmware-inventory.tsv is the reviewed contract between the two pins: one row per
+# firmware family the kernel can request, the blob that must be shipped for it, and why.
+# This script re-derives it and refuses to build on drift. A new family, a renamed family
+# or a changed revision therefore stops the build instead of silently altering the payload.
 #
 # USAGE
 #
@@ -55,6 +73,12 @@ work="$project_root/build/fw-src"
 clone="$work/linux-firmware"
 subset="$work/subset"
 out="$sources/linux-firmware-${UPSTREAM_TAG}-subset.tar.xz"
+curation="$project_root/scripts/firmware-curation.py"
+inventory="$project_root/docs/firmware-inventory.tsv"
+
+# Where the pinned kernel source lives. The firmware inventory is derived from the DRIVER,
+# not from a list maintained here, so it needs the kernel tree to read.
+kernel_iwl="$project_root/build/phase2-native/linux-6.12.110/drivers/net/wireless/intel/iwlwifi"
 
 # Sparse patterns. Non-cone, because iwlwifi is selected by prefix not by directory.
 SPARSE=(
@@ -110,31 +134,56 @@ mkdir -p "$subset/usr/lib/firmware"
     for g in mediatek ath10k ath11k rtw88 rtw89 LICENSES; do
         cp -a "$clone/$g" .
     done
-    # Rule 1: newest .ucode revision per device family, all .pnvm, nothing else.
-    python3 - "$clone/intel/iwlwifi" <<'PY'
-import collections, os, re, shutil, sys
-src = sys.argv[1]
-fam = collections.defaultdict(list)
-pnvm = []
-for f in os.listdir(src):
-    m = re.match(r"iwlwifi-(\d+)-(\d+)\.ucode$", f)
-    if m:
-        fam[m.group(1)].append((int(m.group(2)), f))
-    elif f.endswith(".pnvm"):
-        # Every .pnvm is kept. These were once folded into the same bucket keyed on 0, and
-        # max() over (0, name) tuples then returned the lexicographically LARGEST name --
-        # silently keeping one of the nine and dropping the rest. .pnvm files are per-module
-        # data, not revisions of each other, so there is no "newest" to pick.
-        pnvm.append(f)
-kept = {max(v)[1] for v in fam.values()} | set(pnvm)
-for f in sorted(kept):
-    shutil.copy2(os.path.join(src, f), f)
-print(f"    iwlwifi: {len(os.listdir(src))} upstream files -> {len(kept)} kept")
-PY
+    # Rule 1, and the gate that makes it unable to fail silently.
+    #
+    # firmware-curation.py selects newest-per-family from the DRIVER's own family list and
+    # exits non-zero on any file it cannot classify. `select` also PRINTS the class of every
+    # upstream file, so the tally below is computed from that output rather than asserted.
+    sel_list=$(mktemp)
+    python3 "$curation" select --upstream "$clone/intel/iwlwifi" > "$sel_list" \
+        || { echo "FAIL: firmware curation could not classify the upstream tree" >&2; exit 1; }
+    awk '$1 == "KEEP" || $1 == "PNVM" { print $2 }' "$sel_list" \
+        | while read -r f; do cp -p "$clone/intel/iwlwifi/$f" .; done
+    n_up=$(wc -l < "$sel_list")
+    n_keep=$(grep -c '^KEEP' "$sel_list" || true)
+    n_pnvm=$(grep -c '^PNVM' "$sel_list" || true)
+    n_sup=$(grep -c '^SUPERSEDED' "$sel_list" || true)
+    n_nr=$(grep -c '^NOT-REQUESTED' "$sel_list" || true)
+    # Count files, not entries: the same directory also holds the mediatek/ath10k/ath11k/
+    # rtw88/rtw89/LICENSES trees copied just above, and `ls | wc -l` counts those six
+    # directories too.
+    n_here=$(find . -maxdepth 1 -type f | wc -l)
+    rm -f "$sel_list"
+    echo "    iwlwifi: $n_up upstream files -> $n_keep newest revision + $n_pnvm .pnvm kept"
+    echo "             ($n_sup superseded revisions, $n_nr c-series names this kernel"
+    echo "              cannot request -- all accounted for, none silently dropped)"
+    [ "$n_here" -eq $(( n_keep + n_pnvm )) ] || {
+        echo "FAIL: selected $(( n_keep + n_pnvm )) iwlwifi files but copied $n_here" >&2
+        exit 1
+    }
 )
 
 total=$(du -sh "$subset/usr/lib/firmware" | cut -f1)
 echo "curated payload: $total installed"
+
+# --- the inventory gate -----------------------------------------------------------------
+# Run AFTER selection so the check is against what was actually built, and against the
+# pinned kernel source. Without a kernel tree the check cannot be done, and it must not be
+# quietly skipped: an inventory that cannot be verified is exactly the artefact the
+# curation defect produced. So it fails, naming what is missing.
+if [ ! -d "$kernel_iwl" ]; then
+    echo "FAIL: no kernel driver source at $kernel_iwl" >&2
+    echo "     The firmware inventory is derived from the driver's own MODULE_FIRMWARE()" >&2
+    echo "     declarations, so it cannot be verified without it. Build the kernel tree" >&2
+    echo "     (scripts/chroot-build-kernel.sh) or re-run from an existing build." >&2
+    exit 1
+fi
+echo "== firmware inventory gate =="
+python3 "$curation" verify \
+    --kernel-src "$kernel_iwl" \
+    --upstream "$clone/intel/iwlwifi" \
+    --inventory "$inventory" \
+    || { echo "FAIL: the curated payload does not match $inventory" >&2; exit 1; }
 
 if (( list_only )); then
     (cd "$subset/usr/lib/firmware" && du -sh * | sort -k2)
