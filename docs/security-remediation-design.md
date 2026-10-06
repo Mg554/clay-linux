@@ -28,6 +28,45 @@ This is worse than having no signatures. An auditor seeing 144 `.sig` files reas
 the supply chain is verified. It is not. The signing work was done; only the verification that
 makes it meaningful was not.
 
+### 1.1a EMPIRICAL RESULT: a tampered package installs silently
+
+The design below was written first, then **tested**. The test is more conclusive than any
+argument from reading code.
+
+**Setup.** One package (`clist-3.1.0-x86_64.clay`) was rebuilt with its payload altered and its
+manifest left byte-identical (`cmp` confirmed). The tamper is a marker string appended to
+`./usr/include/c-list.h`: 19295 → 19365 bytes. The tampered archive was written into a copy of
+the installation medium with `debugfs`, and `clay-install` was run against it.
+
+The manifest was deliberately preserved because an earlier attempt replaced it too, and
+`topo_order` rejected the set with "could not order the packages" — a *manifest* failure, which
+says nothing about authenticity. Preserving the manifest isolates the variable: ordering
+succeeds, so only authenticity could have caught this.
+
+| Measurement | Result |
+|---|---|
+| Packages on the medium | 144 |
+| **Signatures on the medium** | **0** |
+| `gpg` in the installed system | **absent** |
+| `sqv` in the installed system | **absent** |
+| Keyring (`/etc/pki`, `/root/.gnupg`, `/etc/trusted*`) | **none** |
+| `clay-install` exit code | **0** |
+| Installer output | `INSTALL COMPLETE.` |
+| Installer lines mentioning sign/verif/digest/hash/gpg/trust | **none** |
+| `e2fsck` on the result | **rc=0** |
+| Tamper marker found on the installed root | **yes** — `/* CLAY-TAMPER-MARKER-7f3a9c: payload altered, manifest untouched */`, installed size 19365 = tampered size |
+
+**Conclusion.** A package whose contents were altered after signing is extracted and installed
+without complaint. The `REJECTED` state does not exist on the install path. The remaining five
+scenarios in §1.4 need not be run to establish that: if a state cannot be reached under a
+directly substituted payload, no verification exists at all.
+
+Note the structural finding as well as the behavioural one: **the installation medium contains
+zero `.sig` files.** The signatures exist on the build host in `packages/`, are detached PGP
+signatures, and are never carried to the medium. The installer is not merely failing to check
+them — it is never given them. Any verification design must therefore also specify how the
+signature and the trusted keyring reach the installation medium, or it is unimplementable.
+
 ### 1.2 Required pipeline
 
 ```
@@ -160,6 +199,43 @@ The dead setuid surface found by the audit — `newuidmap`/`newgidmap` with empt
 user namespaces disabled in the kernel — is a direct consequence of
 [`testing-principles.md`](testing-principles.md) §10.1: these were kept "just in case" while
 `CONFIG_USER_NS=n` made them inoperable. Removing them is a small, uncontroversial win.
+
+### 2.3a EMPIRICAL RESULT: privilege state, measured on the installed root
+
+Not read from configuration — read from a live boot of an installed disk, with `/proc` for
+runtime privilege and an *attempted* authentication rather than a hash comparison.
+
+| Measurement | Result |
+|---|---|
+| `systemd-udevd` | pid 127, **Uid=0 Gid=0** — root |
+| `dhcpcd` | pid 164, **Uid=0 Gid=0** — root |
+| `chronyd` | pid 304, **Uid=0 Gid=0** — root |
+| `iwd` | pid 760, **Uid=0 Gid=0** — root |
+| `sway` (graphical session) | pid 291, **Uid=1000** — unprivileged, as intended |
+| `sudo` / `doas` | **absent** |
+| PAM (`/etc/pam.d`) | **absent** |
+| setuid/setgid binaries on the installed root | **11** — `login su chage chfn chsh gpasswd newgrp newuidmap newgidmap passwd fusermount3` |
+| File capabilities (`getcap`) | **0 binaries** |
+| World-writable files outside `/tmp`,`/run`,`/var/tmp` | **0** |
+| `/tmp` mode | **1777** — correct |
+| `/etc/shadow` mode | **600** — correct |
+| `su - clay -c true` | succeeded |
+| root vs `clay` shadow hashes | **different** (`$6$CLAYSALT$…` vs `$6$CLAYUSR1$…`) |
+
+**Correction to the audit.** The audit called this a "shared root password". Measured precisely:
+the two accounts have **different hashes and different salts**, but both are derived from the
+same plaintext — `clay` for `root`, `clay` for the `clay` user (`scripts/init-etc.sh:95-96`,
+documented in `docs/versions.md` with the `openssl passwd -6 -salt` invocation that produced
+them). So the finding is **"one known plaintext password, known to be in the project's own
+documentation, unlocks both accounts"** — which is worse than "shared hash", because it is not
+merely shared but *published*.
+
+**Resolved from the audit's open question.** The audit recorded `/tmp` mode as unresolved
+pending confirmation on the installed root. It is **1777**, which is correct. That item is now
+closed.
+
+Also confirmed on the installed root: `newuidmap`/`newgidmap` remain present as dead setuid
+surface (§2.3's "NOT MET" rows are measured, not inferred).
 
 ### 2.4 Tests
 

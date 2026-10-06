@@ -336,4 +336,6 @@ and do not restate them:
   signature verification, the privilege model, and kernel hardening
 - [`docs/repo-hygiene.md`](repo-hygiene.md) — §8.2/§11.3, an assessment acted on without deleting
   anything
+- [`docs/hardware-validation-lab-report.md`](hardware-validation-lab-report.md) — lab inventory,
+  the firmware-compatibility finding, and why stages 1-11 are `NOT TESTED`
 - [`CONTRIBUTING.md`](../CONTRIBUTING.md) — contribution entry point
