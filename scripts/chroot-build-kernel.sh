@@ -374,11 +374,48 @@ check_objs crypto/af_alg.o 1 CRYPTO_USER_API
 check_objs crypto/algif_skcipher.o 1 CRYPTO_USER_API_SKCIPHER
 check_objs crypto/algif_hash.o 1 CRYPTO_USER_API_HASH
 check_objs drivers/bluetooth/btusb.o 1 BT_HCIBTUSB
-check_objs drivers/net/wireless/intel/iwlwifi/cfg/6000.o 1 IWLMVM
-check_objs drivers/net/wireless/intel/iwlwifi/mvm/station.o 1 IWLMVM-opmode
+# cfg/7000.o and mvm/sta.o, NOT cfg/6000.o and mvm/station.o as an earlier version of
+# this gate asserted. Both named paths are wrong on a CORRECT build, and the failure is
+# worse than a wrong gate because it is indistinguishable from the defect this gate exists
+# to catch. iwlwifi/Makefile:13 splits the opmode objects between the two symbols:
+#
+#     line 12  iwlwifi-$(CONFIG_IWLDVM) += cfg/1000.o cfg/2000.o cfg/5000.o cfg/6000.o
+#     line 13  iwlwifi-$(CONFIG_IWLMVM) += cfg/7000.o cfg/8000.o cfg/9000.o cfg/22000.o
+#     line 14  iwlwifi-$(CONFIG_IWLMVM) += cfg/ax210.o cfg/bz.o cfg/sc.o cfg/dr.o
+#
+# so cfg/6000.o is an IWLDVM object. CLAY sets CONFIG_IWLMVM=m and leaves IWLDVM unset,
+# so cfg/6000.o is never built on a correct build -- it is built precisely when the WRONG
+# opmode is enabled. Pointing the gate at it asserted the opposite of its own intent, and
+# when the fix worked and the gate went red, the two readings were indistinguishable from
+# the log line alone. Measured on the tree that has IWLMVM working correctly:
+#
+#     cfg/6000.o    absent   (IWLDVM object; IWLDVM is not set)
+#     cfg/7000.o    present  (IWLMVM)
+#     mvm/station.o absent   (no such file in 6.12)
+#     mvm/sta.o     present  (IWLMVM; mvm/Makefile:5)
+#
+# The lesson is the same one already recorded for algif_skcipher.o above, reached the
+# other way round: the gate must name an object the SYMBOL OWNS. A path that exists in
+# some configuration is not enough -- the configuration has to be the one requested.
+check_objs drivers/net/wireless/intel/iwlwifi/cfg/7000.o 1 IWLMVM
+check_objs drivers/net/wireless/intel/iwlwifi/mvm/sta.o 1 IWLMVM-opmode
+# And the negative of the same point, asserted rather than assumed: the IWLDVM object must
+# be ABSENT, because CLAY does not request that opmode. If someone adds --module IWLDVM
+# this goes red and says why, rather than the extra opmode arriving unremarked.
+_ndvm=$(find ./drivers/net/wireless/intel/iwlwifi/cfg -name 6000.o 2>/dev/null | wc -l)
+if [ "$_ndvm" -eq 0 ]; then
+    echo "   ok  IWLDVM is not built -- CLAY requests CONFIG_IWLMVM only"
+else
+    echo "FAIL: IWLDVM objects present (6000.o) but IWLDVM is not requested" >&2
+    echo "      Two opmodes doubles the firmware surface for no supported device." >&2
+    _ckfail=$((_ckfail+1))
+fi
 check_objs drivers/net/wireless/realtek/rtw88/pci.o 1 RTW88_PCI
 check_objs drivers/net/wireless/ath/ath10k/pci.o 1 ATH10K_PCI
-[ "$_ckfail" -eq 0 ] || { echo "FAIL: $_ckfail of $_ck symbol(s) produced nothing" >&2; exit 1; }
+# "_ckfail of _ck" would undercount: the IWLDVM-absence arm above increments _ckfail
+# without incrementing _ck, because it is the negative of a symbol rather than a symbol.
+# Report both numbers separately so the count is not quietly wrong.
+[ "$_ckfail" -eq 0 ] || { echo "FAIL: $_ckfail gate condition(s) failed (of $_ck symbol checks plus 1 absence check)" >&2; exit 1; }
 
 # The device table, asserted on the final module rather than on the object. This is the
 # contract the PCI core actually consumes: the alias list in the module .modinfo, which
