@@ -162,24 +162,79 @@ one, plus a false P0 in the project's own status documents.
 `CLAY-MOD-NOISY` now reports the condition truthfully — loaded, N errors logged, self-healed,
 verdict unaffected — so the log states the fact instead of implying a fault.
 
-## 6. Recommendation, not action
+## 5a. What is computable without booting: the noisy SET, not the noisy COUNT
 
-Per the instruction not to modify the loader or drivers yet:
+**Status: the set of modules capable of emitting the noise is determined. The round-count
+variable remains UNKNOWN. Nothing here is suppressed.**
 
-**Worth fixing, for diagnosability only.** Loading each module's dependencies *before* the module
-itself — a topological walk of `modules.dep` instead of a flat list — would eliminate the rejected
-first attempts and with them the noise, at the cost of a few lines in `rc.boot`.
+Added after the PCI-alias remediation, because that remediation changed the input and the
+question deserved to be re-asked against a tree whose driver configuration is now known.
 
-**Explicitly not claimed:** that this would change any functional outcome. It would not. The
-modules already load.
+`scripts/diagnostic-storm-analysis.sh` derives the noisy set from two files that are on hand —
+`modules.dep` and `rc.boot`'s `CLAY_MOD_REQUIRED` list — with no boot at all. The rule:
 
-**Blocked on:** deciding whether the remaining intermittency is worth understanding first. If the
-count can vary between 0 and 386 for reasons not yet identified, suppressing the symptom without
-explaining it would be treating a measurement rather than a cause — which
-[`testing-principles.md`](testing-principles.md) §9.3 specifically forbids.
+> A module in the loop emits unresolved-symbol errors if and only if, at the moment the loop
+> reaches it, some module it depends on is not yet loaded.
 
-Recommended order: instrument the resolution order → establish why the round count varies → then
-decide whether suppression is appropriate or whether the variability is itself the finding.
+Evaluated in loop order, with each module's dependencies counted as resident once `modprobe`
+has loaded them:
+
+| Module | Verdict | Reason |
+|---|---|---|
+| `iwlwifi` | CLEAN | no declared dependency — **see the caveat below** |
+| `mt76` | CLEAN | no declared dependency |
+| `mt7921e` | CAN-NOISY | at reach: `mt7921_common`, `mt792x_lib`, `mt76_connac_lib` absent |
+| `ath10k_pci` | CAN-NOISY | at reach: `ath10k_core`, `ath` absent |
+| `ath10k_core` | CLEAN | deps already resident via the earlier `ath10k_pci` entry |
+| `ath11k_pci` | CAN-NOISY | at reach: `mhi`, `ath11k`, `qmi_helpers` absent |
+| `ath12k` | CLEAN | deps already resident via `ath11k_pci` |
+| `rtw88_pci` | CAN-NOISY | at reach: `rtw88_core` absent |
+| `rtw88_8821ce` | CAN-NOISY | at reach: `rtw88_8821c` absent |
+| `rtw89_pci` | CAN-NOISY | at reach: `rtw89_core` absent |
+| `rtw89_8852be` | CAN-NOISY | at reach: `rtw89_8852b`, `rtw89_8852b_common` absent |
+| `btusb` | CAN-NOISY | at reach: 6 bluetooth/crypto deps absent |
+
+**Predicted 8 CAN-NOISY. Observed: 8 of 12 noisy.** The set is determined by the loop order and
+`modules.dep`, and is the same on every boot — which is consistent with the observation that the
+*count* varies while the *set* does not.
+
+### The caveat that makes this weaker than it looks
+
+`iwlwifi` is CLEAN in this table for the wrong reason. It has no declared dependencies because
+its opmode objects were never compiled: `CONFIG_IWLMVM` is unset (the symbol was misspelled
+`IWL_MVM` — see the PCI-alias remediation). The `iwlwifi` Makefile says it should carry
+`cfg/{7000,8000,9000,22000,ax210,bz,sc,dr}.o` and `fw/{paging,smem,init}.o` once `IWLMVM` is on,
+which would give it dependencies and make it CAN-NOISY like the rest.
+
+**So the 8-of-8 agreement is a match against a tree with a known defect in it.** It is not
+evidence that the rule holds in general. The script prints this caveat on every run rather than
+being tuned until it agrees.
+
+### What is still UNKNOWN, and is not going to be claimed
+
+The **round count**. The storm analysis records `modprobe ath10k_pci` from a verified-empty
+baseline producing 80 error lines in two rounds on one run and **0** lines in one round on
+another. The commands differ only by a `-v` flag busybox ignores; the baseline is identical; both
+runs ended with the module loaded. A deterministic resolution order cannot produce both outcomes
+from identical inputs, so something outside the command differs — and nothing measured so far
+identifies what.
+
+That is the residual of [`testing-principles.md`](testing-principles.md) §9.3: an unexplained
+observation is not a root cause. **No mechanism is proposed.** The withdrawn
+"race with kernel autoloading" hypothesis is **not** reinstated: §2.2 shows the kernel autoloaded
+nothing and §2.4 shows the bursts are sequential.
+
+### No suppression, and why
+
+Loading each module's dependencies before the module itself — a topological walk of
+`modules.dep` instead of a flat list — would eliminate the rejected first attempts and with
+them the noise. That is worth doing **for diagnosability only**, and it is explicitly **not**
+claimed to change any functional outcome, because the modules already load on every boot.
+
+It is **not** done here, for the reason §9.3 gives: suppressing the symptom while the
+round-count variable is unexplained is treating a measurement rather than a cause. Worse, the
+variability is the finding — a boot that emits 386 lines and a boot that emits 0 are the same
+system, and removing the noise would remove the only evidence that the two paths exist.
 
 ## 7. Harness integrity
 

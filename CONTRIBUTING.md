@@ -52,7 +52,9 @@ it.
 | [`docs/module-loader-investigation.md`](docs/module-loader-investigation.md) | A worked example: how a false P0 was caught, and the three harness bugs found alongside it |
 | [`docs/diagnostic-error-storm.md`](docs/diagnostic-error-storm.md) | Separating a diagnostic-integrity problem from a functional verdict |
 | [`docs/hardware-validation-procedure.md`](docs/hardware-validation-procedure.md) | The eleven-stage physical hardware procedure, and what QEMU cannot prove |
-| [`docs/security-remediation-design.md`](docs/security-remediation-design.md) | Designs for signature verification, the privilege model, and kernel hardening. **Design only — nothing implemented** |
+| [`docs/security-remediation-design.md`](docs/security-remediation-design.md) | Designs for signature verification, the privilege model, and kernel hardening. **Design only — §1 and §2 are now implemented; §3 (kernel hardening) is not** |
+| [`docs/privilege-model.md`](docs/privilege-model.md) | The intended privilege model, the credential remediation, and the per-daemon privilege evaluation |
+| [`docs/firmware-inventory.tsv`](docs/firmware-inventory.tsv) | The reviewed contract between the pinned kernel and the pinned firmware. `fetch-firmware.sh` re-derives it and refuses to build on drift |
 | [`docs/repo-hygiene.md`](docs/repo-hygiene.md) | Disposition of the 43 GB rehearsal tree — assessed, nothing deleted |
 | [`docs/hardware-validation-lab-report.md`](docs/hardware-validation-lab-report.md) | What the lab hardware is, why the bench is blocked, and the iwlwifi firmware-compatibility finding |
 | `scripts/check-docs.py` | Documentation-graph coherence check. Run it after editing any of the above |
