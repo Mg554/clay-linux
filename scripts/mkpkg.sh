@@ -8,15 +8,17 @@
 #                          directories get "-" instead of a hash)
 #   ./<payload...>      — the staged files at their DESTDIR-relative paths
 #
-# Also produces a detached GPG signature: <out>.sig
+# Also produces a detached signature: <out>.sig, a raw Ed25519 signature over the byte
+# string "clay-package-v1 <sha256 of the .clay file>". See the signing section below.
 #
 # Usage: bash scripts/mkpkg.sh <stage-dir> <name> <version> "<deps>" <out.clay>
 #   <deps> is a comma-separated runtime dependency list (may be empty).
 #   The manifest's name/version must match docs/versions.md pins (checked
 #   by the caller, chroot-pkg-all.sh).
 #
-# Verification is the installer's job (mkunion.sh re-checks every hash);
-# this script ALSO self-checks by re-listing the tar it just wrote.
+# Verification is the installer's job, and clay-install now does it: this script proves the
+# signature verifies at write time, and the installer proves it again before extraction and
+# again at extraction. This script ALSO self-checks by re-listing the tar it just wrote.
 set -eu
 set -o pipefail
 export LC_ALL=C
@@ -62,15 +64,56 @@ if ! tar -xOf "$out" .clay/manifest | cmp -s - "$work/.clay/manifest"; then
     exit 1
 fi
 
-# Sign the package with the project signing key.
+# Sign the package.
+#
+# WHAT IS SIGNED: the exact byte string "clay-package-v1 <sha256 of the .clay file>", with
+# no trailing newline. The package is an xz tar holding ./...payload and ./.clay/manifest,
+# so signing the file covers both -- there is no separate manifest digest to check, and
+# therefore no window in which a payload and a manifest can disagree.
+#
+# Ed25519 via openssl, replacing an OpenPGP RSA signature. GPG produced a signature nothing
+# in the installed system could verify: the medium has no gpg, no gpgv and no sqv, so the
+# signed package set was unverifiable at the only point verification matters. openssl is
+# already in the package set, so this adds no runtime dependency.
+#
+# The signature is written ALONGSIDE the package rather than inside it. Inside would be
+# self-referential -- the signature would be of a file that does not exist until the
+# signature is in it -- and it would be extracted into the target root, where a signature
+# sitting next to the payload it covers is one `rm` away from being useless.
 sig="${out}.sig"
-if [[ -d "$keys_dir" && -f "$keys_dir/pubring.kbx" ]]; then
-    gpg --homedir "$keys_dir" --batch --yes --detach-sign --armor --output "$sig" "$out"
+sign_key="$keys_dir/clay-release-ed25519.pem"
+
+if [[ -f "$sign_key" ]]; then
+    msg=$(printf 'clay-package-v1 %s' "$(sha256sum "$out" | cut -d' ' -f1)")
+    printf '%s' "$msg" > "$work/.clay/sigmsg"
+    if ! openssl pkeyutl -sign -inkey "$sign_key" -rawin \
+            -in "$work/.clay/sigmsg" -out "$sig" 2>/dev/null; then
+        echo "FAIL mkpkg: could not sign $out" >&2
+        rm -f "$sig"
+        exit 1
+    fi
+    # Verify what was just written, against the public key, before declaring success. A
+    # signature file that exists but does not verify is worse than none: the installer's
+    # gate treats presence as meaningful, and a broken signer would be discovered as
+    # "all 144 packages rejected" rather than as "the signer is broken".
+    pub="$keys_dir/clay-release-ed25519.pub"
+    [[ -f "$pub" ]] || { echo "FAIL mkpkg: no public key at $pub" >&2; rm -f "$sig"; exit 1; }
+    if ! openssl pkeyutl -verify -pubin -inkey "$pub" -rawin \
+            -in "$work/.clay/sigmsg" -sigfile "$sig" >/dev/null 2>&1; then
+        echo "FAIL mkpkg: the signature just written does not verify against $pub" >&2
+        rm -f "$sig"
+        exit 1
+    fi
     echo "SIGNED $out -> $sig"
 else
-    echo "WARN mkpkg: no signing key in $keys_dir; package unsigned" >&2
-    # Touch a placeholder so the file exists (pkg-closure will enforce later)
-    touch "$sig"
+    # No signing key. The package is still built, and the signature is absent rather than
+    # present-and-empty: an empty .sig is indistinguishable from an interrupted signing run,
+    # and the installer treats an absent signature as UNKNOWN and a present one as a
+    # verification failure. The two mean different things and must not share a state.
+    echo "FAIL mkpkg: no signing key at $sign_key -- refusing to build an unsigned package" >&2
+    echo "      run scripts/generate-signing-key.sh first" >&2
+    rm -f "$sig"
+    exit 1
 fi
 
 n=$(tar -tf "$out" | wc -l)

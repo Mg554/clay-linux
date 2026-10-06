@@ -4,7 +4,12 @@
 # For every package: read .clay/manifest from the tar, collect provides
 # (name) and requires (depends, comma-separated). Every requirement must be
 # satisfied by the set; every package file must be listed exactly once.
-# Also verifies GPG detached signatures (.sig) if a signing key exists.
+# Also verifies the detached Ed25519 signature of every package against the project's
+# signing key. Unlike the previous GPG check, this is MANDATORY: signing is not optional
+# for a CLAY package, so a package with no signature is a build failure here rather than a
+# warning. The old version printed "no signing key; skipping signature check" and exited 0,
+# which meant a build with no key at all produced a completely unsigned package set and
+# reported success.
 # Exits non-zero with a report otherwise.
 #
 # Usage: bash scripts/pkg-closure.sh <pkg-dir>
@@ -18,8 +23,23 @@ trap 'rm -rf "$tmp"' EXIT
 
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 keys_dir="$project_root/keys"
-have_key=false
-[[ -d "$keys_dir" && -f "$keys_dir/pubring.kbx" ]] && have_key=true
+sign_pub="$keys_dir/clay-release-ed25519.pub"
+
+# The signing key is mandatory, and its ABSENCE stops the build here. The previous version
+# carried `have_key=false` and printed "no signing key; skipping signature check" and
+# exited 0 -- so a build with no key produced a completely unsigned package set and
+# reported success. This is the one place a missing tool must be fatal, because the thing
+# it is missing is the property the package set is supposed to have.
+[[ -f "$sign_pub" ]] || {
+    echo "FAIL closure: no signing key at $sign_pub" >&2
+    echo "      run scripts/generate-signing-key.sh. An unsigned package set is not a CLAY" >&2
+    echo "      package set, and clay-install will refuse to install one." >&2
+    exit 1
+}
+command -v openssl >/dev/null 2>&1 || {
+    echo "FAIL closure: openssl is required to verify package signatures" >&2
+    exit 1
+}
 
 provides=" "
 fail=0
@@ -54,22 +74,33 @@ for p in "${pkgs[@]}"; do
         echo "FAIL closure: $base lists $n_man files but tar holds $n_tar payload entries" >&2
         fail=1
     fi
-    # Verify GPG signature if key exists
+    # Verify the detached Ed25519 signature. Mandatory: no signature is a failure, not a
+    # warning. The signed message is the exact byte string clay-install recomputes, so this
+    # check and the installer's are the same check on the same bytes -- if they disagree,
+    # one of them is wrong, and the disagreement would show up as an install that rejects
+    # every package this script approved.
     sig="${p}.sig"
-    if [[ "$have_key" == true ]]; then
-        if [[ -f "$sig" ]]; then
-            if ! gpg --homedir "$keys_dir" --verify "$sig" "$p" >/dev/null 2>&1; then
-                echo "FAIL closure: $base signature verification FAILED" >&2
-                fail=1
-            else
-                echo "SIG  OK $base"
-            fi
+    if [[ ! -f "$sig" ]]; then
+        echo "FAIL closure: $base has no .sig file (signing is enforced)" >&2
+        fail=1
+    elif [[ ! -s "$sig" ]]; then
+        # An empty .sig is what an interrupted signing run leaves behind. Treating it as
+        # "present but invalid" would blame the package; treating it as absent is the
+        # honest description, and the installer draws the same distinction.
+        echo "FAIL closure: $base has an EMPTY .sig file (interrupted signing?)" >&2
+        fail=1
+    else
+        sigmsg="$tmp/${base}.sigmsg"
+        printf 'clay-package-v1 %s' "$(sha256sum "$p" | cut -d' ' -f1)" > "$sigmsg"
+        if openssl pkeyutl -verify -pubin -inkey "$sign_pub" -rawin \
+               -in "$sigmsg" -sigfile "$sig" >/dev/null 2>&1; then
+            echo "SIG  OK $base"
         else
-            echo "FAIL closure: $base missing .sig file (signing is enforced)" >&2
+            echo "FAIL closure: $base signature does NOT verify against $sign_pub" >&2
+            echo "      Either the package was altered after signing, or the signer is" >&2
+            echo "      broken. clay-install will reject this package." >&2
             fail=1
         fi
-    else
-        echo "WARN closure: $base no signing key; skipping signature check" >&2
     fi
     printf 'PKG %-12s %-10s deps:[%s] files:%s\n' "$name" "$ver" "$deps" "$n_man"
 done
