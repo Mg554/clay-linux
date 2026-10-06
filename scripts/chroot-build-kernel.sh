@@ -187,7 +187,7 @@ make defconfig > configure.log 2>&1
     --enable VGA_CONSOLE \
     --enable FIRMWARE_CLASS \
     --module IWLWIFI \
-    --module IWL_MVM \
+    --module IWLMVM \
     --module MT7921E \
     --module MT76_CORE \
     --module MT7921_COMMON \
@@ -225,6 +225,42 @@ make defconfig > configure.log 2>&1
     --module BT_RFCOMM_TTY \
     --module BT_BNEP \
     --enable BT_HIDP
+
+# IWL_MVM -> IWLMVM. THE SIXTH instance of the trap documented below, and the most
+# expensive one, because it silently produced a kernel that compiles cleanly, boots,
+# loads iwlwifi.ko successfully, and cannot bind ANY Intel device.
+#
+# The Kconfig symbol is IWLMVM (drivers/net/wireless/intel/iwlwifi/Kconfig:74). There is
+# no IWL_MVM. `scripts/config --module IWL_MVM` writes CONFIG_IWL_MVM=m into .config,
+# olddefconfig discards it because no Kconfig claims that name, and the build succeeds.
+#
+# What that costs, measured on the shipped 6.12.110 tree:
+#
+#   .config                     # CONFIG_IWLDVM is not set
+#                               # CONFIG_IWLMVM is not set
+#   .config warning             "# WARNING: iwlwifi is useless without IWLDVM or IWLMVM"
+#                               <- the kernel says this itself, in the config file
+#   cfg/*.o built               0        (Makefile: iwlwifi-$(CONFIG_IWLMVM) += cfg/...)
+#   mvm/*.o built               0
+#   iwl_hw_card_ids[]           40 bytes = exactly ONE entry, the {0} terminator
+#                               (the ath10k table is 400 bytes = 10 entries)
+#   __mod_pci__iwl_hw_card_ids_device_table   present, 40 bytes
+#   MODULE_ALIAS in iwlwifi.mod.c            0
+#   modinfo -F alias iwlwifi.ko              0
+#
+# The chain is: both op-mode blocks in pcie/drv.c are inside
+# `#if IS_ENABLED(CONFIG_IWLDVM)` / `#if IS_ENABLED(CONFIG_IWLMVM)`, so the entire PCI id
+# table is empty except its terminator. modpost is CORRECT to emit no aliases -- there is
+# nothing to alias. do_table() (scripts/mod/file2alias.c:1522) subtracts the last entry as
+# a terminator, so one entry yields zero aliases. Nothing is lost after modpost; the table
+# was empty before it.
+#
+# This is why the defect reads as "PCI aliases missing" rather than as "the driver knows no
+# devices", and why it survived: iwlwifi.ko loads, so every existing module check passes,
+# and QEMU exposes no Intel radio, so nothing ever tries to bind one.
+#
+# The check that catches this class is right below: the object-count gate.
+
 # Realtek and Bluetooth, added after the first attempt built neither.
 #
 # RTW88=y building zero objects is the parent-symbol trap: RTW88 is a tristate that selects
@@ -254,6 +290,20 @@ make defconfig > configure.log 2>&1
 # choices, resolves the rest)
 make olddefconfig >> configure.log 2>&1
 
+# --- every --enable/--module above must produce objects ---------------------------------
+# This is the gate that the five earlier misses in this script all lacked, and it exists
+# because each of them failed the same way: a clean build, a plausible .config, and a
+# feature that was simply absent. Only an object count under the tree notices.
+#
+#   AF_ALG      no `config AF_ALG` exists; CRYPTO_USER_API selects it
+#   _CIPHER     the symbol is CRYPTO_USER_API_SKCIPHER
+#   BTUSB       renamed to BT_HCIBTUSB in 6.12
+#   BT_HCIBTUSB alone   BT_HCIBTUSB depends on BT, which olddefconfig had dropped
+#   IWL_MVM     the symbol is IWLMVM
+#
+# Format: <object-path-relative-to-tree>|<minimum count>|<what it proves>. A path with no
+# objects is the silent failure; the count is the floor, not the exact value, because some
+# of these are config-dependent and a floor is what survives a legitimate config change.
 echo "== kernel: make -j (this is the long part) =="
 make -j "$jobs" > make.log 2>&1
 # headers_install is NOT needed for booting; the bzImage is the deliverable
@@ -286,6 +336,64 @@ esac
 echo "== kernel modules (kver $kver) =="
 rm -rf /build/modroot
 make -j "$jobs" modules > make-modules.log 2>&1 || { echo "FAIL: make modules" >&2; tail -20 make-modules.log >&2; exit 1; }
+
+# --- the symbol gate, now authoritative -------------------------------------------------
+# The pre-build pass above is advisory on a fresh unpack because no objects exist yet.
+# This is the authoritative one: every object named in the scripts/config list must now
+# exist, or the build failed in the way it always fails -- cleanly, with a plausible
+# .config and a feature that is simply absent.
+#
+# Re-run rather than recalled, because the point of the gate is that it does not depend on
+# a human remembering to look.
+# NO SINGLE QUOTES anywhere in this block. It lives inside a single-quoted driver string
+# (file header), so one apostrophe terminates the string early and everything after it is
+# executed as shell -- which is how the original AF_ALG troubleshooting block broke, with
+# "hda-duplex: command not found". Five were introduced here and caught by `bash -n`
+# before the build ran. Use "$_pat" and \* escapes instead.
+echo "== kernel: verify every requested symbol produced objects (authoritative) =="
+_ck=0; _ckfail=0
+check_objs() {
+    _pat=$1; _min=$2; _why=$3
+    _n=$(find . -path "./$_pat" -name \*.o 2>/dev/null | wc -l)
+    if [ "$_n" -lt "$_min" ]; then
+        echo "FAIL: $_why -- $_pat has $_n object(s), expected >= $_min" >&2
+        echo "      A --enable of a misnamed or unsatisfiable symbol produces exactly this:" >&2
+        echo "      a successful build and an absent feature." >&2
+        _ckfail=$((_ckfail+1))
+    else
+        echo "   ok  $_why -- $_n object(s)"
+    fi
+    _ck=$((_ck+1))
+}
+check_objs crypto/af_alg.o 1 CRYPTO_USER_API
+# algif_skcipher.o, not as_generic.o. The symbol that exists is
+# CRYPTO_USER_API_SKCIPHER, and crypto/Makefile:177 maps it to algif_skcipher.o; there is
+# no crypto/as_generic.o in 6.12. A gate entry pointing at a path that does not exist
+# fails on a CORRECT build, which teaches people to ignore it -- so the path is the one
+# the Makefile names, checked rather than assumed.
+check_objs crypto/algif_skcipher.o 1 CRYPTO_USER_API_SKCIPHER
+check_objs crypto/algif_hash.o 1 CRYPTO_USER_API_HASH
+check_objs drivers/bluetooth/btusb.o 1 BT_HCIBTUSB
+check_objs drivers/net/wireless/intel/iwlwifi/cfg/6000.o 1 IWLMVM
+check_objs drivers/net/wireless/intel/iwlwifi/mvm/station.o 1 IWLMVM-opmode
+check_objs drivers/net/wireless/realtek/rtw88/pci.o 1 RTW88_PCI
+check_objs drivers/net/wireless/ath/ath10k/pci.o 1 ATH10K_PCI
+[ "$_ckfail" -eq 0 ] || { echo "FAIL: $_ckfail of $_ck symbol(s) produced nothing" >&2; exit 1; }
+
+# The device table, asserted on the final module rather than on the object. This is the
+# contract the PCI core actually consumes: the alias list in the module .modinfo, which
+# is what /sys/bus/pci/devices/*/modalias is matched against to call request_module(). A
+# non-empty object table is necessary; a populated alias list is the thing that matters.
+_ck_alias=$(modinfo -F alias drivers/net/wireless/intel/iwlwifi/iwlwifi.ko 2>/dev/null \
+            | grep -c "^pci:" || true)
+if [ "$_ck_alias" -lt 10 ]; then
+    echo "FAIL: iwlwifi.ko declares $_ck_alias PCI alias(es)." >&2
+    echo "      A configured 6.12 iwlwifi declares hundreds (one per IWL_PCI_DEVICE entry)." >&2
+    echo "      Ten is a deliberately low floor; anything near it means the id table was" >&2
+    echo "      preprocessed away. The module still LOADS, which is why this survived." >&2
+    exit 1
+fi
+echo "   ok  iwlwifi.ko PCI aliases -- $_ck_alias"
 make modules_install INSTALL_MOD_PATH=/build/modroot > modules-install.log 2>&1 \
   || { echo "FAIL: make modules_install" >&2; tail -20 modules-install.log >&2; exit 1; }
 _nmod=$(find /build/modroot/lib/modules -name \*.ko\* | wc -l)
