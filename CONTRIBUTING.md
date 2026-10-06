@@ -54,6 +54,7 @@ it.
 | [`docs/hardware-validation-procedure.md`](docs/hardware-validation-procedure.md) | The eleven-stage physical hardware procedure, and what QEMU cannot prove |
 | [`docs/security-remediation-design.md`](docs/security-remediation-design.md) | Designs for signature verification, the privilege model, and kernel hardening. **Design only — §1 and §2 are now implemented; §3 (kernel hardening) is not** |
 | [`docs/privilege-model.md`](docs/privilege-model.md) | The intended privilege model, the credential remediation, and the per-daemon privilege evaluation |
+| [`docs/remediation-report.md`](docs/remediation-report.md) | What the remediation phase changed, what it proved, and what remains UNKNOWN or untested |
 | [`docs/firmware-inventory.tsv`](docs/firmware-inventory.tsv) | The reviewed contract between the pinned kernel and the pinned firmware. `fetch-firmware.sh` re-derives it and refuses to build on drift |
 | [`docs/repo-hygiene.md`](docs/repo-hygiene.md) | Disposition of the 43 GB rehearsal tree — assessed, nothing deleted |
 | [`docs/hardware-validation-lab-report.md`](docs/hardware-validation-lab-report.md) | What the lab hardware is, why the bench is blocked, and the iwlwifi firmware-compatibility finding |
