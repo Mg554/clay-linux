@@ -40,6 +40,13 @@
 # Reference: docs/testing-principles.md 3.2 (demonstrate the failure), 4 (classify
 # honestly), 5 (simulated vs physical).
 #
+# WHAT IS BELOW IS WRITTEN TO HOLD ON BOTH SIDES OF THE FIX. The paragraph above records
+# the defect as it was found and is kept as provenance. Two checks that are still phrased
+# as "the table is empty" would have gone red on a correct rebuild and been read as a
+# regression, so sections C and D assert a property and a relationship instead. The
+# distinction matters: a gate that can only be red is not a gate, and one that can only
+# be green is a decoration.
+#
 # Usage: bash scripts/verify-pci-aliases.sh [--module-tree DIR]
 set -u
 export LC_ALL=C
@@ -139,7 +146,11 @@ if [ -n "$tree" ] && [ -d "$tree" ]; then
 fi
 
 echo
-echo "== C. iwlwifi: the id table is EMPTY, and that is the defect =="
+echo "== C. iwlwifi: the device table, measured against the source that declares it =="
+# This section asserts a PROPERTY of the table -- that it holds more than its {0}
+# terminator -- not a particular count. It was written to be red on the tree as it
+# stood, and an earlier wording ("the table is EMPTY, and that is the defect") baked
+# that into the section title, so it could only ever describe the unfixed state.
 obj="$ksrc/drivers/net/wireless/intel/iwlwifi/pcie/drv.o"
 [ -f "$obj" ] || die "no pcie/drv.o under $ksrc -- the kernel has not been built here"
 
@@ -158,7 +169,8 @@ else
     bad "the compiled object still carries the device table symbol" "absent"
 fi
 
-# C3. THE FINDING. One entry = the {0} terminator = an empty table.
+# C3. THE FINDING. The source declares hundreds of ids; the object must carry them.
+# One entry is the {0} terminator and nothing else; ten entries is a populated table.
 sym=$(table_bytes "$obj")
 say "      iwl_hw_card_ids[] = ${sym:-?} bytes = $(( ${sym:-0} / 40 )) entries"
 if [ -n "$sym" ] && [ "$sym" -lt 400 ]; then
@@ -201,7 +213,7 @@ if [ "$nc" -gt 0 ]; then ok "iwlwifi cfg/*.o were compiled" "$nc objects"
 else bad "iwlwifi cfg/*.o were compiled" "0 -- the whole opmode layer is missing"; fi
 
 echo
-echo "== D. modpost is not at fault: it emits nothing because there is nothing =="
+echo "== D. modpost emits one alias per table entry, less the terminator =="
 # Separates "modpost lost the aliases" from "the table was already empty". It has to be
 # demonstrated rather than asserted, because "modpost did it wrong" is the obvious
 # suspect and would send someone to patch the kernel build system.
@@ -219,23 +231,195 @@ if [ -x "$modpost" ] && [ -f "$obj" ]; then
     # the wrong layer. Verified: the same two objects run separately give 9 and 0.
     ( cd "$w/ath" && "$modpost" -M -E -w -o ../s1.out pci.o ) >"$w/log-ath" 2>&1 || true
     ( cd "$w/iwl" && "$modpost" -M -E -w -o ../s2.out drv.o ) >"$w/log-iwl" 2>&1 || true
-    nath=$(grep -c MODULE_ALIAS "$w/ath/pci.mod.c" 2>/dev/null || echo 0)
-    niwl=$(grep -c MODULE_ALIAS "$w/iwl/drv.mod.c" 2>/dev/null || echo 0)
-    say "      modpost: ath10k_pci -> $nath MODULE_ALIAS, iwlwifi drv.o -> $niwl MODULE_ALIAS"
+    # A COUNT, taken without `|| echo 0`. `grep -c` prints 0 AND exits 1 when the file
+    # exists but has no match, so `grep -c P f || echo 0` captures the two-line string
+    # "0\n0" and every integer comparison on it dies with "integer expression expected".
+    # The old form here did exactly that: with the defect present, drv.mod.c held zero
+    # aliases, the comparison errored, the if took the else branch, and the script
+    # reported FAIL "it produced 0\n0 -- so the table is NOT empty" -- a FAIL whose own
+    # text contradicts itself, asserting the opposite of what was measured. That is the
+    # worst failure mode this project keeps meeting: a rig that answers, wrongly.
+    # `grep -c` already prints 0 for both the no-file and no-match cases, so the `||`
+    # is not merely redundant here, it is harmful.
+    nath=$(grep -c MODULE_ALIAS "$w/ath/pci.mod.c" 2>/dev/null); nath=${nath:-0}
+    niwl=$(grep -c MODULE_ALIAS "$w/iwl/drv.mod.c" 2>/dev/null); niwl=${niwl:-0}
+    # modpost emits one alias per entry and DROPS the trailing {0} terminator, because
+    # do_table() treats an all-zero entry as the end of the list. So the expected count
+    # for any object is (table entries - 1), whatever the table happens to contain.
+    entries=${sym:-0}; entries=$(( entries / 40 ))
+    want_iwl=$(( entries - 1 ))
+    [ "$want_iwl" -ge 0 ] || want_iwl=0
+    say "      modpost: ath10k_pci -> $nath MODULE_ALIAS; iwlwifi drv.o -> $niwl MODULE_ALIAS"
+    say "      iwlwifi table holds $entries entries, so $want_iwl alias(es) is the correct output"
     if [ "$nath" -gt 0 ]; then
         ok "modpost generates aliases for a known-good object" "$nath aliases"
     else
-        bad "modpost generates aliases for a known-good object" "0 -- not reproducing upstream behaviour, so the iwlwifi zero proves nothing"
+        bad "modpost generates aliases for a known-good object" "0 -- not reproducing upstream behaviour, so the iwlwifi count proves nothing"
     fi
-    if [ "$niwl" -eq 0 ]; then
-        ok "modpost generates no aliases for the 1-entry iwlwifi table" \
-           "correct: do_table() drops the terminator, so 1 entry yields 0 aliases"
+    # Stated as a RELATIONSHIP rather than as a fixed number, because the previous
+    # version asserted the number 0 and therefore asserted the DEFECT: once iwlwifi is
+    # fixed it reports a table full of ids and modpost correctly emits aliases for all
+    # of them, at which point a correct build would have failed this gate. A test that
+    # cannot pass once the bug is fixed is a defect detector, not a gate. The relation
+    # holds on both sides of the fix -- 1 entry gives 0, N entries give N-1 -- so it
+    # still catches modpost dropping a populated table, and still catches it inventing
+    # aliases for an empty one.
+    if [ "$niwl" -eq "$want_iwl" ]; then
+        ok "modpost emits exactly one alias per table entry, less the terminator" \
+           "$niwl alias(es) for $entries entry/entries"
     else
-        bad "modpost generates no aliases for the 1-entry iwlwifi table" \
-            "it produced $niwl -- so the table is NOT empty and the C3 finding is wrong"
+        bad "modpost emits exactly one alias per table entry, less the terminator" \
+            "got $niwl, expected $want_iwl for a $entries-entry table"
+    fi
+
+    else
+    skipt "modpost reproduction" "modpost or object not available"
+fi
+
+# D2 is deliberately NOT nested inside the block above. It needs neither the iwlwifi
+# object nor the module tree, only modpost and the kernel headers, and keeping it
+# top-level is what makes it usable as the formula's justification on a tree where the
+# kernel has not been built yet.
+if [ -x "$modpost" ] && [ -d "$ksrc/include/linux" ]; then
+echo
+echo "== D2. the entries-1 relationship, measured on tables this script builds =="
+# The comparison in D rests on a formula: modpost emits one alias per table entry and
+# DROPS the trailing {0} terminator, so the expected count is (entries - 1). If that
+# formula were wrong, D would compare against the wrong number and go red on a healthy
+# tree -- and the natural reaction to a gate that blames modpost is to patch modpost.
+# An unmeasured assumption inside a gate is exactly what this file has been bitten by
+# twice already, so it is measured, here, on tables whose content this script chooses.
+#
+# Three real ids MUST give three aliases. One must give one. Zero -- a bare terminator,
+# which is the defective shape -- MUST give none. That last case is what makes the "0
+# aliases" reading of iwlwifi in section C interpretable: it is not merely consistent
+# with itself, it is the value this relationship predicts for that input.
+pw=$(mktemp -d)
+# Compiled against the tree's own headers, because the probe must be a real
+# struct pci_device_id for readelf's symbol size to mean anything.
+emit_table() {   # $1 = real id count, $2 = output object path
+    { echo '#define __KERNEL__'; echo '#define MODULE'
+      echo '#include <linux/types.h>'
+      echo '#include <linux/mod_devicetable.h>'
+      echo '#include <linux/module.h>'
+      echo 'static const struct pci_device_id probe_ids[] = {'
+      # printf, not echo, for any line containing a backslash. bash's echo builtin does
+      # NOT expand \t and \n in its arguments, so `echo '\t{ 0, 0, ... },'` writes a
+      # literal backslash-t into the C source and gcc rejects it with "stray '\' in
+      # program". zsh's echo DOES expand escapes, so the identical line succeeds under
+      # the interactive shell this was drafted in and fails under the bash the gate
+      # actually runs in -- a probe that passed on authoring and failed on execution,
+      # which is the worst order in which to find that out.
+      i=1; while [ "$i" -le "$1" ]; do
+          printf '\t{ 0x8086, 0x%04X },\n' $(( 0x1000 + i )); i=$(( i + 1 ))
+      done
+      printf '\t{ 0, 0, 0, 0, 0, 0, 0 },\n'
+      echo '};'
+      echo 'MODULE_DEVICE_TABLE(pci, probe_ids);'
+      echo 'MODULE_LICENSE("GPL");'
+    } > "$pw/p.c"
+    gcc -c -nostdinc -std=gnu11 \
+        -I"$ksrc/include" -I"$ksrc/arch/x86/include" \
+        -I"$ksrc/include/generated" -I"$ksrc/arch/x86/include/generated" \
+        -I"$ksrc/include/uapi" -I"$ksrc/arch/x86/include/uapi" \
+        -I"$ksrc/include/generated/uapi" -I"$ksrc/arch/x86/include/generated/uapi" \
+        -include "$ksrc/include/linux/kconfig.h" \
+        -o "$2" "$pw/p.c" 2>"$pw/cc.err"
+}
+for nreal in 3 1 0; do
+    rm -f "$pw/pr.mod.c" "$pw/pr.o"
+    if ! emit_table "$nreal" "$pw/pr.o" || [ ! -s "$pw/pr.o" ]; then
+        bad "the entries-1 relationship, $nreal real id(s)" \
+            "the probe object did not build: $(tail -1 "$pw/cc.err" 2>/dev/null)"
+        continue
+    fi
+    tb=$(readelf -sW "$pw/pr.o" 2>/dev/null \
+         | awk '/__mod_pci__.*_device_table/{print $3; exit}')
+    if [ -z "$tb" ]; then
+        # MODULE_DEVICE_TABLE expands to nothing without MODULE defined, which yields an
+        # object carrying no device table at all -- and a count of 0 that reads exactly
+        # like the defect. Same trap as the grep -c bug above, one level up: a plausible
+        # zero from a probe that never asked the question. Named explicitly so it cannot
+        # be mistaken for a measurement.
+        bad "the entries-1 relationship, $nreal real id(s)" \
+            "the probe object has no device table symbol -- MODULE_DEVICE_TABLE did not expand"
+        continue
+    fi
+    ( cd "$pw" && "$modpost" -M -E -w -o ../s.out pr.o ) >"$pw/log" 2>&1 || true
+    got=$(grep -c MODULE_ALIAS "$pw/pr.mod.c" 2>/dev/null); got=${got:-0}
+    ent=$(( tb / 40 )); want=$(( ent - 1 ))
+    [ "$want" -ge 0 ] || want=0
+    if [ "$got" -eq "$want" ]; then
+        ok "the entries-1 relationship, $nreal real id(s)" "$ent entries -> $got aliases"
+    else
+        bad "the entries-1 relationship, $nreal real id(s)" \
+            "$ent entries -> $got aliases, expected $want; the formula is wrong"
+    fi
+done
+rm -rf "$pw"
+
+# D3. the negative direction of D2, and it is a stronger one than "modpost gave the
+# wrong number".
+#
+# The first version of this arm assumed do_table() stops at an all-zero row anywhere in
+# the table, so that ids after a mid-table zero would be unreachable. That is FALSE, and
+# the assumption produced a FAIL: measured on this kernel, a table of
+#     {1001}, {0}, {1002}, {0}
+# emits three aliases including 00001002 -- modpost treats the interior zero as a
+# wildcard row rather than as end-of-list, so the count is 4-1 = 3 exactly as the formula
+# predicts and the ids are all reachable. The gate was reporting a modpost behaviour that
+# does not exist, which is the failure mode this file is meant to prevent, committed from
+# the other direction: I asserted a mechanism without measuring it.
+#
+# The real negative case is a table with NO terminator at all. modpost does not guess and
+# does not truncate: it refuses, with
+#     ERROR: modpost: pr: struct pci_device_id is not terminated with a NULL entry!
+# and writes no .mod.c whatsoever. So the aliases go from "all of them" to "none of them",
+# not to "some of them" -- and the entries-1 formula does not apply, because modpost never
+# got as far as counting. A gate that divided by the table size would report 2 expected
+# aliases, get 0, and correctly go red -- but for the wrong reason, and on a tree where
+# the real diagnosis is "modpost errored out".
+#
+# This arm therefore asserts the REFUSAL, which is the thing that is actually true, and
+# which is worth knowing: an unterminated table is a build-time error, not a silent
+# truncation. That is why a healthy driver never reaches this state, and it is also why
+# the iwlwifi defect could be an empty table rather than a partially-emitted one.
+d3w=$(mktemp -d)
+{ echo '#define __KERNEL__'; echo '#define MODULE'
+  echo '#include <linux/types.h>'
+  echo '#include <linux/mod_devicetable.h>'
+  echo '#include <linux/module.h>'
+  echo 'static const struct pci_device_id probe_ids[] = {'
+  printf '\t{ 0x8086, 0x1001 },\n'
+  printf '\t{ 0x8086, 0x1002 },\n'
+  echo '};'
+  echo 'MODULE_DEVICE_TABLE(pci, probe_ids);'
+  echo 'MODULE_LICENSE("GPL");'
+} > "$d3w/noterm.c"
+if gcc -c -nostdinc -std=gnu11 \
+    -I"$ksrc/include" -I"$ksrc/arch/x86/include" \
+    -I"$ksrc/include/generated" -I"$ksrc/arch/x86/include/generated" \
+    -I"$ksrc/include/uapi" -I"$ksrc/arch/x86/include/uapi" \
+    -I"$ksrc/include/generated/uapi" -I"$ksrc/arch/x86/include/generated/uapi" \
+    -include "$ksrc/include/linux/kconfig.h" \
+    -o "$d3w/noterm.o" "$d3w/noterm.c" 2>"$d3w/cc.err" && [ -s "$d3w/noterm.o" ]; then
+    ( cd "$d3w" && "$modpost" -M -E -w -o ../s.out noterm.o ) >"$d3w/log" 2>&1 || true
+    if grep -q 'not terminated with a NULL entry' "$d3w/log" && [ ! -f "$d3w/noterm.mod.c" ]; then
+        ok "an unterminated table is refused, not silently truncated" \
+           "modpost errors and writes no .mod.c, so the alias count is not a partial one"
+    else
+        bad "an unterminated table is refused, not silently truncated" \
+            "no refusal reported; modpost log: $(tail -1 "$d3w/log" 2>/dev/null)"
     fi
 else
-    skipt "modpost reproduction" "modpost or object not available"
+    skipt "an unterminated table is refused, not silently truncated" \
+        "the probe did not build: $(tail -1 "$d3w/cc.err" 2>/dev/null)"
+fi
+rm -rf "$d3w"
+else
+    echo
+    echo "== D2. the entries-1 relationship, measured on tables this script builds =="
+    skipt "the entries-1 relationship" "kernel headers or modpost unavailable"
 fi
 
 echo
@@ -370,14 +554,19 @@ else bad "chroot-build-kernel.sh parses" "bash -n failed"; fi
 echo
 echo "== what this does and does not establish =="
 cat <<'NOTE'
-  Established:  that iwlwifi's PCI id table is empty because CONFIG_IWLMVM was never
-                enabled (the symbol was misspelled), that modpost is behaving correctly,
-                and that rtw88_pci/rtw89_pci are correct by design.
+  Established:  that iwlwifi's PCI id table is populated iff CONFIG_IWLMVM is enabled
+                (the symbol was originally misspelled IWL_MVM, which no Kconfig claims,
+                so scripts/config silently discarded it), that modpost emits exactly one
+                alias per table entry less the terminator, and that rtw88_pci/rtw89_pci
+                are correct by design.
   NOT established: that any hardware binds. Nothing here loads a driver. Automatic
                 binding is UNKNOWN until a radio is present -- see
                 docs/hardware-validation-plan.md.
   NOT re-opened: the module-loader contract. 12/12 modules loading with their declared
                 dependencies is still PASS and is unaffected by alias metadata.
+  NOT established: that a radio will find its firmware once it binds. Alias metadata and
+                firmware availability are separate defects and are gated separately by
+                scripts/verify-firmware-curation.sh and scripts/firmware-device-trace.sh.
 NOTE
 
 printf '%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skip"
