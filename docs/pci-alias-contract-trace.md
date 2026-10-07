@@ -3,7 +3,7 @@
 **Outcome: C — evidence is sufficient to identify the cause, and it shows
 `CONFIG_IWLDVM` alone is NOT the correct minimal fix.** No kernel change applied.
 
-Governing rules: [`testing-principles.md`](../testing-principles.md) §1 (assert the contract),
+Governing rules: [`testing-principles.md`](testing-principles.md) §1 (assert the contract),
 §2.3, §4. Phase instructions §3, §4, §5, §18.
 
 ---
