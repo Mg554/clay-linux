@@ -160,6 +160,38 @@ verify-signing.sh         151 pass, 3 FAIL -- all three are "guest:" tests that 
                                      init power-off). Environmental: no boot was possible.
 ```
 
+## 8b. An artifact-integrity failure I caused, and caught
+
+The image's sha256 **changed between two measurements of the same file**, minutes apart, with no
+size change. Cause: `scripts/verify-signing.sh` boots the image to run its guest tests, and mounts
+it **read-write**:
+
+```bash
+-drive "format=raw,file=$native/clay.img,if=virtio"     # no snapshot=on
+```
+
+So running that regression **mutated the artifact** after it had been hashed. The first hash
+(`f239b4cf…`) described an image that no longer existed; a later hash (`cde8f308…`) described a
+*booted* image, which is not a release artifact.
+
+Two traps compounded it:
+
+- `pgrep -f mkunion` matched **this shell's own command line** and reported the pipeline as still
+  running when it had finished. `ps -eo comm` and `fuser` are the reliable probes.
+- Hashing a file is only meaningful once every writer has exited. The hash was taken before that
+  was established.
+
+Resolution: the image was **regenerated from the same verified packages** (`mkunion.sh`, PASS), the
+result hashed **twice 30 s apart to confirm stability**, and its contents re-verified from the image
+itself. The booted copy is retained as `build/scratch/clay.img.BOOTED-BY-VERIFY-SIGNING` and is not
+a release artifact.
+
+The lesson belongs next to the rest: a verifier that writes to the thing it verifies is not a
+verifier. Any future boot test should mount with `snapshot=on` (or a throwaway copy). This was not
+fixed here because altering the test rig's device flags is outside a release-candidate phase, and
+because the boot tests cannot run on this host anyway — but it must be fixed before those tests are
+relied on.
+
 ## 9. Release identity
 
 `v0.1.0` was tagged 2026-09-20 and `v0.2.0` on 2026-09-30; both are annotated tags on `origin`.
