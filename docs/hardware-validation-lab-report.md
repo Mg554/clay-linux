@@ -90,7 +90,7 @@ against the blobs CLAY ships. 17 families declare module firmware; **13 satisfie
 | 3168 | 29 | `iwlwifi-3168-29.ucode` | 3168-29 | OK |
 | 5000 | 5 | `iwlwifi-5000-5.ucode` | 5000-5 | OK |
 | 5150 | 2 | `iwlwifi-5150-2.ucode` | 5150-2 | OK |
-| **6000** | **6** | **`iwlwifi-6000-6.ucode`** | **6000-4** | **MISMATCH** |
+| **6000g2b** (the lab device) | **6** | **`iwlwifi-6000g2b-6.ucode`** | **dropped by selector** | **DEFECT A** |
 | 6050 | 5 | `iwlwifi-6050-5.ucode` | 6050-5 | OK |
 | 7260 | 17 | `iwlwifi-7260-17.ucode` | 7260-17 | OK |
 | 7265 | 17 | `iwlwifi-7265-17.ucode` | 7265-17 | OK |
@@ -99,7 +99,50 @@ against the blobs CLAY ships. 17 families declare module firmware; **13 satisfie
 | 8265 | 36 | `iwlwifi-8265-36.ucode` | 8265-36 | OK |
 | **9000-pu-b0-jf-b0** | **46** | **`iwlwifi-9000-pu-b0-jf-b0-46.ucode`** | **none** | **MISMATCH** |
 
-### 2.3 Root cause — two independent defects
+### 2.2a RETRACTION: there is no version skew (Defect B was my error)
+
+**This report originally claimed a second, independent defect — a firmware/kernel version skew
+for the 6000 family. That was wrong, and it is retracted.**
+
+The error: the required filename was derived by reading `IWL6000_FW_PRE "iwlwifi-6000"` and
+concluding the driver asks for `iwlwifi-6000-6.ucode`. But the lab device is **not** in the
+`IWL6000` family. `iwl6035_2agn_cfg` carries `IWL_DEVICE_6035`, and that family resolves through a
+different prefix. From CLAY's own kernel source:
+
+```c
+cfg/6000.c:49   #define IWL6030_FW_PRE "iwlwifi-6000g2b"
+cfg/6000.c:50   #define IWL6030_MODULE_FIRMWARE(api) IWL6030_FW_PRE "-" __stringify(api) ".ucode"
+cfg/6000.c:352  MODULE_FIRMWARE(IWL6030_MODULE_FIRMWARE(IWL6000G2_UCODE_API_MAX));
+cfg/6000.c:18   #define IWL6035_UCODE_API_MAX 6
+```
+
+so the driver requests **`iwlwifi-6000g2b-6.ucode`**, not `iwlwifi-6000-6.ucode`.
+
+That file exists upstream at CLAY's pinned tag — it appears in the very list §2.3 shows being
+dropped. It is also exactly what the host loads for this device (`6000g2b-6.ucode`), and exactly
+what the committed inventory records:
+
+```
+docs/firmware-inventory.tsv:  iwlwifi-6000g2b  6  6  iwlwifi-6000g2b-6.ucode  EXACT
+```
+
+**Conclusion: there is one firmware defect, not two.** The lab device's blob was missing for
+exactly the reason §2.3 Defect A describes — the curation regex could not name it — and for no
+other reason. `EXACT` is the correct status, and the correct remediation was to fix the selector,
+which is what `7c7c535` did.
+
+The general lesson is the one this project has already learned twice: I derived a requirement
+from source code by reading the *nearest-looking* definition rather than the one the device
+actually resolves through, and I did not cross-check it against the requirement the driver
+itself records. `modinfo -F firmware iwlwifi.ko` prints the set of blobs the driver says it
+needs — a direct, authoritative answer that would not have needed the inference at all. The
+committed inventory is now derived that way.
+
+The three rows in §2.2 marked MISMATCH for `7265D`, `8000C` and `9000-pu-b0-jf-b0` were likewise
+symptoms of Defect A, not separate skews: their blobs exist upstream and were dropped by the
+selector.
+
+### 2.3 Root cause — ONE defect (Defect A)
 
 **Defect A: the curation filter silently discards every modern firmware name.**
 
@@ -173,7 +216,63 @@ hardware question in §1 resolved to be validated end to end.
 
 ---
 
-## 3. Secondary finding: three PCI drivers have no alias table
+## 2a. Defect C deepened: the real cause is a kernel config gap, not module metadata
+
+The alias finding in §3 was verified against the **shipped** module after the image rebuild:
+
+```
+iwlwifi.ko   total alias entries: 0     Intel PCI aliases: 0
+positive control: ath10k_pci=9  ath11k_pci=3  mt7921e=6     (so alias reading works)
+```
+
+A prior remediation commit (`dbf0366`) fixed a real defect — a misspelled Kconfig symbol,
+`IWL_MVM` instead of `IWLMVM`, which made the object gate silently discard its argument. That
+was genuine, and it demonstrably took effect: eight `cfg/*.o` objects now build where the gate
+previously dropped them (`7000 8000 9000 22000 ax210 bz sc dr`).
+
+**It does not fix this device.** The deeper cause, established from the kernel source:
+
+```makefile
+iwlwifi-$(CONFIG_IWLDVM) += cfg/1000.o cfg/2000.o cfg/5000.o cfg/6000.o
+iwlwifi-$(CONFIG_IWLMVM) += cfg/7000.o cfg/8000.o cfg/9000.o cfg/22000.o
+```
+
+```c
+pcie/drv.c:37    #if IS_ENABLED(CONFIG_IWLDVM)
+pcie/drv.c:205       {IWL_PCI_DEVICE(0x088E, 0x4060, iwl6035_2agn_cfg)},   // lab device
+pcie/drv.c:224   #endif /* CONFIG_IWLDVM */
+```
+
+The lab device's PCI ID lives inside the **`CONFIG_IWLDVM`** block. CLAY's configuration sets
+only `CONFIG_IWLMVM=m`, so `cfg/6000.o` is never compiled and the device's table entry does not
+exist in the module. `scripts/config` never requests `IWLDVM` at all.
+
+Device coverage, measured by counting `IWL_PCI_DEVICE` entries per gate:
+
+| Gate | Status in CLAY | Device IDs compiled |
+|---|---|---|
+| `CONFIG_IWLDVM` (legacy Centrino/Pineview/SNB) | **not set** | **0 of 153** — including the lab device |
+| `CONFIG_IWLMVM` (modern AX/AX210/BE200) | `m` | 291 of 291 |
+
+**These are not mutually exclusive.** `Kconfig` declares them as two independent `tristate`
+options, not a `choice`, and both Makefile lines append to the same `iwlwifi-m` variable — so
+enabling `IWLDVM` is expected to be **additive** (153 legacy IDs gained, 291 modern retained).
+
+**Not applied.** This is a kernel configuration change followed by a kernel, package and image
+rebuild, and it has not been verified to build cleanly or to preserve the existing device
+coverage. Per the phase's stop conditions, an unverified change to the kernel's supported-device
+set is not made on the strength of a source reading alone. It is recorded here as the identified
+root cause and the proposed fix, with the verification still owed.
+
+### Correction to §3 of this report
+
+§3 listed `rtw88_pci.ko` and `rtw89_pci.ko` as defective for having zero aliases. **That part
+was wrong.** `scripts/verify-pci-aliases.sh` establishes they are *correct by design*: those
+modules carry no PCI device table of their own — the per-chip modules (`rtw88_8821ce`,
+`rtw89_8852be`) are what bind, and they carry aliases. Zero aliases on the parent is correct.
+Only `iwlwifi.ko` was defective, and the cause is §2a.
+
+## 3. Secondary finding: PCI alias census (corrected)
 
 | Module | PCI aliases | Consequence |
 |---|---|---|
