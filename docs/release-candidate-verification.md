@@ -1,0 +1,172 @@
+# Final Release Candidate — Build & Verification Record
+
+**Decision: RELEASE BLOCKED** — but for a different reason than the previous gate. The artifact
+chain is now **coherent and verified end-to-end**; what blocks release is the **untested installer
+and cold boot**, plus a release-identity question that is not mine to answer.
+
+Governing rules: [`testing-principles.md`](testing-principles.md). No rule was weakened, no gate
+relaxed to obtain a result.
+
+---
+
+## 1. What changed since the previous gate
+
+The previous gate found the shipped image carried a stale `iwlwifi.ko` with 0 aliases. That is now
+**rebuilt and delivered**. One genuine build defect was found and fixed on the way
+([`pci-alias-contract-trace.md`](pci-alias-contract-trace.md) traced the contract;
+[`release-readiness-matrix.md`](release-readiness-matrix.md) tracks status).
+
+## 2. The build defect: a gate that could only fail
+
+The clean rebuild **aborted on a correct build**:
+
+```text
+ok  IWLMVM -- 1 object(s)
+FAIL: iwlwifi.ko declares 0 PCI alias(es).
+FAIL: kernel build driver failed
+```
+
+The module had **291** aliases. The gate was wrong:
+
+```bash
+_ck_alias=$(modinfo -F alias .../iwlwifi.ko | grep -c "^pci:")
+```
+
+CLAY has **no `modinfo`** — not a package, not a busybox applet. Inside the chroot the command does
+not exist, fails, pipes one empty line into `grep -c`, and prints `0`. So a gate that can only ever
+report zero was asserting a property it could never observe. It exited at line 426, **before**
+`modules_install` at line 434, so no module tree was produced at all.
+
+Measured inside the build's exact chroot, against the module the build produced:
+
+```text
+modinfo ... | grep -c '^pci:'   -> 0      command absent
+readelf ... | grep -c 'alias=pci:' -> 291  same .modinfo strings
+```
+
+Fixed to use `readelf`, which is present. **The floor of 10 was not changed** — only the reader.
+Re-established as falsifiable in both directions: real module → 291 → PASS; copy with `.modinfo`
+removed → 0 → FAIL. Commit `8087c6d`.
+
+## 3. Build performed
+
+```text
+kernel   Linux 6.12.110, x86_64, rebuilt from scratch (objects cleaned, .config regenerated)
+modules  60 .ko installed into modroot/lib/modules/6.12.110
+packages chroot-pkg-all.sh, closure holds over 144, all signed
+image    mkunion.sh -> PASS, GPT + ESP + root
+```
+
+The `.config` regenerated to a byte-identical file (`889080c0ddc0eb69`), which is itself evidence
+that configuration generation is deterministic.
+
+## 4. Intel PCI verification — from the image itself (§7, §11)
+
+Read out of `clay.img` partition 2 with `debugfs`, not from the build tree:
+
+```text
+modules.alias lines   425
+Intel v00008086d      291
+iwlwwifi               291
+control ath10k_pci      9
+iwlmvm.ko      present, 1169744 B
+iwldvm.ko      absent (CONFIG_IWLDVM unset -- expected)
+modules.dep    iwlmvm.ko: .../iwlwifi.ko
+target 8086:088e   0   <- still uncovered, see §5
+```
+
+The `.ko` extracted from the image is **byte-identical** to the build tree
+(`159f887353b9d1f2…`), and `iwlmvm.ko`'s dependency on `iwlwifi.ko` is present. This is the
+binding contract: `modules.alias` + the PCI core's `request_module("pci:…")`.
+
+**Negative control (§12)**, on copies only; the release artifact was never modified:
+
+```text
+release tree                     -> alias assertion PASSES
+copy with .modinfo removed        -> FAIL: iwlwifi.ko carries PCI aliases  0
+control ath10k_pci on that copy   -> still 9, so the rig itself was working
+```
+
+An earlier attempt stripped `modules.alias` instead of the `.ko` and did **not** trip the
+assertion. That was recorded as a failed control rather than reported as a pass — the verifier
+reads the module, not the index, so the control was measuring the wrong thing.
+
+## 5. The lab device is still unsupported, and that is not a build failure
+
+```text
+CONFIG_IWLDVM : not set
+cfg/6000.o    : ABSENT      cfg/7000.o : PRESENT
+8086:088e     : 0 aliases in the shipped image
+```
+
+The 291 aliases cover 6th-generation-and-later Intel parts. `8086:088e / 8086:4060` is a 2013
+Centrino Advanced-N 6235 resolving via `IWL6030_FW_PRE` → `cfg/6000.o`. Enabling the option is a
+**product-support decision** with a firmware-surface consequence, and
+[`pci-alias-contract-trace.md`](pci-alias-contract-trace.md) records the expected effect (153 legacy
+IDs gained, 291 retained). The build **asserts** `IWLDVM` is not requested, so this is a deliberate
+state, not drift.
+
+## 6. Stale-artifact classes — what was checked (§8)
+
+| Chain link | Result |
+|---|---|
+| source → config | `.config` regenerated, byte-identical |
+| source → kernel | clean rebuild; kernel source matches the pinned tarball (`8cee19e1…`), no source file modified (only build outputs added, and 62 other-arch files absent by x86 pruning) |
+| kernel → modules | `modules_install` → 60 `.ko` |
+| modules → package | `kernel-modules` contains 60 `.ko`, incl. `iwlmvm.ko` (was 59) |
+| package → image | image `.ko` byte-identical to the build tree |
+| **package → image (provenance)** | **PARTIAL** — see below |
+
+**The honest limitation.** Only 2 of 144 packages were rebuilt today (`kernel`,
+`kernel-modules`); the other **142 are retained** from builds dated Sep 27 – Oct 3. Their sources
+are pinned and checksum-verified and they pass signature verification and closure, but they were
+**not** rebuilt from this commit. So the invariant "release commit = source used for build =
+packages = image" holds for the kernel and module chain, and is **not** proven for the other 142
+packages. A fully-from-scratch release build was not attempted: rebuilding glibc, gcc, LLVM and the
+rest is a multi-hour full-bootstrap operation well beyond this phase.
+
+## 7. What was NOT tested, and why
+
+```text
+B1 installer regression   NOT EXECUTED -- ENVIRONMENTAL BLOCKER
+installed-target cold boot NOT TESTED -- depends on B1
+live daemon privilege      SKIP -- needs --live on a running CLAY
+physical Wi-Fi stages 1-11 NOT TESTED -- host uplink untouched
+diagnostic storm           UNKNOWN -- unchanged, not suppressed
+```
+
+Preflight refused on its own terms, exit 1:
+
+```text
+HOST MEMORY: asking QEMU for -m 384 MB but only 770 MB is MemAvailable.
+Needs 384+512=896 MB. ... refusing to run: a resource-starved run produces
+false product failures
+```
+
+**The gate was not lowered.** B1 is therefore not PASS and not FAIL.
+
+## 8. Security regressions (§13, §14)
+
+```text
+verify-package-signatures  EXIT 0  -- payload/manifest/garbage/untrusted/truncated/
+                                     substituted REJECTED; missing and empty -> UNKNOWN,
+                                     never VERIFIED; a correctly-signed repack is ACCEPTED,
+                                     so the rejections are the signature, not the repack
+verify-privilege-model     EXIT 0  -- plaintext absent from source and install log;
+                                     no-password path leaves the account LOCKED (rc=9)
+image /etc/shadow         root:!  clay:!   both accounts locked
+verify-signing.sh         151 pass, 3 FAIL -- all three are "guest:" tests that boot the
+                                     image interactively (root login, clay-pkg verify,
+                                     init power-off). Environmental: no boot was possible.
+```
+
+## 9. Release identity
+
+`v0.1.0` was tagged 2026-09-20 and `v0.2.0` on 2026-09-30; both are annotated tags on `origin`.
+HEAD is 53 commits past `v0.2.0`. No tag was created, moved, deleted or renamed.
+
+```
+RELEASE IDENTITY REQUIRES HUMAN DECISION
+```
+
+The artifact is built, coherent and ready; **which version number it carries is a human choice.**
