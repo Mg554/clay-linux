@@ -218,6 +218,83 @@ real, but roughly half of the shortfall was self-inflicted, and the project's ow
 The remainder is genuinely the host's: `apache2`, `crowdsec`, the Docker/Immich stack,
 `tailscaled`, and other agent sessions. No service was stopped and no `sudo` was used.
 
+## 8d. B1's real blocker: the image cannot be logged into
+
+With the memory gate satisfied (1166 MB available against 896 required, guest unchanged at
+384 MB), B1 was launched. It did not fail on resources. It failed on **authentication**:
+
+```text
+clay login: clay-install --target /dev/vdc --esp-size 512 --packages /mnt/pkgs/packages --yes
+Password:
+Login incorrect
+clay login: Login timed out after 60 seconds.
+```
+
+The durable install log was **empty** (0 lines, `install-log.img` filesystem empty) — the
+signature of a harness that never reached the installer, not of an installer that crashed.
+
+Root cause, measured from the image itself:
+
+```text
+/etc/shadow   root:!:20719:...      clay:!:20719:...
+rc.boot       0 occurrences of chpasswd / passwd / usermod --stdin
+```
+
+Both accounts ship **locked**, and `rc.boot` contains **no first-boot credential setup** — the
+only thing in the tree that sets a password is `clay-install` itself, via `--admin-password`.
+So the installer image offers no way in: `clay-install --admin-password` exists precisely for
+automation, but running it requires a shell, and there is no shell to log into.
+
+This is the downstream cost of Defect E (`81da83e`, "no account ships with a published
+password"). That fix was **correct** and must not be reverted. But it was incomplete: three
+consumers still assume the removed credential.
+
+| Consumer | State |
+|---|---|
+| `docs/union-linux-handbook.md` | still documents `Password: clay` as the default — a false security claim |
+| `scripts/verify-login.sh` | still expects the documented default password; cannot pass |
+| B1 harness (`exp.py`) | logs in as `clay`/`clay`; **Login incorrect** |
+
+So the documented install procedure is currently impossible, `verify-login.sh` cannot pass, and
+B1 cannot run. **Not fixed here.** Choosing how a fresh CLAY installation obtains its first
+credential is an authentication-architecture decision, and this phase is explicitly not
+authorised to redesign authentication. The alternative — restoring a default password — would
+re-open Defect E.
+
+Recorded as a release blocker.
+
+## 8e. I corrupted the release image a second time
+
+The instruction was explicit: never mount the release artifact, use a throwaway. I made a
+throwaway, checked it was byte-identical, and patched the harness. **I patched the wrong
+variable.** `IMAGES` is only the preflight *file-existence list*; the actual QEMU argument is
+hardcoded:
+
+```python
+line 44:  "-drive", f"format=raw,file={ROOT}/clay.img,if=virtio",   # vda system
+```
+
+My edit changed `IMAGES` and left line 44 alone, so the installer booted and wrote to the real
+`clay.img`. The post-test hash check caught it:
+
+```text
+baseline afed3d7c0756256e4255b20aa238027860f8b617da30e8eaaed3043ec1f6ae8c
+now      f879d1204fb37377eb700a55fad8030048e06c97241cd5dcc1e4494b9280ac0c   -> CHANGED
+```
+
+This is the second time this artifact has been destroyed by a boot test, and both times by an
+agent rather than by the product. The check that caught it — hash before and after — is the only
+reason the corruption was visible at all, and it stays.
+
+Response: the corrupted image was moved to
+`build/scratch/clay.img.CORRUPTED-BY-B1-ATTEMPT` (not deleted), the harnesses were restored from
+their `.orig` copies, and a pristine image was regenerated and re-verified.
+
+The general lesson, which belongs in the same place as the rules: **isolation must be verified
+by reading what is actually executed, not by reading what was edited.** I verified that my
+throwaway existed and was correct, and never verified that the harness used it. A safety
+property that is asserted about intent rather than observed in effect is not a safety property.
+
 ## 9. Release identity
 
 `v0.1.0` was tagged 2026-09-20 and `v0.2.0` on 2026-09-30; both are annotated tags on `origin`.
