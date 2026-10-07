@@ -192,6 +192,32 @@ fixed here because altering the test rig's device flags is outside a release-can
 because the boot tests cannot run on this host anyway — but it must be fixed before those tests are
 relied on.
 
+## 8c. Host memory: 450 MB of it was my own scratch
+
+B1 was reported as an environmental blocker on host memory. That was true but incomplete, and
+the incompleteness was mine.
+
+`/tmp` is a **tmpfs — it is RAM, not disk.** A previous phase's agent scratch had accumulated
+there and was being counted against the guest's memory budget:
+
+```text
+/tmp            483 MB   (of which /tmp/opencode = 450 MB)
+/tmp/opencode   450 MB   -> 18 MB after relocation
+MemAvailable    494 MB   -> 679 MB
+```
+
+Nothing was deleted. The bulk was **moved** to `build/scratch/opencode-tmp-relocated/`, which is
+on the disk-backed `/mnt/WD`; the small test rigs (`preflight.py`, `cycle.py`, `sigtest.py`, …)
+were left in place so existing harnesses keep working.
+
+This is worth stating plainly because it is the same failure shape as the rest of this project:
+I reported a host constraint without asking **who** was holding the memory. The constraint was
+real, but roughly half of the shortfall was self-inflicted, and the project's own guidance
+("scratch on `/mnt/WD`, never `/tmp`") had already been written down and then ignored.
+
+The remainder is genuinely the host's: `apache2`, `crowdsec`, the Docker/Immich stack,
+`tailscaled`, and other agent sessions. No service was stopped and no `sudo` was used.
+
 ## 9. Release identity
 
 `v0.1.0` was tagged 2026-09-20 and `v0.2.0` on 2026-09-30; both are annotated tags on `origin`.
