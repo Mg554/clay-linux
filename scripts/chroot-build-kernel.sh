@@ -421,8 +421,20 @@ check_objs drivers/net/wireless/ath/ath10k/pci.o 1 ATH10K_PCI
 # contract the PCI core actually consumes: the alias list in the module .modinfo, which
 # is what /sys/bus/pci/devices/*/modalias is matched against to call request_module(). A
 # non-empty object table is necessary; a populated alias list is the thing that matters.
-_ck_alias=$(modinfo -F alias drivers/net/wireless/intel/iwlwifi/iwlwifi.ko 2>/dev/null \
-            | grep -c "^pci:" || true)
+# Read with readelf, NOT modinfo. CLAY has no modinfo: it is not a CLAY package and not a
+# busybox applet, so inside this chroot the command does not exist, fails, and pipes an empty
+# line into grep -c, which prints 0. This gate therefore reported "0 aliases" for a module that
+# carries 291 and aborted every build -- including correct ones -- before modules_install ran.
+# A gate that can only ever fail measures nothing, which is the failure mode this project keeps
+# meeting. readelf IS present here (/usr/bin/readelf) and prints the same .modinfo strings
+# modinfo would have.
+#
+# Both directions were measured inside this exact chroot on the module this build produced:
+#   modinfo -F alias ... | grep -c '^pci:'   -> 0    (command absent)
+#   readelf -p .modinfo ... | grep -c 'alias=pci:' -> 291
+# The floor of 10 is UNCHANGED. Only the reader changed.
+_ck_alias=$(readelf -p .modinfo drivers/net/wireless/intel/iwlwifi/iwlwifi.ko 2>/dev/null \
+            | grep -c "alias=pci:" || true)
 if [ "$_ck_alias" -lt 10 ]; then
     echo "FAIL: iwlwifi.ko declares $_ck_alias PCI alias(es)." >&2
     echo "      A configured 6.12 iwlwifi declares hundreds (one per IWL_PCI_DEVICE entry)." >&2
