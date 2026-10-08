@@ -23,6 +23,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/fs.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -243,6 +244,79 @@ static pid_t spawn_console(const char *tty) {
 static int autostart_enabled = 1;
 static char session_tty[32] = "/dev/tty1";
 
+/* Installer mode. Opt-in, off by default, and deliberately hard to trigger by accident.
+ *
+ * The obvious spelling -- `clay.install=1` -- was rejected during design review because a
+ * bare flag is the easiest possible thing to type by accident: a stale bootloader entry, a
+ * copy-pasted kernel command line, a typo. Any of those would silently drop a normal machine
+ * into an installer that writes to disks.
+ *
+ * So the flag's VALUE is the target device the operator is installing TO:
+ *
+ *     clay.install=/dev/vdc
+ *
+ * Entering installer mode now requires naming a disk, which is an act with consequences
+ * rather than a token. `clay.install=1` does not enable the installer -- "1" is not a block
+ * device, so it is refused and the boot proceeds to the normal locked login. Activation
+ * cannot happen by accident, and cannot happen without stating an intent to destroy
+ * something.
+ *
+ * The credential is NOT taken from the command line. /proc/cmdline is world-readable to
+ * every local user and is captured by hypervisors, bootloaders and crash logs, so a password
+ * there is a password published in at least four places. clay-install already owns the two
+ * secure paths: an interactive TTY prompt (stty -echo) for a human at the console, and
+ * --admin-password-file for unattended runs. This change adds no credential transport.
+ *
+ * See docs/installer-auth-architecture.md for the review that produced this shape.
+ */
+static int install_mode = 0;
+static char install_target[64] = "";
+
+/* Decide whether a `clay.install=` value names a usable block device.
+ *
+ * Split out from read_cmdline() so the decision can be tested directly rather than by
+ * copying it into a test -- a test of a copy proves the copy works.
+ *
+ * Returns 1 only for a real block device. Two things this deliberately rejects:
+ *   - a value that is not a device at all ("1"), which is what makes `clay.install=1`
+ *     inert rather than merely discouraged;
+ *   - a character device that happens to exist (a tty, a null device), checked with
+ *     BLKGETSIZE64 so the installer cannot be selected by naming /dev/ttyS0.
+ */
+/* The decision, with the syscall facts handed in.
+ *
+ * Separated from install_target_is_disk() so the decision table can be tested directly.
+ * The syscall layer above it (stat, open, BLKGETSIZE64) cannot be exercised on a build
+ * host without a readable block device, and pretending otherwise would be the same
+ * vacuous pass this project keeps meeting: the honest split is "decision tested, syscall
+ * layer covered by the B1 boot on real virtio disks".
+ */
+static int install_target_usable(int is_block_device, unsigned long long bytes)
+{
+    return is_block_device && bytes > 0;
+}
+
+static int install_target_is_disk(const char *path)
+{
+    struct stat st;
+    unsigned long long bytes = 0;
+    int fd;
+
+    if (!path || !*path)
+        return 0;
+    if (stat(path, &st) != 0)
+        return 0;
+    if (!S_ISBLK(st.st_mode))
+        return 0;
+    fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0)
+        return 0;
+    if (ioctl(fd, BLKGETSIZE64, &bytes) != 0)
+        bytes = 0;
+    close(fd);
+    return install_target_usable(1, bytes);
+}
+
 static void read_cmdline(void)
 {
     FILE *f = fopen("/proc/cmdline", "r");
@@ -252,6 +326,28 @@ static void read_cmdline(void)
     if (fgets(line, sizeof(line), f)) {
         if (strstr(line, "clay.autostart=0") || strstr(line, "clay.autostart=no"))
             autostart_enabled = 0;
+        const char *ins = strstr(line, "clay.install=");
+        if (ins) {
+            const char *val = ins + strlen("clay.install=");
+            size_t i = 0;
+            while (val[i] && val[i] != ' ' && val[i] != '\n' && val[i] != '\r' &&
+                   i < sizeof(install_target) - 1)
+                i++;
+            if (i > 0) {
+                memcpy(install_target, val, i);
+                install_target[i] = '\0';
+                if (install_target_is_disk(install_target)) {
+                    install_mode = 1;
+                } else {
+                    /* Refuse loudly rather than silently. Someone who asked for the
+                     * installer and did not get it must be able to tell the difference
+                     * from a machine that simply booted normally. */
+                    printf("init: clay.install=%s is not a block device; "
+                           "installer mode NOT enabled\n", install_target);
+                    install_target[0] = '\0';
+                }
+            }
+        }
         const char *t = strstr(line, "clay.session=");
         if (t) {
             char *val = (char *)t + strlen("clay.session=");
@@ -284,6 +380,31 @@ static void read_cmdline(void)
 static pid_t spawn_session(void) {
     char *const av[] = { "/usr/bin/clay-session-run", "clay-session-run", NULL };
     return spawn_on_tty(session_tty, av);
+}
+
+/* Installer mode entry point.
+ *
+ * PID 1 forks a child on the serial console and execs clay-install directly. The child is a
+ * direct descendant of init, so it runs as uid 0, and spawn_on_tty() has already made the
+ * console its controlling terminal with stdin/stdout/stderr on it.
+ *
+ * That combination is the entire reason this works: clay-install never authenticates anyone
+ * (its credential check is `[ -t 0 ]`, not getuid()), so a privileged process on a TTY is
+ * sufficient and no account credential is needed anywhere. Nothing is unlocked, and no
+ * credential exists in the image.
+ *
+ * The target named on the kernel command line is passed explicitly, so the operator sees
+ * which disk was selected rather than having one inferred.
+ */
+static pid_t spawn_installer(void) {
+    static char tgtbuf[80];
+    static char sizebuf[16];
+    char *const av[] = { "/usr/sbin/clay-install", "clay-install", tgtbuf,
+                         "--target", (char *)install_target,
+                         "--esp-size", sizebuf, "--yes", NULL };
+    snprintf(tgtbuf, sizeof(tgtbuf), "%s", install_target);
+    snprintf(sizebuf, sizeof(sizebuf), "512");
+    return spawn_on_tty("/dev/ttyS0", av);
 }
 
 int main(void)
@@ -475,7 +596,27 @@ int main(void)
             }
         }
 
-        if (shell_pid < 0) {
+        /* Installer mode replaces the console login, and ONLY the console login.
+         *
+         * agetty is what requires a credential. clay-install does not, so installer mode
+         * substitutes the installer for the getty rather than running alongside it: two
+         * writers on one console interleave, and the getty would still be presenting a
+         * login prompt that is no longer the way in.
+         *
+         * When install_mode is 0 this branch is skipped entirely and the boot is exactly
+         * the boot that shipped before installer mode existed: agetty on ttyS0, both
+         * accounts locked, no way in. */
+        if (shell_pid < 0 && install_mode) {
+            printf("init: installer mode requested, target %s\n", install_target);
+            printf("init: no account credential is used or stored; clay-install will\n");
+            printf("init: prompt for the administrator password on this console.\n");
+            shell_pid = spawn_installer();
+            getty_spawned_at = time(NULL);
+            if (shell_pid < 0) {
+                printf("init: fork failed (%s), retrying\n", strerror(errno));
+                sleep(1);
+            }
+        } else if (shell_pid < 0) {
             /* Rate-limit the console getty. agetty exits immediately when it
              * reads EOF (a serial console with no input, or `</dev/null`), and
              * without a floor here PID 1 respawns it in a tight loop, burning a

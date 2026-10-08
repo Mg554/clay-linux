@@ -1,7 +1,14 @@
 # Installer Authentication Architecture — Exploratory Investigation
 
-**Status: EXPLORATORY. Nothing implemented.** No product authentication change is authorised.
-No credential architecture has been chosen. No default password was restored.
+**Status: D + C APPROVED IN PRINCIPLE and IMPLEMENTED.** No credential architecture beyond the
+approved one; no default password; no PAM; no sudo; no credential on the kernel command line.
+
+## Implementation summary (see §10 for the change list)
+
+The activation flag is **`clay.install=/dev/<disk>`** — the value must be a real block device,
+so `clay.install=1` is inert. `clay-install` is run by PID 1 on the console as uid 0; it
+prompts for the password itself (`stty -echo`) or takes `--admin-password-file`. Nothing is
+unlocked, no credential is embedded, and a normal boot is byte-for-byte unchanged.
 
 Governing rules: [`testing-principles.md`](testing-principles.md). This investigation is bounded
 by one of them — *UNKNOWN is a valid result* — and by the phase rule that authentication

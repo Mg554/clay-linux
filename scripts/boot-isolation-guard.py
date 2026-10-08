@@ -41,7 +41,7 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass, field
+
 
 # -drive file=PATH, -hda PATH, -blockdev driver=file,filename=PATH, and the qcow2/raw
 # spelling of the same thing. Anything that can name a host file QEMU will open.
@@ -104,22 +104,23 @@ def images_in_argv(argv: list[str]) -> list[str]:
     return [f for f in found if f and f not in ("raw", "qcow2") and not f.startswith("if=")]
 
 
-@dataclass
 class BootGuard:
-    """Declares the release artifact, then vouches for one boot."""
+    """Declares the release artifact, then vouches for one boot.
 
-    release_artifact: str
-    label: str = "boot test"
-    _before: str | None = field(default=None, init=False, repr=False)
-    _real: tuple[str, int, int] = field(default=(None, -1, -1), init=False, repr=False)
+    Written as a plain class rather than a @dataclass on purpose. @dataclass resolves its
+    fields through sys.modules[cls.__module__], so loading this file with the
+    spec_from_file_location pattern the harnesses use raises AttributeError at import time
+    and the guard would never run -- which is the worst possible failure for a safety
+    mechanism. This module must load under any import style.
+    """
 
-    def __post_init__(self) -> None:
-        if not os.path.exists(self.release_artifact):
-            raise IsolationError(
-                f"release artifact does not exist: {self.release_artifact}"
-            )
-        self._real = _resolve(self.release_artifact)
-        self._before = sha256(self.release_artifact)
+    def __init__(self, release_artifact: str, label: str = "boot test") -> None:
+        self.release_artifact = release_artifact
+        self.label = label
+        if not os.path.exists(release_artifact):
+            raise IsolationError(f"release artifact does not exist: {release_artifact}")
+        self._real = _resolve(release_artifact)
+        self._before = sha256(release_artifact)
 
     # -- the invariant ------------------------------------------------------------
     def check_argv(self, argv: list[str]) -> list[str]:

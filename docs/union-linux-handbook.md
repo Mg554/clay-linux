@@ -158,9 +158,18 @@ kill -TERM 1                # classic shutdown signal -> powers the guest off
 
 And the console is now a real login (Phase 8) — no more free root shell:
 
+
+> **The shipped image has no working password, by design.** Both `root` and
+> `clay` are locked (`!` in `/etc/shadow`) and no default credential exists anywhere.
+> An earlier version of this handbook gave the default as `clay`; that was removed
+> in `81da83e` and **the line was wrong from then on** — following it produces only
+> `Login incorrect`. The credential is established at installation time, by the person
+> performing the install, and exists only on the installed system. See
+> [`docs/installer-auth-architecture.md`](installer-auth-architecture.md).
 ```sh
 clay login: root                # or: clay  (first non-root user, uid/gid 1000, wheel)
-Password: clay                  # documented DEFAULT password — change it NOW with `passwd`
+Password:                       # no default exists; on an INSTALLED system this
+                                  # is the password you supplied to clay-install
 
 root@clay:~# id                 # uid=0(root)
 su - clay                       # user shell: uid=1000, groups 1000(clay),10(wheel)

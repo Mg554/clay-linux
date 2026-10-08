@@ -61,7 +61,28 @@ has read the repository has it.
   accept an unadministrable machine deliberately). It writes the hash into the *installed*
   root's `/etc/shadow`, which is the only place a usable credential then exists.
 
-The image therefore has no way in, and the installed system has exactly one way in, chosen
+The image therefore has no way in **by default**, and the installed system has exactly
+one way in, chosen by the person doing the installation.
+
+**How the installer is reached, given that the image has no way in** (implemented; review in
+[`docs/installer-auth-architecture.md`](installer-auth-architecture.md)):
+
+```text
+boot with clay.install=/dev/<disk>      <- explicit, opt-in, names the target disk
+    -> clay-init (PID 1) runs clay-install directly on the console, as uid 0, on a TTY
+        -> clay-install prompts for the administrator password (stty -echo), or takes
+           --admin-password-file for unattended runs
+            -> hash written into the TARGET's /etc/shadow
+                -> installed system has exactly one working credential
+```
+
+No account is unlocked, no credential is embedded in the image, and none is carried on the
+kernel command line. The flag's *value* must be a real block device, so `clay.install=1` is
+inert rather than merely discouraged: a bare flag is too easy to type by accident, and this
+boot writes to disks.
+
+Boot without the flag and nothing changes -- agetty on the console, both accounts locked, no
+way in. Installer mode is not a backdoor and leaves nothing behind.
 by the person doing the installation.
 
 Why not the alternatives: a *forced password change at first boot* leaves a window in which
