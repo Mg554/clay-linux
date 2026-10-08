@@ -397,13 +397,24 @@ static pid_t spawn_session(void) {
  * which disk was selected rather than having one inferred.
  */
 static pid_t spawn_installer(void) {
-    static char tgtbuf[80];
-    static char sizebuf[16];
-    char *const av[] = { "/usr/sbin/clay-install", "clay-install", tgtbuf,
-                         "--target", (char *)install_target,
-                         "--esp-size", sizebuf, "--yes", NULL };
-    snprintf(tgtbuf, sizeof(tgtbuf), "%s", install_target);
-    snprintf(sizebuf, sizeof(sizebuf), "512");
+    /* argv[0] is the program path; the arguments follow directly.
+     *
+     * Two elements were wrong here on the first attempt and the positive boot control is
+     * what found them: a duplicated "clay-install" string after argv[0], and a bare
+     * positional target path. execv passes the array through verbatim, so that duplicate
+     * arrived as $1 and the bare path as $2 -- and clay-install's parser starts at $1 and
+     * rejects anything that is not a known option. The guest said:
+     *
+     *     clay-install: unknown argument: clay-install (try --help)
+     *
+     * Which is the control working: it refused to proceed on an argument it did not
+     * understand, rather than installing against a guessed device. spawn_session() passes
+     * a second "clay-session-run" element because that program ignores argv[0];
+     * clay-install's parser does not, so the shape here has to be plain. */
+    char *const av[] = { "/usr/sbin/clay-install",
+                         "--target", install_target,
+                         "--esp-size", "512",
+                         "--yes", NULL };
     return spawn_on_tty("/dev/ttyS0", av);
 }
 
