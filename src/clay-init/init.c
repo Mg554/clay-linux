@@ -163,7 +163,27 @@ static void set_hostname(void)
  *
  * Used for BOTH consoles: the agetty on the serial line and the graphical
  * session on tty1. Returns the child pid. */
-static pid_t spawn_on_tty(const char *tty, char *const argv[]) {
+/* login_env: give the child the environment a login shell would have provided.
+ *
+ * clay-install was written assuming it runs from a login shell -- a reasonable assumption
+ * right up until installer mode runs it from PID 1 instead. /etc/profile exports
+ *
+ *     PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+ *
+ * and clay-install sets no PATH of its own. From a login, that PATH put sfdisk, partprobe,
+ * mkfs.vfat and blkid on its lookup path. From init it does not, and the installer died at
+ * its own preflight:
+ *
+ *     clay-install: required tool not found: sfdisk
+ *
+ * sfdisk IS in the image, at /usr/sbin/sfdisk. It was "not found" because nothing had put
+ * /usr/sbin on PATH. TERM is set for the same reason: the credential prompt uses `stty
+ * -echo`, which needs a terminal description.
+ *
+ * Set in the child, not in PID 1, so the console login and the graphical session keep the
+ * environment they have always had.
+ */
+static pid_t spawn_on_tty(const char *tty, char *const argv[], int login_env) {
     pid_t p = fork();
     if (p != 0)
         return p;
@@ -183,6 +203,11 @@ static pid_t spawn_on_tty(const char *tty, char *const argv[]) {
     /* Report exec failure with write(2), not printf: this runs in a forked
      * child of PID 1 whose stdio buffers belong to init, and a diagnostic that
      * can be swallowed by buffering is worse than none. */
+    if (login_env) {
+        setenv("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin", 1);
+        setenv("TERM", "vt100", 1);
+        setenv("HOME", "/root", 1);
+    }
     execv(argv[0], argv);
     {
         char b[200];
@@ -379,7 +404,7 @@ static void read_cmdline(void)
  * if the session cannot start. Returns the child pid. */
 static pid_t spawn_session(void) {
     char *const av[] = { "/usr/bin/clay-session-run", "clay-session-run", NULL };
-    return spawn_on_tty(session_tty, av);
+    return spawn_on_tty(session_tty, av, 0);
 }
 
 /* Installer mode entry point.
@@ -415,7 +440,7 @@ static pid_t spawn_installer(void) {
                          "--target", install_target,
                          "--esp-size", "512",
                          "--yes", NULL };
-    return spawn_on_tty("/dev/ttyS0", av);
+    return spawn_on_tty("/dev/ttyS0", av, 1);
 }
 
 int main(void)
