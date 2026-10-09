@@ -536,6 +536,43 @@ static pid_t spawn_session(void) {
  * The target named on the kernel command line is passed explicitly, so the operator sees
  * which disk was selected rather than having one inferred.
  */
+/* Package-media mount ownership.
+ *
+ * PID 1 mounts /mnt/clay-packages itself (spawn_installer, below) and shares its mount
+ * namespace with the installer: there is no unshare() or CLONE_NEWNS anywhere in init. A
+ * mount therefore outlives the installer that was reading it, and the next installer attempt
+ * mounted onto the still-live mountpoint and failed with EBUSY.
+ *
+ * This holds the pid of the installer that owns the mount, set only after mount() succeeds and
+ * cleared only by the umount that actually releases it. Zero means "this process owns no package
+ * mount", so no cleanup path can ever unmount a filesystem it did not establish itself. */
+static pid_t pkg_mount_pid = 0;
+
+/* Releases the package-media mount if, and only if, this process mounted it.
+ *
+ * `why` is printed on both paths so the console records why the mount came down. A failure is
+ * reported in full and the ownership state is cleared anyway: leaving it set would make every
+ * later reap retry a umount against a mount that may since have been released some other way,
+ * and would misreport the next installer's exit as owning a mount it never had. The caller keeps
+ * the installer's exit status regardless -- this function returns void and cannot alter it.
+ *
+ * MNT_DETACH for the same reason the shutdown sequence already uses it: the installer has been
+ * reaped, so nothing legitimate is reading the media any more, and a lazy detach guarantees the
+ * mountpoint is actually free for the next attempt instead of leaking it again. */
+static void release_pkg_mount(pid_t owner_pid, const char *why) {
+    if (pkg_mount_pid == 0 || owner_pid != pkg_mount_pid)
+        return;
+    pkg_mount_pid = 0;
+    if (umount2("/mnt/clay-packages", MNT_DETACH) != 0)
+        printf("init: WARNING: could not release package media mount /mnt/clay-packages "
+               "after installer pid %d (%s): %s -- the mount is STILL ACTIVE and the next "
+               "installer attempt may fail with EBUSY\n",
+               (int)owner_pid, why, strerror(errno));
+    else
+        printf("init: released package media mount /mnt/clay-packages after installer "
+               "pid %d (%s)\n", (int)owner_pid, why);
+}
+
 static pid_t spawn_installer(void) {
     /* argv[0] is the program path; the arguments follow directly.
      *
@@ -579,6 +616,7 @@ static pid_t spawn_installer(void) {
     }
 
     pkgdir[0] = '\0';
+    int mounted_pkg = 0;
     if (install_packages[0]) {
         mkdir("/mnt/clay-packages", 0755);
         if (mount(install_packages, "/mnt/clay-packages", "ext4", MS_RDONLY, NULL) != 0) {
@@ -586,6 +624,11 @@ static pid_t spawn_installer(void) {
                    "clay-install will refuse before touching %s\n",
                    install_packages, errno, install_target);
         } else {
+            /* Ownership is claimed here, and only here: after mount() returned 0. A configured
+             * clay.packages= path is not evidence that this invocation established a mount --
+             * the mount above may have failed, and the failed case must not later be unmounted
+             * as though it were ours. */
+            mounted_pkg = 1;
             snprintf(install_packages_dir, sizeof(install_packages_dir),
                      "/mnt/clay-packages/packages");
             if (access(install_packages_dir, R_OK | X_OK) != 0) {
@@ -608,9 +651,30 @@ static pid_t spawn_installer(void) {
     if (install_storage_blocked) {
         /* Leave the console to the normal login path so the operator sees the refusal and
          * a shell. No installer process is started, so nothing can reach a destructive step. */
+        if (mounted_pkg) { pkg_mount_pid = -1; release_pkg_mount(-1, "installer not started"); }
         return -1;
     }
-    return spawn_on_tty("/dev/ttyS0", av, 1);
+
+    pid_t p = spawn_on_tty("/dev/ttyS0", av, 1);
+
+    /* spawn_on_tty() returns as soon as fork() completes -- NOT when the installer exits. The
+     * child is reaped much later, in the main loop's waitpid() block, and only there is it known
+     * to be finished. So this is where ownership is recorded (the pid that will own the mount),
+     * and where a spawn that never produced a child has to release it directly.
+     *
+     * A negative return means fork() itself failed: spawn_on_tty() has no other failure return,
+     * because a failed execv is reported by the child and surfaces as exit status 127 at reap
+     * time, not as a negative value here. Both cases release the mount, because in neither does
+     * an installer exist to be reading the media. */
+    if (mounted_pkg) {
+        if (p > 0) {
+            pkg_mount_pid = p;
+        } else {
+            pkg_mount_pid = -1;
+            release_pkg_mount(-1, "installer spawn failed");
+        }
+    }
+    return p;
 }
 
 int main(void)
@@ -744,7 +808,13 @@ int main(void)
             /* Reverse mount order: everything mounted after / comes off first. */
             static const char *const unmounts[] = {
                 "/run/user/1000", "/dev/pts", "/run", "/dev/shm", "/boot",
-                "/sys/fs/cgroup", "/sys", "/proc", "/dev",
+                "/sys/fs/cgroup", "/sys", "/proc",
+                /* Package media, if an installer is still holding it at shutdown. Listed with
+                 * the other mounts rather than special-cased; the loop already tolerates EINVAL
+                 * and ENOENT, so a boot that never mounted it is unaffected. Ordered before /dev
+                 * because it is an earlier mount. */
+                "/mnt/clay-packages",
+                "/dev",
             };
             for (size_t i = 0; i < sizeof(unmounts) / sizeof(unmounts[0]); i++) {
                 if (umount2(unmounts[i], MNT_DETACH) != 0 && errno != EINVAL && errno != ENOENT)
@@ -780,6 +850,14 @@ int main(void)
                     snprintf(why, sizeof(why), "signal %d", WTERMSIG(st));
                 else if (WIFEXITED(st))
                     snprintf(why, sizeof(why), "exit code %d", WEXITSTATUS(st));
+                /* Release the package-media mount once the installer that owned it has been
+                 * reaped, i.e. once it is definitively finished reading the media. Doing this
+                 * at spawn time would have been wrong: spawn_on_tty() returns at fork(), long
+                 * before the child is done, and the mount would vanish from under a running
+                 * install. `why` already carries the exit reason, so the release record names
+                 * it; the exit status itself is reported by the lines below and is not touched
+                 * here. */
+                release_pkg_mount(w, why);
                 if (w == shell_pid)
                     printf("init: console getty pid %d exited (%s)\n", (int)w, why);
                 else if (w == session_pid)
