@@ -163,10 +163,6 @@ static void set_hostname(void)
  *
  * Used for BOTH consoles: the agetty on the serial line and the graphical
  * session on tty1. Returns the child pid. */
-/* TEMPORARY DIAGNOSTIC (see spawn_installer): empty = feature off, default. */
-static char install_log_dir[64] = "";
-static char install_log_dev[64] = "";
-
 /* login_env: give the child the environment a login shell would have provided.
  *
  * clay-install was written assuming it runs from a login shell -- a reasonable assumption
@@ -211,10 +207,6 @@ static pid_t spawn_on_tty(const char *tty, char *const argv[], int login_env) {
         setenv("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin", 1);
         setenv("TERM", "vt100", 1);
         setenv("HOME", "/root", 1);
-        /* TEMPORARY DIAGNOSTIC: propagate the durable-log directory to the installer.
-         * Only set when the diagnostic knobs were given, so the default boot is unchanged. */
-        if (install_log_dir[0])
-            setenv("INSTLOG_DIR", install_log_dir, 1);
     }
     execv(argv[0], argv);
     {
@@ -381,28 +373,6 @@ static void read_cmdline(void)
                 }
             }
         }
-        /* TEMPORARY DIAGNOSTIC knobs. Absent by default, so a normal boot is unchanged.
-         * clay.installdir=DIR and clay.installdev=DEV enable the durable install state log. */
-        {
-            const char *d = strstr(line, "clay.installdir=");
-            if (d) {
-                const char *v = d + strlen("clay.installdir=");
-                size_t i = 0;
-                while (v[i] && v[i] != ' ' && v[i] != '\n' && v[i] != '\r' &&
-                       i < sizeof(install_log_dir) - 1)
-                    i++;
-                if (i > 0) { memcpy(install_log_dir, v, i); install_log_dir[i] = '\0'; }
-            }
-            const char *w = strstr(line, "clay.installdev=");
-            if (w) {
-                const char *v = w + strlen("clay.installdev=");
-                size_t i = 0;
-                while (v[i] && v[i] != ' ' && v[i] != '\n' && v[i] != '\r' &&
-                       i < sizeof(install_log_dev) - 1)
-                    i++;
-                if (i > 0) { memcpy(install_log_dev, v, i); install_log_dev[i] = '\0'; }
-            }
-        }
         const char *t = strstr(line, "clay.session=");
         if (t) {
             char *val = (char *)t + strlen("clay.session=");
@@ -470,40 +440,6 @@ static pid_t spawn_installer(void) {
                          "--target", install_target,
                          "--esp-size", "512",
                          "--yes", NULL };
-
-    /* ===== TEMPORARY DIAGNOSTIC INSTRUMENTATION -- REMOVE BEFORE RELEASE =====
-     *
-     * Purpose: give clay-install the durable state log it already knows how to write, so a
-     * failing install reports WHERE it stopped instead of leaving only a truncated console
-     * line. This is instrumentation, not a product change.
-     *
-     * Why it has to live here: installer mode execs clay-install directly from PID 1. There
-     * is no login shell between them, so the environment cannot be injected from outside --
-     * confirmed: clay-init reads no environment file and calls getenv() nowhere. The old
-     * harness set INSTLOG_DIR from a login shell (exp.py:92 mounted the disk, :96 exported
-     * the variable); installer mode has no equivalent, which is exactly why instlog() has
-     * been a silent no-op in every run so far.
-     *
-     * Why it is safe:
-     *   - it mounts a device and sets one variable; it changes no installer logic
-     *   - it never touches the install target, and never formats or repartitions anything
-     *   - the mount target is the dedicated log disk only; failure is non-fatal
-     *   - instlog() writes only its own state lines; the credential is never logged, and
-     *     clay_install_record_exit logs a return code, not a password
-     *   - a mount failure leaves the install behaviour exactly as it is today
-     */
-    {
-        const char *logdev = install_log_dev;
-        if (logdev && *logdev) {
-            mkdir(install_log_dir, 0755);
-            if (mount(logdev, install_log_dir, "ext4", 0, NULL) != 0)
-                printf("init: diagnostic: could not mount %s at %s (errno %d); "
-                       "durable install log disabled\n", logdev, install_log_dir, errno);
-            else
-                printf("init: diagnostic: mounted %s at %s for the install state log\n",
-                       logdev, install_log_dir);
-        }
-    }
     return spawn_on_tty("/dev/ttyS0", av, 1);
 }
 
