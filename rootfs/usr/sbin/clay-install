@@ -519,26 +519,50 @@ if [ "$dry_run" -eq 0 ]; then
     # sysfs encodes the relationship as a real directory hierarchy: /sys/class/block/<part>
     # is a symlink into .../block/<disk>/<part>, so one level up from a partition is its disk.
     # Undetermined is NOT safe: if the walk cannot complete, installation is refused.
+    # Resolves a device to the whole disk it belongs to. Returns 1 if it CANNOT, and prints
+    # nothing in that case.
+    #
+    # The distinction matters and was a real fail-open: the previous version used `break` for
+    # BOTH "the walk could not continue" and "this is the top of the stack", then printed
+    # whatever it held. A walk that failed on its first step therefore returned the PARTITION
+    # name, the comparison saw two different strings, and the installer concluded the media and
+    # the target were independent -- the exact conclusion this block exists to prevent.
+    # An unresolvable relationship is not an independent one.
     whole_disk() {
-        _n=$(basename "$1")
+        [ -n "$1" ] || return 1
+        _wd=$(basename "$1")
+        [ -n "$_wd" ] || return 1
+        [ -e "/sys/class/block/$_wd" ] || return 1   # device not visible in sysfs at all
+        _wd_moved=0
         for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
-            _r=$(readlink -f "/sys/class/block/$_n/.." 2>/dev/null) || break
+            if ! _r=$(readlink -f "/sys/class/block/$_wd/.." 2>/dev/null); then
+                return 1                            # could not resolve: NOT "top of stack"
+            fi
             _c=$(basename "$_r")
-            [ -e "/sys/class/block/$_c" ] || break
-            [ "$_c" = "$_n" ] && break
-            _n="$_c"
+            [ -n "$_c" ] || return 1
+            if [ ! -e "/sys/class/block/$_c" ]; then
+                _wd_moved=1; break                 # parent is not a block device: top reached
+            fi
+            if [ "$_c" = "$_wd" ]; then
+                _wd_moved=1; break                 # walked into ourselves: top reached
+            fi
+            _wd="$_c"
         done
-        printf '%s' "$_n"
+        [ "$_wd_moved" -eq 1 ] || return 1          # exhausted the walk without a clean stop
+        printf '%s' "$_wd"
     }
     if [ ! -d /sys/class/block ]; then
         die "cannot inspect storage topology: /sys/class/block is absent.
          Refusing rather than assume the package media and target are independent.
          Nothing has been written to $target."
     fi
-    _pkg_disk=$(whole_disk "$_pkg_real")
-    _tgt_disk=$(whole_disk "$_tgt_real")
-    if [ -z "$_pkg_disk" ] || [ -z "$_tgt_disk" ]; then
-        die "cannot determine which storage each device belongs to; refusing.
+    # `|| true` on BOTH sides would discard the failure this is checking for, so the status is
+    # captured explicitly instead.
+    _pkg_disk=$(whole_disk "$_pkg_real") || _pkg_rc=1
+    _tgt_disk=$(whole_disk "$_tgt_real") || _tgt_rc=1
+    if [ -n "${_pkg_rc:-}" ] || [ -n "${_tgt_rc:-}" ]; then
+        die "cannot determine which storage each device belongs to (package media $_pkg_dev,
+         target $target); refusing rather than assume they are independent.
          Nothing has been written to $target."
     fi
     if [ "$_pkg_disk" = "$_tgt_disk" ]; then

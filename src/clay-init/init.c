@@ -397,22 +397,30 @@ static int blockdev_whole_disk(const char *path, char *out, size_t outsz)
     if (name[0] == '\0')
         return -1;
 
+    /* Two different things end a walk: reaching the top of the stack, and failing to
+     * resolve. They must not look alike. The previous version used `break` for both, so a
+     * realpath failure returned the PARTITION name as if it were a disk -- the caller then
+     * compared two different strings, concluded the media and the target were independent,
+     * and allowed the install. An unresolvable relationship is not an independent one. */
+    int moved = 0;
     for (int i = 0; i < 32; i++) {
         snprintf(link, sizeof(link), "/sys/class/block/%s/..", name);
         if (realpath(link, resolved) == NULL)
-            break;
+            return -1;         /* could not resolve: refuse, do not guess */
         const char *rb = strrchr(resolved, '/');
-        snprintf(cand, sizeof(cand), "%s", rb ? rb + 1 : resolved);
+        snprintf(cand, sizeof(cand), "%.*s", (int)sizeof(cand) - 1, rb ? rb + 1 : resolved);
         char chk[320];
         snprintf(chk, sizeof(chk), "/sys/class/block/%s", cand);
-        if (access(chk, F_OK) != 0)
-            break;              /* not a block device: this is the whole disk */
-        if (strcmp(cand, name) == 0)
-            break;              /* walked into ourselves: whole disk reached */
+        if (access(chk, F_OK) != 0) {
+            moved = 1; break;   /* parent is not a block device: top of stack */
+        }
+        if (strcmp(cand, name) == 0) {
+            moved = 1; break;   /* walked into ourselves: top of stack */
+        }
         snprintf(name, sizeof(name), "%s", cand);
     }
-    if (name[0] == '\0')
-        return -1;
+    if (!moved || name[0] == '\0')
+        return -1;             /* exhausted the walk without ever reaching a clean top */
     snprintf(out, outsz, "%s", name);
     return 0;
 }
@@ -544,6 +552,7 @@ static pid_t spawn_installer(void) {
      * a second "clay-session-run" element because that program ignores argv[0];
      * clay-install's parser does not, so the shape here has to be plain. */
     char pkgdir[128];
+    int install_storage_blocked = 0;
 
     /* Package media. Explicit, or absent -- never inferred, and never /packages by
      * assumption. Mounted READ-ONLY: installing reads the media and writes nothing to it, and
@@ -596,6 +605,11 @@ static pid_t spawn_installer(void) {
                          "--esp-size", "512",
                          "--packages", pkgdir,
                          "--yes", NULL };
+    if (install_storage_blocked) {
+        /* Leave the console to the normal login path so the operator sees the refusal and
+         * a shell. No installer process is started, so nothing can reach a destructive step. */
+        return -1;
+    }
     return spawn_on_tty("/dev/ttyS0", av, 1);
 }
 
