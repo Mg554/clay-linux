@@ -296,6 +296,8 @@ static char session_tty[32] = "/dev/tty1";
  */
 static int install_mode = 0;
 static char install_target[64] = "";
+static char install_packages[64] = "";      /* package MEDIA device, explicit */
+static char install_packages_dir[128] = ""; /* resolved <mnt>/packages */
 
 /* Decide whether a `clay.install=` value names a usable block device.
  *
@@ -342,6 +344,29 @@ static int install_target_is_disk(const char *path)
     return install_target_usable(1, bytes);
 }
 
+/* Accept a boot parameter only when its value is a real block device with a non-zero size.
+ * The same rule for the target and for the package media: naming a device is the operator
+ * stating an intent, and anything less specific is refused rather than guessed at. */
+static int install_dev_is_disk(const char *path)
+{
+    struct stat st;
+    unsigned long long bytes = 0;
+    int fd;
+    if (!path || !*path || path[0] != '/')
+        return 0;
+    if (stat(path, &st) != 0 || !S_ISBLK(st.st_mode))
+        return 0;
+    fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0)
+        return 0;
+    if (ioctl(fd, BLKGETSIZE64, &bytes) != 0 || bytes == 0) {
+        close(fd);
+        return 0;
+    }
+    close(fd);
+    return 1;
+}
+
 static void read_cmdline(void)
 {
     FILE *f = fopen("/proc/cmdline", "r");
@@ -370,6 +395,25 @@ static void read_cmdline(void)
                     printf("init: clay.install=%s is not a block device; "
                            "installer mode NOT enabled\n", install_target);
                     install_target[0] = '\0';
+                }
+            }
+        }
+        {
+            const char *pk = strstr(line, "clay.packages=");
+            if (pk) {
+                const char *v = pk + strlen("clay.packages=");
+                size_t i = 0;
+                while (v[i] && v[i] != ' ' && v[i] != '\n' && v[i] != '\r' &&
+                       i < sizeof(install_packages) - 1)
+                    i++;
+                if (i > 0) {
+                    memcpy(install_packages, v, i);
+                    install_packages[i] = '\0';
+                    if (!install_dev_is_disk(install_packages)) {
+                        printf("init: clay.packages=%s is not a block device; "
+                               "no package media will be mounted\n", install_packages);
+                        install_packages[0] = '\0';
+                    }
                 }
             }
         }
@@ -436,9 +480,41 @@ static pid_t spawn_installer(void) {
      * understand, rather than installing against a guessed device. spawn_session() passes
      * a second "clay-session-run" element because that program ignores argv[0];
      * clay-install's parser does not, so the shape here has to be plain. */
+    char pkgdir[128];
+
+    /* Package media. Explicit, or absent -- never inferred, and never /packages by
+     * assumption. Mounted READ-ONLY: installing reads the media and writes nothing to it, and
+     * a read-only mount makes that structural rather than a promise.
+     *
+     * The directory is RESOLVED and checked, not assumed: <mnt>/packages must exist. If it is
+     * missing, --packages is simply not passed, and clay-install refuses before its first
+     * destructive step rather than after. */
+    pkgdir[0] = '\0';
+    if (install_packages[0]) {
+        mkdir("/mnt/clay-packages", 0755);
+        if (mount(install_packages, "/mnt/clay-packages", "ext4", MS_RDONLY, NULL) != 0) {
+            printf("init: could not mount package media %s (errno %d); "
+                   "clay-install will refuse before touching %s\n",
+                   install_packages, errno, install_target);
+        } else {
+            snprintf(install_packages_dir, sizeof(install_packages_dir),
+                     "/mnt/clay-packages/packages");
+            if (access(install_packages_dir, R_OK | X_OK) != 0) {
+                printf("init: package media mounted but %s is missing; "
+                       "clay-install will refuse before touching %s\n",
+                       install_packages_dir, install_target);
+            } else {
+                snprintf(pkgdir, sizeof(pkgdir), "%s", install_packages_dir);
+                printf("init: package media %s -> %s (read-only)\n",
+                       install_packages, pkgdir);
+            }
+        }
+    }
+
     char *const av[] = { "/usr/sbin/clay-install",
                          "--target", install_target,
                          "--esp-size", "512",
+                         "--packages", pkgdir,
                          "--yes", NULL };
     return spawn_on_tty("/dev/ttyS0", av, 1);
 }

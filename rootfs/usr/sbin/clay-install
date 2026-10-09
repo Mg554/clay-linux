@@ -488,6 +488,38 @@ cleanup() {
 # clay_install_exit_trap.
 
 # --- 2. partition table -----------------------------------------------------------------
+# --- prerequisites, checked BEFORE anything destructive --------------------------------
+#
+# These run here, before INSTALL_START and therefore before wipefs / sfdisk / partprobe /
+# mkfs / mounting the target. They used to run far too late: the package source was first read
+# at the "populate the root" stage, by which point the target had already been wiped,
+# partitioned and formatted. A mistyped --packages therefore cost the operator their disk and
+# then reported the real problem.
+#
+# A missing or unusable package source must be refused while the disk is still intact.
+# The source is also checked against the target: installing a target onto the same device that
+# supplies the packages would destroy the packages first.
+if [ "$dry_run" -eq 0 ]; then
+    _pkg_dev=$(findmnt -n -o SOURCE --target "$packages_dir" 2>/dev/null || true)
+    if [ -z "$_pkg_dev" ]; then
+        die "package source is not a mounted filesystem: $packages_dir
+         Pass --packages DIR, or set CLAY_PACKAGES. Nothing has been written to $target."
+    fi
+    # Resolve both through realpath so a symlink or a /dev/disk/by-* alias cannot hide the
+    # fact that they are the same device.
+    _pkg_real=$(readlink -f "$_pkg_dev" 2>/dev/null || printf '%s' "$_pkg_dev")
+    _tgt_real=$(readlink -f "$target" 2>/dev/null || printf '%s' "$target")
+    if [ "$_pkg_real" = "$_tgt_real" ]; then
+        die "refusing: the package source and the install target are the same device ($_pkg_real).
+         Installing would destroy the packages before reading them. Nothing has been written."
+    fi
+fi
+[ -d "$packages_dir" ] || die "package directory does not exist: $packages_dir
+         Nothing has been written to $target."
+_nmanifest=$(find "$packages_dir" -maxdepth 2 -name manifest -readable 2>/dev/null | wc -l)
+[ "$_nmanifest" -gt 0 ] || die "no readable package manifests under $packages_dir (found $_nmanifest).
+         Nothing has been written to $target."
+
 instlog "INSTALL_START target=$target packages_dir=$packages_dir root=$mount_root"
 # The verification state goes into the durable log, not just the console. An install log
 # that cannot answer "was this package verified?" reproduces the original defect in a new
