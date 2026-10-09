@@ -102,6 +102,23 @@ packages_dir=${CLAY_PACKAGES:-/packages}
 verify=1
 verify_override=
 
+# Pre-verification signature state. The SIGSTATE record at the INSTALL_START marker reads
+# these, but the verification block that SETS them runs ~280 lines later -- so at the point
+# of the read, sig_state had never been assigned and `set -u` terminated the installer with
+# "sig_state: unbound variable", exit 1, no message, no partitioning. That is the B1 failure.
+#
+# The honest value before verification has decided anything is UNKNOWN, not ENABLED and not
+# SKIPPED: asserting either would claim a verification outcome that has not happened. The
+# block at ~763 overwrites this with SKIPPED or ENABLED, so this only covers the window
+# between start and that decision.
+sig_state=UNKNOWN
+
+# NOTE on the `trust=` field on the SIGSTATE line below: it expands $trust_dir, which IS
+# assigned (to /usr/lib/clay/trusted-keys). An earlier pass of this investigation grepped for
+# `\btrust=` and wrongly concluded it was an unbound orphan, so a `trust=` initialiser was added
+# here and then removed. Only sig_state was ever unset. What the field MEANS is left alone: it
+# logs a keyring path, not a trust decision, and changing that would be a separate change.
+
 # --- the administrator credential --------------------------------------------------------
 #
 # An installed CLAY must have exactly one way in, chosen by whoever installs it. The image
