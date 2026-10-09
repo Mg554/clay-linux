@@ -367,6 +367,69 @@ static int install_dev_is_disk(const char *path)
     return 1;
 }
 
+/* Resolve a block device to the name of the TOPMOST whole disk it belongs to.
+ *
+ * Distinct device paths do NOT imply independent storage: /dev/vdc1 is a different device
+ * from /dev/vdc and destroying the partition table of vdc destroys vdc1 with it. So the
+ * comparison that matters is not "same device" but "same underlying disk", and every device
+ * in a stack has to be reduced to its ancestor before the two can be compared.
+ *
+ * sysfs encodes that relationship as a real directory hierarchy: /sys/class/block/<part>
+ * is a symlink into .../block/<disk>/<part>, so walking one level up from a partition lands
+ * on its parent disk. Each step is accepted only if the candidate is itself a block device,
+ * which is what stops the walk from wandering out of /sys/class/block at the top.
+ *
+ * Returns 0 on success, -1 if the device is not a block device or sysfs cannot be walked.
+ * Callers must REFUSE on -1: an undetermined relationship is not a safe relationship.
+ */
+static int blockdev_whole_disk(const char *path, char *out, size_t outsz)
+{
+    char name[128], cand[128], link[320], resolved[512];
+    const char *base;
+    struct stat st;
+
+    if (!path || !*path)
+        return -1;
+    if (stat(path, &st) != 0 || !S_ISBLK(st.st_mode))
+        return -1;
+    base = strrchr(path, '/');
+    snprintf(name, sizeof(name), "%s", base ? base + 1 : path);
+    if (name[0] == '\0')
+        return -1;
+
+    for (int i = 0; i < 32; i++) {
+        snprintf(link, sizeof(link), "/sys/class/block/%s/..", name);
+        if (realpath(link, resolved) == NULL)
+            break;
+        const char *rb = strrchr(resolved, '/');
+        snprintf(cand, sizeof(cand), "%s", rb ? rb + 1 : resolved);
+        char chk[320];
+        snprintf(chk, sizeof(chk), "/sys/class/block/%s", cand);
+        if (access(chk, F_OK) != 0)
+            break;              /* not a block device: this is the whole disk */
+        if (strcmp(cand, name) == 0)
+            break;              /* walked into ourselves: whole disk reached */
+        snprintf(name, sizeof(name), "%s", cand);
+    }
+    if (name[0] == '\0')
+        return -1;
+    snprintf(out, outsz, "%s", name);
+    return 0;
+}
+
+/* Refuse when the package media and the install target share underlying storage. */
+static int install_storage_conflicts(const char *a, const char *b)
+{
+    char da[128], db[128];
+    if (blockdev_whole_disk(a, da, sizeof(da)) != 0)
+        return -1;              /* undetermined: fail closed */
+    if (blockdev_whole_disk(b, db, sizeof(db)) != 0)
+        return -1;
+    if (strcmp(da, db) == 0)
+        return 1;
+    return 0;
+}
+
 static void read_cmdline(void)
 {
     FILE *f = fopen("/proc/cmdline", "r");
@@ -489,6 +552,23 @@ static pid_t spawn_installer(void) {
      * The directory is RESOLVED and checked, not assumed: <mnt>/packages must exist. If it is
      * missing, --packages is simply not passed, and clay-install refuses before its first
      * destructive step rather than after. */
+    /* Storage containment, checked BEFORE the installer starts, so a bad pairing never
+     * reaches a destructive step at all. clay-install repeats the same check independently
+     * immediately before wipefs; this is the early warning, that one is the guarantee. */
+    if (install_packages[0]) {
+        int _conflict = install_storage_conflicts(install_target, install_packages);
+        if (_conflict != 0) {
+            if (_conflict < 0)
+                printf("init: cannot determine the storage relationship between %s and %s; "
+                       "refusing to start the installer\n", install_target, install_packages);
+            else
+                printf("init: %s and %s share underlying storage (installing would destroy "
+                       "the package media); refusing to start the installer\n",
+                       install_target, install_packages);
+            install_packages[0] = '\0';
+        }
+    }
+
     pkgdir[0] = '\0';
     if (install_packages[0]) {
         mkdir("/mnt/clay-packages", 0755);

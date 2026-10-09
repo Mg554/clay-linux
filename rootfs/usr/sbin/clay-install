@@ -513,6 +513,39 @@ if [ "$dry_run" -eq 0 ]; then
         die "refusing: the package source and the install target are the same device ($_pkg_real).
          Installing would destroy the packages before reading them. Nothing has been written."
     fi
+    # Distinct device paths do NOT mean independent storage. /dev/vdc1 is a different device
+    # from /dev/vdc, and wiping the partition table of vdc destroys vdc1 with it -- so both
+    # sides are reduced to the whole disk they belong to and compared as storage, not as paths.
+    # sysfs encodes the relationship as a real directory hierarchy: /sys/class/block/<part>
+    # is a symlink into .../block/<disk>/<part>, so one level up from a partition is its disk.
+    # Undetermined is NOT safe: if the walk cannot complete, installation is refused.
+    whole_disk() {
+        _n=$(basename "$1")
+        for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+            _r=$(readlink -f "/sys/class/block/$_n/.." 2>/dev/null) || break
+            _c=$(basename "$_r")
+            [ -e "/sys/class/block/$_c" ] || break
+            [ "$_c" = "$_n" ] && break
+            _n="$_c"
+        done
+        printf '%s' "$_n"
+    }
+    if [ ! -d /sys/class/block ]; then
+        die "cannot inspect storage topology: /sys/class/block is absent.
+         Refusing rather than assume the package media and target are independent.
+         Nothing has been written to $target."
+    fi
+    _pkg_disk=$(whole_disk "$_pkg_real")
+    _tgt_disk=$(whole_disk "$_tgt_real")
+    if [ -z "$_pkg_disk" ] || [ -z "$_tgt_disk" ]; then
+        die "cannot determine which storage each device belongs to; refusing.
+         Nothing has been written to $target."
+    fi
+    if [ "$_pkg_disk" = "$_tgt_disk" ]; then
+        die "refusing: package media ($_pkg_dev -> whole disk $_pkg_disk) and install target
+         ($target -> whole disk $_tgt_disk) share underlying storage. Installing would destroy
+         the packages before reading them. Nothing has been written to $target."
+    fi
 fi
 [ -d "$packages_dir" ] || die "package directory does not exist: $packages_dir
          Nothing has been written to $target."
