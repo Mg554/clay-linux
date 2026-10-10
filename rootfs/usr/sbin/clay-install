@@ -37,6 +37,64 @@ say()  { printf '%s\n' "$*"; }
 warn() { printf '%s: warning: %s\n' "$prog" "$*" >&2; }
 die()  { printf '%s: %s\n' "$prog" "$*" >&2; [ -n "$log" ] && printf '%s: full log: %s\n' "$prog" "$log" >&2; exit 1; }
 
+# --- diagnostics -----------------------------------------------------------------------
+#
+# A `set -e` kill prints nothing. That is the whole reason the failure this exists to diagnose
+# was invisible: the installer reached MODE: and then vanished with exit 1, no message, and no
+# record, because every fatal path in this script that PRINTS goes through die(), and a script
+# killed by set -e never gets there.
+#
+# Two additions, both observation only:
+#   _clay_ms   an ordered, named milestone, so "how far did it get" is a fact and not an inference
+#   ERR trap   the failing line, its exit status and its command text, at the moment it fails
+#
+# The destination is stderr, which spawn_on_tty() has already dup2'd onto the installer console,
+# and which PID 1's console is the host-side serial log. That channel is durable and host-readable
+# with no guest cooperation. It writes nothing to the target disk and nothing to the read-only
+# package media, which is the property that rules out every alternative destination.
+#
+# No credentials, key material or package contents are recorded: only milestone names, line
+# numbers, exit statuses and command text.
+_clay_ms_seq=0
+_clay_ms_last="none"
+_clay_diag_ok=0
+
+_clay_diag_init() {
+    # Verified, not assumed. If stderr is not writable the diagnostic channel is degraded, and
+    # saying so is the honest outcome -- silently continuing would look identical to "no
+    # failures occurred" while having recorded nothing.
+    if (exec 2>&1) 2>/dev/null; then _clay_diag_ok=1; fi
+    if [ "$_clay_diag_ok" -eq 1 ]; then
+        printf 'clay-install: DIAG active: milestones -> stderr -> installer console\n' >&2
+    else
+        printf 'clay-install: DIAG UNAVAILABLE: stderr is not writable; milestones and the\n' >&2
+        printf 'clay-install: failure location will NOT be recorded. Do not read a silent run\n' >&2
+        printf 'clay-install: as a successful one.\n' >&2
+    fi
+}
+
+_clay_ms() {
+    _clay_ms_seq=$(( _clay_ms_seq + 1 ))
+    _clay_ms_last=$1
+    [ "$_clay_diag_ok" -eq 1 ] || return 0
+    printf 'clay-install: MS %03d %s\n' "$_clay_ms_seq" "$1" >&2
+}
+
+# Records the failing statement at the instant set -e acts on it. $? is captured by the trap
+# invocation itself; the handler deliberately does not modify it, so the script still exits with
+# the real status.
+_clay_err_trap() {
+    _rc=$1; _line=$2; _cmd=$3
+    [ "$_clay_diag_ok" -eq 1 ] || return 0
+    printf 'clay-install: FAIL line %s rc=%s cmd=[%s] last_ms=%s\n' \
+        "$_line" "$_rc" "$_cmd" "$_clay_ms_last" >&2
+    return 0
+}
+
+_clay_diag_init
+trap '_clay_err_trap $? $LINENO "$BASH_COMMAND"' ERR
+set -E
+
 usage() {
     sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
@@ -314,6 +372,12 @@ clay_install_record_exit() {
 # calls cleanup only if it has been defined yet, so an early failure cannot itself fail.
 clay_install_exit_trap() {
     _rc=$?
+    # Durable at last: the exit status and the last milestone reached, on stderr. instlog() below
+    # is a no-op unless INSTLOG_DIR is set, and nothing in installer mode sets it, so before this
+    # the exit status was recorded nowhere at all.
+    if [ "$_clay_diag_ok" -eq 1 ]; then
+        printf 'clay-install: EXIT rc=%s last_ms=%s\n' "$_rc" "$_clay_ms_last" >&2
+    fi
     clay_install_record_exit "$_rc"
     command -v cleanup >/dev/null 2>&1 && cleanup
     return $_rc
@@ -338,6 +402,7 @@ say_cmd() {
 }
 
 # ---------------------------------------------------------------------------------------
+_clay_ms "0-banner"
 say "clay-install 1.0"
 if [ "$dry_run" -eq 1 ]; then
     say "MODE: DRY RUN. Nothing will be written to any device."
@@ -347,11 +412,14 @@ fi
 say ""
 
 # --- 1. validate the target ---------------------------------------------------------------
+_clay_ms "1a-target-is-block-device"
 [ -b "$target" ] || die "not a block device: $target"
 
 # Resolve to the underlying disk. lsblk's PKNAME is the parent, which is what matters: a
 # whole-disk node has none, a partition has one. Getting this backwards would mean
 # partitioning a partition.
+_clay_ms "1-validate-target"
+_clay_ms "1b-lsblk-PKNAME-target"
 parent=$(lsblk -no PKNAME "$target" 2>/dev/null | head -1 | tr -d ' ')
 if [ -n "$parent" ]; then
     die "$target is a partition of /dev/$parent.
@@ -387,7 +455,9 @@ fi
 # What it should do: resolve the root filesystem up to its WHOLE disk and compare that to the
 # target. A partition of the target and the target itself resolve to the same disk, which is
 # exactly the case this guard exists to catch.
+_clay_ms "1c-findmnt-root-source"
 root_src=$(findmnt -no SOURCE / 2>/dev/null || true)
+_clay_ms "1d-resolve-root-whole-disk"
 root_disk=""
 if [ -n "$root_src" ] && [ -e "$root_src" ]; then
     root_disk=$root_src
@@ -403,6 +473,7 @@ if [ -n "$root_disk" ] && [ "$root_disk" = "$target" ]; then
 fi
 # Belt and braces, and cheap: say it explicitly rather than relying only on the resolution
 # above having been correct.
+_clay_ms "1e-root-vs-target-compare"
 root_on_target=0
 if [ -n "$root_src" ] && [ "$root_src" = "$target" ]; then root_on_target=1; fi
 [ "${root_on_target:-0}" -eq 0 ] || die "REFUSING: the running root filesystem is on $target."
@@ -415,11 +486,14 @@ if [ -n "$root_src" ] && [ "$root_src" = "$target" ]; then root_on_target=1; fi
 # on blockdev alone made the installer refuse to run for a reason that had nothing to do
 # with its target.
 disk_sysfs="/sys/block/$(basename "$target")/size"
+_clay_ms "1f-blockdev-getsize64"
 size_bytes=$(blockdev --getsize64 "$target" 2>/dev/null || true)
 if [ -z "$size_bytes" ] && [ -r "$disk_sysfs" ]; then
+    _clay_ms "1f2-sysfs-size-fallback"
     size_bytes=$(( $(cat "$disk_sysfs") * 512 ))
 fi
 [ -n "$size_bytes" ] || size_bytes=0
+_clay_ms "1g-size-mb"
 size_mb=$(( size_bytes / 1048576 ))
 # This was ESP + 2048, a GEOMETRIC floor: it asks whether the partition LAYOUT fits on the
 # disk, which is a different question from whether the PAYLOAD fits in the filesystem. A
@@ -427,6 +501,7 @@ size_mb=$(( size_bytes / 1048576 ))
 # headroom, so a target too small to install onto is refused with an explanation instead of
 # being filled until tar runs out of blocks.
 _payload_mb=5120
+_clay_ms "1h-min-size"
 min_mb=$(( esp_size + _payload_mb ))
 say "Target : $target (${size_mb} MiB)"
 say "Layout : GPT, ESP ${esp_size} MiB FAT32 at 1 MiB, root ext4 for the remainder"
@@ -499,6 +574,7 @@ cleanup() {
 # A missing or unusable package source must be refused while the disk is still intact.
 # The source is also checked against the target: installing a target onto the same device that
 # supplies the packages would destroy the packages first.
+_clay_ms "2-partition-table"
 if [ "$dry_run" -eq 0 ]; then
     _pkg_dev=$(findmnt -n -o SOURCE --target "$packages_dir" 2>/dev/null || true)
     if [ -z "$_pkg_dev" ]; then
@@ -631,6 +707,7 @@ run partprobe "$target" || warn "partprobe failed; the kernel may not have re-re
 
 # --- 3. format -----------------------------------------------------------------------------
 say "==> formatting"
+_clay_ms "3-format"
 run mkfs.vfat -F 32 -n CLAYESP "$esp_part"
 # Journalling is LEFT ON, reversing a deliberate earlier choice, because the payload proved the
 # choice wrong. The old comment said a journal on a fresh filesystem costs more than it buys.
@@ -646,6 +723,7 @@ run mkfs.ext4 -q -L "$root_label" "$root_part"
 
 # --- 4. mount and populate ------------------------------------------------------------------
 say "==> mounting"
+_clay_ms "4-mount-and-populate"
 mount_root="${dry_run:+$mount_root}"
 if [ "$dry_run" -eq 1 ]; then
     mount_root=/mnt/clay-install-root
@@ -987,6 +1065,7 @@ fi
 #
 # One missing directory, four unrelated-looking symptoms, and two previous rounds of
 # investigation spent on udev and on console= arguments when neither was the cause.
+_clay_ms "5-fstab"
 say "==> creating the filesystem skeleton"
 for d in /dev /dev/pts /dev/shm /tmp /run /run/udev /run/lock /proc /sys /mnt /media \
          /var/tmp /var/lib /var/log /var/cache /var/empty /boot /boot/efi /root \
@@ -1492,6 +1571,7 @@ fi
 
 # --- 6. GRUB -------------------------------------------------------------------------------
 say "==> installing GRUB2 (UEFI)"
+_clay_ms "6-grub"
 if [ "$dry_run" -eq 1 ]; then
     say_cmd "grub-install --target=x86_64-efi --efi-directory=$mount_esp --bootloader-id=CLAY --no-nvram --recheck"
 else
@@ -1585,6 +1665,7 @@ fi
 
 # --- 7. unmount ----------------------------------------------------------------------------
 say "==> unmounting"
+_clay_ms "7-unmount"
 say_cmd "umount $mount_esp; umount $mount_root"
 # Record the terminator BEFORE tearing the trap down, then disarm it. `trap - EXIT` first would
 # drop the record on the floor, and the log would end at EXTRACTION_COMPLETE again.
