@@ -66,10 +66,13 @@ _clay_diag_init() {
     if (exec 2>&1) 2>/dev/null; then _clay_diag_ok=1; fi
     if [ "$_clay_diag_ok" -eq 1 ]; then
         printf 'clay-install: DIAG active: milestones -> stderr -> installer console\n' >&2
+        # The DIAG_START durable record is written after instlog() is defined further down,
+        # not here: calling instlog() from _clay_diag_init() made bash report
+        # "instlog: command not found", exit 127, and lose the whole run. A diagnostic channel
+        # that breaks the program it instruments is worse than no channel at all.
         if [ -n "${INSTLOG_DIR:-}" ] && [ -d "${INSTLOG_DIR:-}" ] && [ -w "${INSTLOG_DIR:-}" ]; then
             printf 'clay-install: DURABLE log active: %s\n' \
                 "$INSTLOG_DIR/clay-install.log" >&2
-            instlog "DIAG_START pid=$$"
         else
             # Stated, not hidden. A run with no durable log is a run with no durable evidence,
             # and pretending otherwise is exactly the ambiguity this channel exists to remove.
@@ -350,6 +353,11 @@ instlog() {
         printf '%s\n' "$*" >> "$INSTLOG_DIR/clay-install.log"
     fi
 }
+
+# First durable record, emitted now that the function is actually defined.
+if [ -n "${INSTLOG_DIR:-}" ] && [ -d "${INSTLOG_DIR:-}" ] && [ -w "${INSTLOG_DIR:-}" ]; then
+    instlog "DIAG_START pid=$$"
+fi
 
 # Milestones go to BOTH channels: the console (secondary, and demonstrably lossy when the
 # installer dies) and the durable log (primary). A milestone that lands only on the console is
