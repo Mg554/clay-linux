@@ -66,6 +66,17 @@ _clay_diag_init() {
     if (exec 2>&1) 2>/dev/null; then _clay_diag_ok=1; fi
     if [ "$_clay_diag_ok" -eq 1 ]; then
         printf 'clay-install: DIAG active: milestones -> stderr -> installer console\n' >&2
+        if [ -n "${INSTLOG_DIR:-}" ] && [ -d "${INSTLOG_DIR:-}" ] && [ -w "${INSTLOG_DIR:-}" ]; then
+            printf 'clay-install: DURABLE log active: %s\n' \
+                "$INSTLOG_DIR/clay-install.log" >&2
+            instlog "DIAG_START pid=$$"
+        else
+            # Stated, not hidden. A run with no durable log is a run with no durable evidence,
+            # and pretending otherwise is exactly the ambiguity this channel exists to remove.
+            printf 'clay-install: DURABLE log NOT ACTIVE: INSTLOG_DIR is unset or not a\n' >&2
+            printf 'clay-install: writable directory. The serial console is the ONLY evidence\n' >&2
+            printf 'clay-install: and it is lossy at the moment of failure.\n' >&2
+        fi
     else
         printf 'clay-install: DIAG UNAVAILABLE: stderr is not writable; milestones and the\n' >&2
         printf 'clay-install: failure location will NOT be recorded. Do not read a silent run\n' >&2
@@ -85,6 +96,7 @@ _clay_ms() {
 # the real status.
 _clay_err_trap() {
     _rc=$1; _line=$2; _cmd=$3
+    instlog "FAIL line=$_line rc=$_rc cmd=[$_cmd] last_ms=$_clay_ms_last"
     [ "$_clay_diag_ok" -eq 1 ] || return 0
     printf 'clay-install: FAIL line %s rc=%s cmd=[%s] last_ms=%s\n' \
         "$_line" "$_rc" "$_cmd" "$_clay_ms_last" >&2
@@ -334,9 +346,20 @@ fi
 # This adds appends and two timestamp reads per package. It changes no extraction, ordering,
 # compression or filesystem behaviour.
 instlog() {
-    if [ -n "${INSTLOG_DIR:-}" ] && [ -d "${INSTLOG_DIR:-}" ]; then
+    if [ -n "${INSTLOG_DIR:-}" ] && [ -d "${INSTLOG_DIR:-}" ] && [ -w "${INSTLOG_DIR:-}" ]; then
         printf '%s\n' "$*" >> "$INSTLOG_DIR/clay-install.log"
     fi
+}
+
+# Milestones go to BOTH channels: the console (secondary, and demonstrably lossy when the
+# installer dies) and the durable log (primary). A milestone that lands only on the console is
+# indistinguishable from one that never ran once the process is gone.
+_clay_ms() {
+    _clay_ms_seq=$(( _clay_ms_seq + 1 ))
+    _clay_ms_last=$1
+    [ "$_clay_diag_ok" -eq 1 ] || return 0
+    printf 'clay-install: MS %03d %s\n' "$_clay_ms_seq" "$1" >&2
+    instlog "MS %03d %s" "$_clay_ms_seq" "$1"
 }
 instlog_t0=""
 instlog_now() { date +%s 2>/dev/null || echo 0; }
@@ -378,6 +401,7 @@ clay_install_exit_trap() {
     if [ "$_clay_diag_ok" -eq 1 ]; then
         printf 'clay-install: EXIT rc=%s last_ms=%s\n' "$_rc" "$_clay_ms_last" >&2
     fi
+    instlog "EXIT rc=$_rc last_ms=$_clay_ms_last"
     clay_install_record_exit "$_rc"
     command -v cleanup >/dev/null 2>&1 && cleanup
     return $_rc

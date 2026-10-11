@@ -183,6 +183,11 @@ static void set_hostname(void)
  * Set in the child, not in PID 1, so the console login and the graphical session keep the
  * environment they have always had.
  */
+/* What actually changed, mechanically: clay-install reads INSTLOG_DIR and is a no-op without
+ * it, so whatever environment the installer runs in is what decides whether a durable log
+ * exists at all. This is that one variable. */
+static char spawn_env_extra[160] = "";
+
 static pid_t spawn_on_tty(const char *tty, char *const argv[], int login_env) {
     pid_t p = fork();
     if (p != 0)
@@ -203,6 +208,8 @@ static pid_t spawn_on_tty(const char *tty, char *const argv[], int login_env) {
     /* Report exec failure with write(2), not printf: this runs in a forked
      * child of PID 1 whose stdio buffers belong to init, and a diagnostic that
      * can be swallowed by buffering is worse than none. */
+    if (spawn_env_extra[0])
+        setenv("INSTLOG_DIR", spawn_env_extra, 1);
     if (login_env) {
         setenv("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin", 1);
         setenv("TERM", "vt100", 1);
@@ -298,6 +305,18 @@ static int install_mode = 0;
 static char install_target[64] = "";
 static char install_packages[64] = "";      /* package MEDIA device, explicit */
 static char install_packages_dir[128] = ""; /* resolved <mnt>/packages */
+
+/* Installer durable-log media, `clay.instlog=/dev/<block-device>`. Same shape and same
+ * validation as clay.packages=, and separate from it on purpose: the log disk must be
+ * READ-WRITE while the package media must be READ-ONLY, and conflating the two would either
+ * silently drop the log or open the package media for writing.
+ *
+ * It is honoured only when installer mode is active and the device is neither the target nor
+ * the package media; the conflict check in spawn_installer() enforces that. Nothing in the
+ * boot path mounts it, so with the parameter absent the behaviour is exactly what it was. */
+static char install_logdev[64] = "";
+static char install_log_dir[128] = "";   /* resolved /mnt/clay-instlog */
+static pid_t log_mount_pid = 0;          /* installer pid owning the log mount, 0 = none */
 
 /* Decide whether a `clay.install=` value names a usable block device.
  *
@@ -470,6 +489,24 @@ static void read_cmdline(void)
             }
         }
         {
+            const char *lg = strstr(line, "clay.instlog=");
+            if (lg && !install_logdev[0]) {
+                const char *v = lg + strlen("clay.instlog=");
+                size_t i = 0;
+                while (v[i] && v[i] != ' ' && v[i] != '\n' && v[i] != '\r' &&
+                       i < sizeof(install_logdev) - 1)
+                    i++;
+                if (i > 0) {
+                    memcpy(install_logdev, v, i);
+                    install_logdev[i] = '\0';
+                    if (!install_dev_is_disk(install_logdev)) {
+                        printf("init: clay.instlog=%s is not a block device; "
+                               "no installer log media will be mounted\n",
+                               install_logdev);
+                        install_logdev[0] = '\0';
+                    }
+                }
+            }
             const char *pk = strstr(line, "clay.packages=");
             if (pk) {
                 const char *v = pk + strlen("clay.packages=");
@@ -536,6 +573,23 @@ static pid_t spawn_session(void) {
  * The target named on the kernel command line is passed explicitly, so the operator sees
  * which disk was selected rather than having one inferred.
  */
+/* Release the installer log disk mount. Deliberately separate from release_pkg_mount(): the
+ * log disk is read-write and has its own failure mode (a log that fails to write must be
+ * reported, not silenced), and reusing the package-media helper would have coupled a failure in
+ * one to the other. The same "must be the recorded owner" rule applies. */
+static void release_log_mount(pid_t owner_pid, const char *why) {
+    if (log_mount_pid == 0 || owner_pid != log_mount_pid)
+        return;
+    log_mount_pid = 0;
+    if (umount2("/mnt/clay-instlog", MNT_DETACH) != 0)
+        printf("init: WARNING: could not release installer log disk /mnt/clay-instlog after "
+               "installer pid %d (%s): %s -- the mount is STILL ACTIVE and the next installer "
+               "attempt may fail with EBUSY\n", (int)owner_pid, why, strerror(errno));
+    else
+        printf("init: released installer log disk /mnt/clay-instlog after installer "
+               "pid %d (%s)\n", (int)owner_pid, why);
+}
+
 /* Package-media mount ownership.
  *
  * PID 1 mounts /mnt/clay-packages itself (spawn_installer, below) and shares its mount
@@ -589,6 +643,7 @@ static pid_t spawn_installer(void) {
      * a second "clay-session-run" element because that program ignores argv[0];
      * clay-install's parser does not, so the shape here has to be plain. */
     char pkgdir[128];
+    int mounted_log = 0;
     int install_storage_blocked = 0;
 
     /* Package media. Explicit, or absent -- never inferred, and never /packages by
@@ -616,6 +671,57 @@ static pid_t spawn_installer(void) {
     }
 
     pkgdir[0] = '\0';
+
+    /* Durable installer log, mounted read-write: a log the installer cannot write is not a
+     * log. Ordering matters -- a log device that IS the target or IS the package media is
+     * refused, because mounting it here would mean the installer's diagnostics land on the
+     * disk it is about to partition, or would open the read-only package media for writing.
+     * The containment test is the whole-disk ancestry comparison, so a partition of the
+     * target is caught as well. */
+    if (install_logdev[0] && install_target[0] &&
+        install_storage_conflicts(install_logdev, install_target) != 0) {
+        printf("init: clay.instlog=%s shares underlying storage with the install target %s; "
+               "NOT mounting an installer log disk\n", install_logdev, install_target);
+        install_logdev[0] = '\0';
+    }
+    if (install_logdev[0] && install_packages[0] &&
+        install_storage_conflicts(install_logdev, install_packages) != 0) {
+        printf("init: clay.instlog=%s shares underlying storage with the package media %s; "
+               "NOT mounting an installer log disk\n", install_logdev, install_packages);
+        install_logdev[0] = '\0';
+    }
+    if (install_logdev[0]) {
+        mkdir("/mnt/clay-instlog", 0755);
+        if (mount(install_logdev, "/mnt/clay-instlog", "ext4", 0, NULL) != 0) {
+            /* No MS_RDONLY on purpose. A failure here is visible and the installer still runs:
+             * losing a log costs observability, and the console channel is still there. */
+            printf("init: could not mount installer log disk %s (errno %d); the installer "
+                   "will still run, without a durable log\n", install_logdev, errno);
+        } else {
+            mounted_log = 1;
+            snprintf(install_log_dir, sizeof(install_log_dir), "/mnt/clay-instlog");
+            /* Writable is verified, not assumed: instlog() checks INSTLOG_DIR with -w, and
+             * claiming a durable log exists when the mount is read-only would be the same
+             * silent-failure shape this whole exercise is fixing. */
+            char chk[192];
+            snprintf(chk, sizeof(chk), "%s/.clay-instlog-probe", install_log_dir);
+            FILE *tf = fopen(chk, "w");
+            if (tf) {
+                fprintf(tf, "probe\n");
+                fclose(tf);
+                unlink(chk);
+                snprintf(spawn_env_extra, sizeof(spawn_env_extra), "%s", install_log_dir);
+                printf("init: installer durable log on %s -> %s\n",
+                       install_logdev, spawn_env_extra);
+            } else {
+                printf("init: installer log disk %s mounted but NOT WRITABLE; the installer "
+                       "will run without a durable log\n", install_logdev);
+                mounted_log = 0;
+                umount2("/mnt/clay-instlog", MNT_DETACH);
+            }
+        }
+    }
+
     int mounted_pkg = 0;
     if (install_packages[0]) {
         mkdir("/mnt/clay-packages", 0755);
@@ -651,6 +757,7 @@ static pid_t spawn_installer(void) {
     if (install_storage_blocked) {
         /* Leave the console to the normal login path so the operator sees the refusal and
          * a shell. No installer process is started, so nothing can reach a destructive step. */
+        if (mounted_log) { log_mount_pid = -1; release_log_mount(-1, "installer not started"); }
         if (mounted_pkg) { pkg_mount_pid = -1; release_pkg_mount(-1, "installer not started"); }
         return -1;
     }
@@ -666,6 +773,10 @@ static pid_t spawn_installer(void) {
      * because a failed execv is reported by the child and surfaces as exit status 127 at reap
      * time, not as a negative value here. Both cases release the mount, because in neither does
      * an installer exist to be reading the media. */
+    if (!mounted_log)
+        spawn_env_extra[0] = '\0';
+    else
+        log_mount_pid = (p > 0) ? p : -1;
     if (mounted_pkg) {
         if (p > 0) {
             pkg_mount_pid = p;
@@ -673,6 +784,10 @@ static pid_t spawn_installer(void) {
             pkg_mount_pid = -1;
             release_pkg_mount(-1, "installer spawn failed");
         }
+    }
+    if (mounted_log && p <= 0) {
+        log_mount_pid = -1;
+        release_log_mount(-1, "installer spawn failed");
     }
     return p;
 }
@@ -814,6 +929,9 @@ int main(void)
                  * and ENOENT, so a boot that never mounted it is unaffected. Ordered before /dev
                  * because it is an earlier mount. */
                 "/mnt/clay-packages",
+                /* The installer log disk, listed for the same reason and with the same
+                 * tolerance: usually already released at reap time. */
+                "/mnt/clay-instlog",
                 "/dev",
             };
             for (size_t i = 0; i < sizeof(unmounts) / sizeof(unmounts[0]); i++) {
@@ -857,6 +975,7 @@ int main(void)
                  * install. `why` already carries the exit reason, so the release record names
                  * it; the exit status itself is reported by the lines below and is not touched
                  * here. */
+                release_log_mount(w, why);
                 release_pkg_mount(w, why);
                 if (w == shell_pid)
                     printf("init: console getty pid %d exited (%s)\n", (int)w, why);
