@@ -21,8 +21,32 @@
 # + temp tools, and bison/flex/bc/elfutils from chroot-pass2-native.sh.
 #
 # Run from any directory: bash scripts/chroot-build-kernel.sh [--initramfs-only]
-# --initramfs-only skips the kernel rebuild (reuses /build/bzImage) and
-# regenerates busybox + initramfs only — for iterating on /init.
+#
+# --initramfs-only is an ITERATION mode, not a standalone build. Use it AFTER a
+# successful full run of this script. It does not compile the kernel and does not
+# run `make modules_install`; it reuses three outputs that only a full build
+# creates, all inside the SKIP_KERNEL=0 branch below:
+#
+#     bzImage   (cp -f arch/x86/boot/bzImage /build/bzImage)
+#     kver      (echo "$kver" > /build/kver)
+#     modroot   (make modules_install INSTALL_MOD_PATH=/build/modroot)
+#
+# So a clean or scratch build/phase2-native with no prior full build is NOT a
+# valid fixture: the host-side gates below refuse it with "no module tree".
+# Those gates are intentional -- they are what stops a bzImage being paired with
+# a module tree built for a different kernel release. Do not bypass them.
+#
+# What it regenerates is busybox + /init + the initramfs. That is not everything
+# it WRITES: `depmod -b "$native_dir/modroot" "$_kver"` below still rewrites the
+# module index files (modules.dep, modules.alias, modules.symbols, ...) in the
+# module tree. Those indexes are required downstream -- chroot-pkg-all.sh copies
+# the module tree into the kernel-modules package and is FATAL without
+# modules.dep, and mkunion.sh fails the same way -- and this script runs before
+# chroot-pkg-all.sh in build-all.sh, so the index it produces feeds the next step.
+#
+# What it does NOT establish: that the reused bzImage and modroot came from the
+# same source revision, nor that any output is byte-for-byte reproducible. There
+# is no provenance mechanism tying them together today.
 if [[ "${1:-}" == --initramfs-only ]]; then skip_kernel=1; else skip_kernel=0; fi
 set -eu
 set -o pipefail
@@ -636,11 +660,55 @@ for d in bin proc sys tmp root etc newroot media; do echo "dir /$d 0755 0 0"; do
   cd /build/initramfs && find lib -type f | sort | while read -r f; do
     echo "file /$f /build/initramfs/$f 0644 0 0"; done ) >> /tmp/cpio.list
 echo "== initramfs: cpio via kernel gen_init_cpio =="
-cd /build/linux-6.12.110
-make usr/gen_init_cpio > /dev/null 2>&1
-usr/gen_init_cpio /tmp/cpio.list > /build/initramfs.cpio
+# F.23: the helper used to be produced by an unconditional
+#   cd /build/linux-6.12.110 ; make usr/gen_init_cpio
+# That is a no-op when a full kernel build already produced it, so the normal
+# path looked fine. Under --initramfs-only no kernel tree is unpacked at all,
+# so the cd failed and set -e aborted: the flag only appeared to work when a
+# STALE kernel tree happened to be lying in build/phase2-native. The helper is
+# now prepared from the declared source tarball instead, and a missing
+# prerequisite is a loud failure rather than a silent fallback.
+GIC=/build/linux-6.12.110/usr/gen_init_cpio
+if [ ! -x "$GIC" ]; then
+    echo "   no kernel-built gen_init_cpio here; building it from /sources"
+    _ktar=$(ls /sources/linux-*.tar.xz 2>/dev/null | head -1)
+    if [ -z "$_ktar" ]; then
+        echo "FAIL: gen_init_cpio is missing and /sources has no kernel tarball" >&2
+        exit 1
+    fi
+    if ! command -v gcc > /dev/null 2>&1; then
+        echo "FAIL: gcc is required to build gen_init_cpio and was not found" >&2
+        exit 1
+    fi
+    rm -rf /build/gic && mkdir -p /build/gic && cd /build/gic
+    _kroot=$(basename "$_ktar" .tar.xz)
+    tar -xf "$_ktar" --strip-components=1 "$_kroot/usr/gen_init_cpio.c" \
+        || { echo "FAIL: could not extract usr/gen_init_cpio.c from $_ktar" >&2; exit 1; }
+    [ -f usr/gen_init_cpio.c ] \
+        || { echo "FAIL: $_ktar did not yield usr/gen_init_cpio.c" >&2; exit 1; }
+    # Flags captured verbatim from this tree with "make V=1 usr/" and verified
+    # to produce a byte-identical binary (F.23 evidence). gen_init_cpio.c
+    # includes only libc headers, so no prepared kernel tree is required.
+    # F.25: the member is named exactly, not as a glob. bubblewrap sets
+    # POSIXLY_CORRECT=y inside the sandbox, which makes GNU tar treat a pattern
+    # in a member name LITERALLY, so "linux-*/usr/gen_init_cpio.c" fails there
+    # while succeeding on the host where tar is not in POSIX mode. Naming the
+    # member from the archive basename depends on no tar option at all.
+    gcc -Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer \
+        -std=gnu11 -o /build/gic/gen_init_cpio usr/gen_init_cpio.c \
+        || { echo "FAIL: compiling gen_init_cpio failed" >&2; exit 1; }
+    GIC=/build/gic/gen_init_cpio
+    cd /build
+    echo "   built $GIC from $_ktar"
+fi
+if [ ! -x "$GIC" ]; then
+    echo "FAIL: gen_init_cpio was not produced at $GIC" >&2
+    exit 1
+fi
+"$GIC" /tmp/cpio.list > /build/initramfs.cpio
 gzip -9 < /build/initramfs.cpio > /build/initramfs.cpio.gz
-ls -la /build/bzImage /build/initramfs.cpio.gz
+ls -la /build/initramfs.cpio.gz
+[ -e /build/bzImage ] && ls -la /build/bzImage || true
 echo "== kernel + initramfs built =="
 '
 

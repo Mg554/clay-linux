@@ -35,9 +35,17 @@ bad() { printf 'FAIL  %-45s %s\n' "$1" "$2"; fail=$((fail+1)); }
 [[ -f "$project_root/packages/clay-pkg-1.0-x86_64.clay" ]] && ok "host: clay-pkg package" "built" || bad "host: clay-pkg package" "missing"
 
 # --- Boot the installed image ---
+# Never boot the release artifact as a WRITABLE guest disk. The guest's writes would land
+# in the artifact itself and silently invalidate every gate that measures it later.
+# A disposable copy is made instead, and the substitution is proved against the argv
+# that actually launches -- realpath AND inode, so a symlink or hardlink to the artifact
+# is caught too. Fail closed: if isolation cannot be established, do not boot at all.
+boot_img=$(bash "$project_root/scripts/boot-disposable.sh" "$native/clay.img" verify-phase10) || exit 1
+[ -n "$boot_img" ] || { echo "FAIL verify-phase10: isolation could not be established" >&2; exit 1; }
+say "booting DISPOSABLE copy $boot_img (never the release artifact)"
 "$qemu" -m 512 -accel "$accel" -no-reboot \
     -kernel "$native/bzImage" -initrd "$native/initramfs.cpio.gz" \
-    -drive "format=raw,file=$native/clay.img,if=virtio" \
+    -drive "format=raw,file=$boot_img,if=virtio" \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
     -append 'console=ttyS0 panic=-1' \
     -display none -serial "pipe:$qp" -monitor none &

@@ -27,6 +27,17 @@ pkg_dir="$project_root/packages"
 log="$native_dir/pkg-all.log"
 
 jobs=${CLAY_JOBS:-$(getconf _NPROCESSORS_ONLN)}; jobs=${jobs:-1}
+# Reproducible timestamp policy (F.35). Exported on the HOST side so that:
+#   - the driver, which inherits this environment through bwrap, carries it; and
+#   - mkpkg.sh, which runs on the host after the driver finishes, sees the same
+#     value it will pass to tar as --mtime.
+# SOURCE_DATE_EPOCH is consumed by GNU ar (verified: it normalises .a member
+# mtimes), which is what makes nested static archives deterministic. It is NOT
+# consumed by tar, which is why mkpkg.sh also passes --mtime explicitly.
+: "${CLAY_BUILD_EPOCH:=1789937088}"
+: "${SOURCE_DATE_EPOCH:=$CLAY_BUILD_EPOCH}"
+export SOURCE_DATE_EPOCH
+echo "== build epoch: $SOURCE_DATE_EPOCH (CLAY_BUILD_EPOCH default 1789937088) =="
 binds="--ro-bind $sources /sources --bind $native_dir /build --ro-bind $project_root/src /src --ro-bind $pkg_dir /packages"
 # Package filter. Positional args take precedence, but fall back to $CLAY_PKGS so
 # that both of these select a subset and behave identically:
@@ -94,6 +105,13 @@ export CXXFLAGS="-std=gnu++17 -O2 -fstack-protector-strong -fstack-clash-protect
 export LDFLAGS="-Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack"
 export CC_FOR_BUILD=gcc CFLAGS_FOR_BUILD="-std=gnu17 -O2"
 export FORCE_UNSAFE_CONFIGURE=1
+# F.35 reproducible timestamp policy, repeated inside the driver so the value
+# reaches nested `ar` invocations even when the driver is executed directly
+# rather than inheriting it from the host side.
+: "${CLAY_BUILD_EPOCH:=1789937088}"
+: "${SOURCE_DATE_EPOCH:=$CLAY_BUILD_EPOCH}"
+export SOURCE_DATE_EPOCH
+export LC_ALL=C
 STAGE=/build/pkg-stage
 BUILT=$STAGE/built.list
 : > "$BUILT"
@@ -106,11 +124,132 @@ want() {
     esac
 }
 
+# ---------------------------------------------------------------------------
+# F.33 source-consumption evidence.
+#
+# WHAT THIS IS: a record, emitted by the build process, of the exact source
+# archive bytes that were handed to the extractor, hashed AT THE CONSUMPTION
+# BOUNDARY rather than read from a pin table.
+#
+# WHAT THIS IS NOT: an attestation. It is a claim by the build. It does not make
+# this host trustworthy, does not prove the build was honest, and does not
+# retroactively cover any previously built package. See
+# docs/consumption-evidence-spec.md.
+#
+# Sidecars go to /build/consumption, NOT into $STAGE/pkg-stage. The packing loop
+# at the end of this script reads $STAGE/pkg-stage/built.list; keeping the
+# sidecars out of pkg-stage leaves the staging tree byte-identical to before.
+# ---------------------------------------------------------------------------
+CLAY_CONSUMPTION_DIR=${CLAY_CONSUMPTION_DIR:-/build/consumption}
+CLAY_CONSUM_SEQ=0
+# Run id from the driver's own bytes plus the shell pid. Both are non-secret and
+# already deterministic within a run. No environment dump: an env dump can carry
+# credentials, so it is never recorded.
+CLAY_RUN_ID="r$(sha256sum /build/driver.sh 2>/dev/null | cut -c1-16)-$$"
+# Package context is set ONLY by the helpers that actually know it, and cleared
+# immediately after the unpack call. Most of the ~55 unpack call sites are bare
+# top-level calls with no package context, so recording it everywhere would mean
+# attributing one package's archive to another. Unknown stays UNKNOWN.
+CLAY_PKG_CTX=""
+
+_clay_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+
+_clay_record_consumption() {
+    # $1 tarball name as passed to unpack   $2 resolved source path
+    # $3 pre-digest   $4 pre-size          $5 post-digest
+    # $6 result        $7 sequence number
+    local tarball=$1 src=$2 pre=$3 presize=$4 post=$5 result=$6 seq=$7
+    local rec ctx final_sha final_size tmp dest
+
+    if [ "$pre" = "$post" ]; then
+        final_sha=$pre; final_size=$presize
+    else
+        final_sha="UNKNOWN"; final_size="UNKNOWN"
+    fi
+
+    if [ -n "$CLAY_PKG_CTX" ]; then
+        ctx="\"$(_clay_escape "$CLAY_PKG_CTX")\""
+    else
+        ctx='{"status":"UNKNOWN","reason":"unpack() has no package context at this call site"}'
+    fi
+
+    dest="$CLAY_CONSUMPTION_DIR/$(printf '%04d' "$seq")-$(_clay_escape "$tarball").json"
+    tmp="$dest.tmp.$$"
+    # The directory does not exist on a fresh run: /build is a bind of the host
+    # build tree and nothing has created this subdirectory yet. Create it here so
+    # the first consumption works, and treat a failure to create it as an
+    # evidence failure rather than letting every record silently fail to land.
+    mkdir -p "$CLAY_CONSUMPTION_DIR" 2>/dev/null || {
+        echo "FAIL: cannot create consumption evidence directory $CLAY_CONSUMPTION_DIR" >&2
+        return 1
+    }
+    # Atomic: a reader must never observe a half-written record. If the rename
+    # cannot happen, that is an evidence failure and must not pass silently.
+    {
+        printf '{\n'
+        printf '  "record_type": "clay-source-consumption",\n'
+        printf '  "record_version": "0.1",\n'
+        printf '  "phase": "F.33",\n'
+        printf '  "run_id": "%s",\n' "$(_clay_escape "$CLAY_RUN_ID")"
+        printf '  "sequence": %s,\n' "$seq"
+        printf '  "package_context": %s,\n' "$ctx"
+        printf '  "source_category": "source_archive",\n'
+        printf '  "source_filename": "%s",\n' "$(_clay_escape "$tarball")"
+        printf '  "source_path_consumed": "%s",\n' "$(_clay_escape "$src")"
+        printf '  "sha256_before_consumption": "%s",\n' "$(_clay_escape "$pre")"
+        printf '  "sha256_after_consumption": "%s",\n' "$(_clay_escape "$post")"
+        printf '  "observed_sha256": "%s",\n' "$(_clay_escape "$final_sha")"
+        # size_bytes is a JSON string-or-integer union. UNKNOWN MUST be quoted:
+        # an unquoted UNKNOWN is not valid JSON and the entire record silently
+        # fails to parse, which is exactly how a record gets lost without anyone
+        # noticing. Caught by the F.33 test harness, not by inspection.
+        printf '  "size_bytes": "%s",\n' "$final_size"
+        printf '  "consumption_result": "%s"\n' "$(_clay_escape "$result")"
+        printf '}\n'
+    } > "$tmp" || { echo "FAIL: cannot write consumption evidence $tmp" >&2; return 1; }
+    mv -f "$tmp" "$dest" || { echo "FAIL: cannot finalize consumption evidence $dest" >&2; return 1; }
+    return 0
+}
+
 unpack() {
-    case "$1" in
-        *.tar.bz2) rm -rf "${1%.tar.*}" && bzip2 -dc "/sources/$1" | tar --no-same-owner -x ;;
-        *) rm -rf "${1%.tar.*}" && tar --no-same-owner -xf "/sources/$1" ;;
+    local tarball=$1 src pre presize post rc
+    src="/sources/$tarball"
+    # Hash BEFORE the extractor reads the file: this is the identity of the
+    # bytes about to be consumed, measured here rather than copied from
+    # docs/versions.md, which is a declaration and not an observation.
+    pre=$(sha256sum "$src" 2>/dev/null | cut -d' ' -f1) || pre="HASH_FAILED"
+    if [ -z "$pre" ] || [ "$pre" = "HASH_FAILED" ]; then
+        # Fail closed. A source we cannot identify is exactly the case this
+        # evidence exists to make visible, so it aborts rather than proceeding.
+        echo "FAIL: cannot hash source archive $src -- refusing to consume an unidentified source" >&2
+        return 1
+    fi
+    presize=$(wc -c < "$src" 2>/dev/null | tr -d ' ') || presize="UNKNOWN"
+
+    case "$tarball" in
+        *.tar.bz2) rm -rf "${tarball%.tar.*}" && bzip2 -dc "$src" | tar --no-same-owner -x ;;
+        *) rm -rf "${tarball%.tar.*}" && tar --no-same-owner -xf "$src" ;;
     esac
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        # No success record for a failed consumption. The driver runs under
+        # `set -e`, so the existing failure semantics are unchanged.
+        echo "FAIL: unpack of $src failed (rc=$rc) -- no consumption evidence recorded" >&2
+        return "$rc"
+    fi
+
+    # Hash AGAIN so a source mutated during the extraction is detected rather
+    # than recorded as a clean single identity.
+    post=$(sha256sum "$src" 2>/dev/null | cut -d' ' -f1) || post="HASH_FAILED"
+    CLAY_CONSUM_SEQ=$((CLAY_CONSUM_SEQ + 1))
+    if [ "$post" != "$pre" ]; then
+        _clay_record_consumption "$tarball" "$src" "$pre" "$presize" "$post" \
+            "CHANGED_DURING_CONSUMPTION" "$CLAY_CONSUM_SEQ"
+        echo "FAIL: source $src changed between the pre- and post-consumption hashes" >&2
+        return 1
+    fi
+    _clay_record_consumption "$tarball" "$src" "$pre" "$presize" "$post" \
+        "CONSUMED" "$CLAY_CONSUM_SEQ"
 }
 
 # auto <name> <ver> <tarball> <deps> <extra configure args...>
@@ -122,7 +261,7 @@ auto() {
     local stage=$STAGE/$name
     rm -rf "$stage"
     cd /build
-    unpack "$tarball"
+    CLAY_PKG_CTX="$name"; unpack "$tarball"; CLAY_PKG_CTX=""
     cd "${tarball%.tar.*}" && mkdir -p build && cd build
     ../configure --prefix=/usr --libdir=/usr/lib64 $* \
         > configure.log 2>&1
@@ -155,7 +294,7 @@ meson_() {
     local stage=$STAGE/$name
     rm -rf "$stage"
     cd /build
-    unpack "$tarball"
+    CLAY_PKG_CTX="$name"; unpack "$tarball"; CLAY_PKG_CTX=""
     cd "$srcdir" && rm -rf build
     # Optional source patch, applied after unpack and before configure.  Set the
     # meson_patch global before calling meson_ (e.g. meson_patch=/sources/foo.patch).
@@ -192,7 +331,7 @@ cmake_() {
     local stage=$STAGE/$name
     rm -rf "$stage"
     cd /build
-    unpack "$tarball"
+    CLAY_PKG_CTX="$name"; unpack "$tarball"; CLAY_PKG_CTX=""
     # -S and -B are both explicit, and the source is an ABSOLUTE path.
     #
     # This is not tidiness. cmake with no source directory defaults the source to

@@ -35,13 +35,114 @@ import sys
 import threading
 import time
 
-IMG = "/mnt/WD/testproject/build/phase2-native/clay.img"
+# Project paths are derived from this file's own location, never from a developer's
+# absolute checkout path and never from the current working directory.
+#
+# Before this, the image and the disposable-boot helper were both pinned to the literal
+# string "/mnt/WD/testproject/...". That is not a portability nit: it means the script ran
+# against a *different* artifact than the one sitting next to it whenever the tree was
+# copied, staged, or built in scratch. A scratch build would have booted and written the
+# real release image while every surrounding path pointed somewhere else. The path this
+# script actually opened has to be the path the tree it lives in would produce.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(_HERE)
+BOOT_DISPOSABLE = os.path.join(PROJECT_ROOT, "scripts", "boot-disposable.sh")
+
 FIRMWARE = "/usr/share/OVMF/OVMF_CODE.fd"
 VARS = "/usr/share/OVMF/OVMF_VARS.fd"
 
-log_path = sys.argv[1]
-shot_path = sys.argv[2]
+USAGE = "Usage: gfx-capture.py [--img PATH] [--resolve-only] <serial.log> <shot.ppm>"
+
+
+def die(msg):
+    sys.exit("gfx-capture: " + msg)
+
+
+def resolve_img(explicit):
+    """Resolve the release image under an explicit, stated precedence.
+
+        1. --img PATH        (command line, highest)
+        2. $CLAY_GFX_IMG     (environment)
+        3. <project>/build/phase2-native/clay.img   (default, relative to __file__)
+
+    There is deliberately no fallback to any absolute developer path. If none of the
+    three yields a readable regular file, this fails loudly rather than booting
+    something it cannot identify.
+    """
+    source = "default"
+    raw = explicit
+    if raw is None:
+        _env = os.environ.get("CLAY_GFX_IMG")
+        if _env is not None:
+            raw = _env
+            source = "env:CLAY_GFX_IMG"
+    if raw is None:
+        raw = os.path.join(PROJECT_ROOT, "build", "phase2-native", "clay.img")
+    if not raw:
+        die("empty image path from " + source)
+    path = os.path.abspath(raw)
+    if not os.path.isabs(path):
+        die("image path is not absolute after resolution: " + raw)
+    if not os.path.exists(path):
+        die("image does not exist (" + source + "): " + path)
+    if not os.path.isfile(path):
+        die("image is not a regular file (" + source + "): " + path)
+    if not os.access(path, os.R_OK):
+        die("image is not readable (" + source + "): " + path)
+    return path, source
+
+
+_argv = sys.argv[1:]
+_explicit_img = None
+_resolve_only = False
+while _argv and _argv[0].startswith("--"):
+    if _argv[0] == "--img":
+        if len(_argv) < 2:
+            die("--img requires a path\n" + USAGE)
+        _explicit_img = _argv[1]
+        _argv = _argv[2:]
+    elif _argv[0] == "--resolve-only":
+        # Prints the resolved configuration and exits WITHOUT booting. This exists so
+        # path resolution can be tested from any working directory without a VM.
+        _resolve_only = True
+        _argv = _argv[1:]
+    else:
+        die("unknown option " + _argv[0] + "\n" + USAGE)
+
+IMG, IMG_SOURCE = resolve_img(_explicit_img)
+
+if not os.path.isfile(BOOT_DISPOSABLE):
+    die("disposable-boot helper not found next to this script: " + BOOT_DISPOSABLE)
+if not os.access(BOOT_DISPOSABLE, os.R_OK):
+    die("disposable-boot helper is not readable: " + BOOT_DISPOSABLE)
+if not os.path.isfile(FIRMWARE):
+    die("OVMF firmware not found: " + FIRMWARE)
+if not os.path.isfile(VARS):
+    die("OVMF vars not found: " + VARS)
+
+if _resolve_only:
+    print(json.dumps({
+        "project_root": PROJECT_ROOT,
+        "script": os.path.abspath(__file__),
+        "cwd": os.getcwd(),
+        "img": IMG,
+        "img_source": IMG_SOURCE,
+        "boot_disposable": os.path.realpath(BOOT_DISPOSABLE),
+        "positional": _argv,
+    }, indent=2))
+    sys.exit(0)
+
+if len(_argv) < 2:
+    die("expected <serial.log> <shot.ppm>\n" + USAGE)
+log_path = _argv[0]
+shot_path = _argv[1]
 ready_timeout = int(os.environ.get("CLAY_GFX_WAIT", "420"))
+
+# Fail clearly rather than letting QEMU create a screenshot somewhere unintended.
+for _p, _what in ((log_path, "serial log"), (shot_path, "screenshot")):
+    _d = os.path.dirname(os.path.abspath(_p)) or "."
+    if not os.path.isdir(_d):
+        die("parent directory for %s does not exist: %s" % (_what, _d))
 
 sock_path = "/tmp/opencode/serial.sock"
 qmp_path = "/tmp/opencode/serial.qmp"
@@ -54,6 +155,18 @@ for p in (sock_path, qmp_path):
 vfd, vcopy = f"/tmp/opencode/vars-{os.getpid()}.fd", f"/tmp/opencode/vars-{os.getpid()}-run.fd"
 subprocess.run(["cp", VARS, vfd], check=True)
 
+# Resolve the release image to a disposable copy, proving RELEASE_ARTIFACT != BOOT_TARGET
+# by realpath AND inode. Fail closed rather than boot the artifact writable.
+import subprocess as _sp, sys as _sys
+_r = _sp.run(["bash", BOOT_DISPOSABLE, IMG, "gfx"],
+              capture_output=True, text=True)
+if _r.returncode != 0 or not _r.stdout.strip():
+    sys.exit("gfx-capture: REFUSING to boot: artifact isolation failed: " + _r.stderr.strip())
+boot_img = _r.stdout.strip()
+print(f"[guard] booting disposable copy {boot_img} (never the release artifact)",
+      file=sys.stderr)
+for _l in _r.stderr.strip().splitlines():
+    print(_l, file=sys.stderr)
 argv = [
     "qemu-system-x86_64",
     "-machine", "q35,accel=kvm:tcg",
@@ -68,7 +181,9 @@ argv = [
     "-qmp", f"unix:{qmp_path},server,nowait",
     "-drive", f"format=raw,file={FIRMWARE},if=pflash,readonly=on",
     "-drive", f"format=raw,file={vfd},if=pflash",
-    "-drive", f"format=raw,file={IMG},if=virtio",
+    # Never attach the release artifact as a writable disk: boot a disposable copy and
+    # prove the substitution before launching.
+    "-drive", f"format=raw,file={boot_img},if=virtio",
     "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0",
 ]
 proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

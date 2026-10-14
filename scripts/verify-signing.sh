@@ -31,6 +31,13 @@ pass=0; fail=0
 ok() { printf 'PASS  %-45s %s\n' "$1" "$2"; pass=$((pass+1)); }
 bad() { printf 'FAIL  %-45s %s\n' "$1" "$2"; fail=$((fail+1)); }
 
+# Progress line for the host operator. This was CALLED at the QEMU-launch point but never
+# DEFINED anywhere in the script, so under `set -eu` the boot step died with
+#     scripts/verify-signing.sh: line 65: say: command not found
+# and exit 127 -- after all 147 host checks had passed, before QEMU ever started. A progress
+# printer is not a safety control, but a missing one must not be able to abort the run.
+say() { printf '==> %s\n' "$*"; }
+
 # 1) Every .clay has a .sig
 shopt -s nullglob
 pkgs=( "$pkg_dir"/*.clay )
@@ -55,9 +62,17 @@ nsig=$(ls "$pkg_dir"/*.sig 2>/dev/null | wc -l)
 qemu=$(command -v qemu-system-x86_64)
 accel=tcg; [[ -c /dev/kvm ]] && accel=kvm
 
+# Never boot the release artifact as a WRITABLE guest disk. The guest's writes would land
+# in the artifact itself and silently invalidate every gate that measures it later.
+# A disposable copy is made instead, and the substitution is proved against the argv
+# that actually launches -- realpath AND inode, so a symlink or hardlink to the artifact
+# is caught too. Fail closed: if isolation cannot be established, do not boot at all.
+boot_img=$(bash "$project_root/scripts/boot-disposable.sh" "$native/clay.img" verify-signing) || exit 1
+[ -n "$boot_img" ] || { echo "FAIL verify-signing: isolation could not be established" >&2; exit 1; }
+say "booting DISPOSABLE copy $boot_img (never the release artifact)"
 "$qemu" -m 512 -accel "$accel" -no-reboot \
     -kernel "$native/bzImage" -initrd "$native/initramfs.cpio.gz" \
-    -drive "format=raw,file=$native/clay.img,if=virtio" \
+    -drive "format=raw,file=$boot_img,if=virtio" \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
     -append 'console=ttyS0 panic=-1' \
     -display none -serial "pipe:$qp" -monitor none &

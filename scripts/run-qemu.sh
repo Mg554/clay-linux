@@ -39,7 +39,15 @@ extra=()
 marker='CLAY-BOOT-SHELL-OK'
 if (( installed )); then
     [[ -s "$disk" ]] || { echo "ERROR: $disk missing (run scripts/mkunion.sh)" >&2; exit 1; }
-    extra=(-drive "format=raw,file=$disk,if=virtio"
+    # The disk may well BE the release artifact; that is not a licence to write to it.
+# Never boot the release artifact as a WRITABLE guest disk. The guest's writes would land
+# in the artifact itself and silently invalidate every gate that measures it later.
+# A disposable copy is made instead, and the substitution is proved against the argv
+# that actually launches -- realpath AND inode, so a symlink or hardlink to the artifact
+# is caught too. Fail closed: if isolation cannot be established, do not boot at all.
+    extra_name=$(basename "$disk" .img)
+    boot_img=$(bash "$project_root/scripts/boot-disposable.sh" "$disk" "runq-$extra_name") || exit 1
+    extra=(-drive "format=raw,file=$boot_img,if=virtio"
            -netdev user,id=net0 -device virtio-net-pci,netdev=net0)
     marker='CLAY-INSTALLED-ROOT-OK'
 fi

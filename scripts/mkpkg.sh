@@ -55,7 +55,29 @@ mkdir -p "$work/.clay"
 } > "$work/.clay/manifest"
 
 # Payload + manifest, deterministic order, root-owned, xz.
-tar --sort=name --owner=0 --group=0 -cJf "$out" \
+# Reproducible timestamp policy (F.35).
+#
+# Every member of every .clay archive used to carry the wall-clock mtime of the
+# staging tree, because the tar invocation pinned order, owner and group but NOT
+# time. Two builds of identical content therefore produced different archive
+# bytes. Measured in F.34: member counts and ownership matched exactly while every
+# mtime differed.
+#
+# CLAY_BUILD_EPOCH is the v0.1.0 release tag commit time (2026-09-20T23:44:48+03:00,
+# epoch 1789937088). It is derived from the project's own release history rather
+# than chosen arbitrarily, and it is stable for the whole v0.1.x line. Override
+# with SOURCE_DATE_EPOCH only if the build system genuinely supplies one; an
+# override is recorded in the build log so a stray value cannot silently change
+# every artifact.
+#
+# GNU tar does NOT consume SOURCE_DATE_EPOCH by itself -- verified in F.35: member
+# mtimes stayed at build time when the variable was exported but --mtime was not
+# passed. The flag is therefore mandatory, not a convenience.
+: "${CLAY_BUILD_EPOCH:=1789937088}"
+: "${SOURCE_DATE_EPOCH:=$CLAY_BUILD_EPOCH}"
+export SOURCE_DATE_EPOCH
+
+tar --sort=name --owner=0 --group=0 --mtime="@$SOURCE_DATE_EPOCH" -cJf "$out" \
     -C "$stage" . -C "$work" .clay
 
 # Self-check: manifest inside the tar matches what we wrote.
@@ -117,4 +139,41 @@ else
 fi
 
 n=$(tar -tf "$out" | wc -l)
-printf 'PACKED %s-%s (%s entries) -> %s\n' "$name" "$ver" "$n" "$out"
+
+# Artifact identity, emitted with the PACKED event.
+#
+# WHAT THIS IS: the digest and size of the exact final archive bytes, hashed AFTER
+# tar completed and closed the file. This is the same A that the signature at
+# line 87 covers, so the log event and the signature refer to one object.
+#
+# WHAT THIS IS NOT: a provenance attestation. It says which bytes were written.
+# It says nothing about whether the inputs, the recipes, or the compiler were
+# trustworthy, and it does not make this build host trustworthy. See
+# docs/consumption-evidence-spec.md.
+#
+# Compatibility: the two new fields are APPENDED after the existing tokens, so a
+# consumer matching `PACKED <name> (<n> entries) -> <path>` still matches. The
+# digest is the FULL 64 hex characters; a prefix would be useless for matching.
+#
+# Fail closed. An absent, unreadable, or unhashable archive must NOT produce a
+# PACKED line, because a PACKED line carrying an empty or fabricated digest is
+# worse than no line at all: it would be read as evidence by exactly the tooling
+# this phase exists to feed.
+[[ -f "$out" ]] || { echo "FAIL mkpkg: archive missing at finalization: $out" >&2; exit 1; }
+[[ -r "$out" ]] || { echo "FAIL mkpkg: archive not readable at finalization: $out" >&2; exit 1; }
+
+archive_sha=$(sha256sum "$out" | cut -d' ' -f1) \
+    || { echo "FAIL mkpkg: cannot hash the finalized archive $out" >&2; exit 1; }
+[[ -n "$archive_sha" ]] \
+    || { echo "FAIL mkpkg: empty digest for the finalized archive $out" >&2; exit 1; }
+case "$archive_sha" in
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
+    *) echo "FAIL mkpkg: malformed digest '$archive_sha' for $out" >&2; exit 1 ;;
+esac
+archive_size=$(wc -c < "$out" | tr -d ' ') \
+    || { echo "FAIL mkpkg: cannot size the finalized archive $out" >&2; exit 1; }
+
+# The archive digest is a property of the archive on disk. It is deliberately NOT
+# placed inside the archive: a file cannot contain its own digest.
+printf 'PACKED %s-%s (%s entries) -> %s sha256=%s size=%s\n' \
+    "$name" "$ver" "$n" "$out" "$archive_sha" "$archive_size"

@@ -235,6 +235,46 @@ clay-pkg history                               # Phase 10: transaction log
   generator), then `bash scripts/init-etc.sh && bash scripts/mkunion.sh`.
 - **Iterate on the boot path**: `bash scripts/chroot-build-kernel.sh
   --initramfs-only` re-packs busybox + `/init` without rebuilding the kernel.
+
+  This is an **iteration** mode, not a standalone build. It is meant to be run
+  after a successful full `chroot-build-kernel.sh`, and it reuses three outputs
+  that only a full build produces:
+
+  | Reused input | Produced by | Consumed as |
+  |---|---|---|
+  | `bzImage` | `chroot-build-kernel.sh:310` (`cp -f arch/x86/boot/bzImage`) | reused kernel, re-validated at `:715` and `:722` |
+  | `kver` | `chroot-build-kernel.sh:459` (`echo "$kver" > /build/kver`) | read at `:704` to locate the module tree |
+  | `modroot/lib/modules/<kver>` | `chroot-build-kernel.sh:446` (`make modules_install INSTALL_MOD_PATH=/build/modroot`) | input to `depmod` at `:706` |
+
+  All three are created inside the `SKIP_KERNEL=0` branch (`:60`–`:460`). In
+  `--initramfs-only` mode that branch is skipped, so **a clean or scratch
+  `build/phase2-native/` with no prior full build is not a valid fixture for this
+  mode** — it fails at `:711` with "no module tree". That failure is the
+  documented contract working, not a defect.
+
+  What the mode does **not** do: it does not compile the kernel, does not run
+  `make modules_install`, and therefore does not build or refresh the module
+  tree. It re-uses the existing one.
+
+  Side effect worth knowing: the mode still runs
+  `depmod -b "$native_dir/modroot" "$_kver"` (`:706`), which **rewrites the
+  module index files** (`modules.dep`, `modules.alias`, `modules.symbols`, …)
+  inside `modroot`. So "busybox + initramfs only" describes what is *rebuilt*,
+  not everything that is *written*. Those index files are required downstream:
+  `chroot-pkg-all.sh:920` copies the module tree into the `kernel-modules`
+  package and `:938` is `FATAL` without `modules.dep`, and `mkunion.sh:1331`
+  fails the same way. `chroot-build-kernel.sh` runs **before** `chroot-pkg-all.sh`
+  in `build-all.sh:44-45`, so the index it produces is consumed by the next step.
+
+  The `bzImage`, `kver` and `modroot` checks are **intentional consistency
+  gates** — they are what stops a `bzImage` being paired with a module tree
+  built for a different kernel release. Do not bypass them.
+
+  What the mode does **not** establish: it does not prove the reused `bzImage`
+  and `modroot` came from the same source revision, nor that any output is
+  byte-for-byte reproducible. There is no provenance mechanism tying them
+  together today; establishing one is separate work.
+
 - **Logs**: kernel+initramfs → `build/phase2-native/` (`make.log`,
   `configure.log`); package run → `build/phase2-native/pkg-all.log`; boot
   console → `build/phase2-native/boot-serial.log`.

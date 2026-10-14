@@ -35,7 +35,15 @@ log=
 
 say()  { printf '%s\n' "$*"; }
 warn() { printf '%s: warning: %s\n' "$prog" "$*" >&2; }
-die()  { printf '%s: %s\n' "$prog" "$*" >&2; [ -n "$log" ] && printf '%s: full log: %s\n' "$prog" "$log" >&2; exit 1; }
+# The refusal itself, on the durable channel as well as stderr. die() is the single place every
+# fatal path funnels through, so recording it here covers all of them at once -- and the reason
+# for a refusal is exactly the record a dying console cannot be trusted to deliver.
+die()  {
+    printf '%s: %s\n' "$prog" "$*" >&2
+    instlog "DIE $*"
+    [ -n "$log" ] && printf '%s: full log: %s\n' "$prog" "$log" >&2
+    exit 1
+}
 
 # --- diagnostics -----------------------------------------------------------------------
 #
@@ -681,17 +689,177 @@ if [ "$dry_run" -eq 0 ]; then
 fi
 [ -d "$packages_dir" ] || die "package directory does not exist: $packages_dir
          Nothing has been written to $target."
-_nmanifest=$(find "$packages_dir" -maxdepth 2 -name manifest -readable 2>/dev/null | wc -l)
-[ "$_nmanifest" -gt 0 ] || die "no readable package manifests under $packages_dir (found $_nmanifest).
+# The manifest is EMBEDDED, not a separate file. Every .clay archive carries .clay/manifest
+# inside it: mkpkg.sh writes it there, the handbook documents it there, and topo_order() below
+# reads it from there. The check that used to stand here searched the FILESYSTEM for a file named
+# "manifest" -- a layout this project has never used -- so it counted zero against every real
+# package source and refused to install from a perfectly good one, while never actually testing
+# whether a manifest was readable at all. A guard that rejects the correct input is not a guard.
+#
+# This is the same test topo_order() performs, expressed as a prerequisite. It requires that
+# EVERY archive yields a readable manifest, not merely that one does.
+#
+# That equality is deliberate and load-bearing. Counting "at least one readable" was the first
+# form of this fix, and it accepted a source holding one good archive alongside a corrupt one:
+# the prerequisite passed, wipefs erased the target, sfdisk wrote a table, mkfs formatted both
+# partitions, and only then did the signature loop (line 1024) and topo_order() (line 1046)
+# reject the bad package -- which is to say after the target was already destroyed. Both of
+# those run AFTER the destructive steps, so the pre-wipe gate has to carry that burden itself.
+# Requiring the counts to match means a single unreadable archive stops the install here,
+# before any byte is written to the target.
+_nclay=0
+_nmanifest=0
+_badarchives=""
+for _p in "$packages_dir"/*.clay; do
+    [ -f "$_p" ] || continue
+    _nclay=$(( _nclay + 1 ))
+    if tar -xOf "$_p" .clay/manifest >/dev/null 2>&1; then
+        _nmanifest=$(( _nmanifest + 1 ))
+    else
+        _badarchives="$_badarchives ${_p##*/}"
+    fi
+done
+[ "$_nclay" -gt 0 ] || die "no .clay packages found in $packages_dir (found 0 archives).
+         An install from a directory that is not a package source would produce a system with
+         no packages and still report success. Nothing has been written to $target."
+[ "$_nmanifest" -eq "$_nclay" ] || die "$((_nclay - _nmanifest)) of $_nclay package(s) have no
+         readable embedded manifest:$_badarchives
+         Every package embeds its manifest at .clay/manifest; an archive that cannot yield one
+         is corrupt or is not a CLAY package. Refusing before any destructive step.
          Nothing has been written to $target."
+
+sig_message_for() {
+    printf 'clay-package-v1 %s' "$(sha256sum "$1" | cut -d' ' -f1)"
+}
+
+verify_package() {
+    # $1 = package path. Sets VERIFY_RESULT to VERIFIED / REJECTED / UNKNOWN and
+    # VERIFY_WHY to a reason naming the specific failure.
+    _pkg=$1
+    _sig="$_pkg.sig"
+    VERIFY_WHY=
+
+    if [ ! -f "$_sig" ]; then
+        VERIFY_RESULT=UNKNOWN
+        VERIFY_WHY="no signature at ${_sig##*/}"
+        return 0
+    fi
+    # The signature file is a detached Ed25519 signature in binary form. A truncated or
+    # garbage file is caught by openssl as a signature failure; that is a REJECTED, not an
+    # UNKNOWN, because the signature is present and does not verify. An EMPTY signature file
+    # is treated as absent rather than as a malformed signature, because that is what an
+    # interrupted write looks like and "no signature" is the honest description.
+    if [ ! -s "$_sig" ]; then
+        VERIFY_RESULT=UNKNOWN
+        VERIFY_WHY="signature file is empty"
+        return 0
+    fi
+
+    _tried=0
+    # The message goes in a FILE, never down a pipe.
+    #
+    # `pkeyutl -rawin` needs to know the length of the message, and it takes that from
+    # stat() on the input path. A pipe has no size, so openssl reports
+    #     Error: unable to determine file size for oneshot operation
+    #     Signature Verification Failure
+    # for EVERY package -- which reads exactly like "every package has been tampered
+    # with", and is why the first run of this gate rejected the genuine fixture too.
+    # A seekable file with byte-identical content succeeds. This cost a real debugging
+    # cycle and would have looked like a catastrophic supply-chain incident.
+    _msgfile="${TMPDIR:-/tmp}/.clay-sigmsg.$$"
+    sig_message_for "$_pkg" > "$_msgfile" || { rm -f "$_msgfile"; VERIFY_RESULT=UNKNOWN
+                                             VERIFY_WHY="could not hash $pkg"; return 0; }
+    for _key in "$trust_dir"/*.pub; do
+        [ -f "$_key" ] || continue
+        _tried=$((_tried+1))
+        # -rawin: the message is signed as-is, with no digest-then-sign step. Ed25519
+        # hashes internally, so pre-hashing here would be signing a different message than
+        # the one documented, and verification would fail on every package.
+        if openssl pkeyutl -verify -pubin -inkey "$_key" -rawin \
+                -in "$_msgfile" -sigfile "$_sig" >/dev/null 2>&1; then
+            rm -f "$_msgfile"
+            VERIFY_RESULT=VERIFIED
+            VERIFY_WHY="$(basename "$_key")"
+            return 0
+        fi
+    done
+    rm -f "$_msgfile"
+
+    if [ "$_tried" -eq 0 ]; then
+        VERIFY_RESULT=UNKNOWN
+        VERIFY_WHY="the trusted keyring is empty"
+        return 0
+    fi
+    # A signature was present and no trusted key accepted it. Whether that is a tampered
+    # package or a package signed by a key we do not trust cannot be told apart from the
+    # bytes alone, and the honest report names both possibilities rather than picking the
+    # comfortable one.
+    VERIFY_RESULT=REJECTED
+    VERIFY_WHY="signature does not verify against any of $_tried trusted key(s):
+       either the package was altered after signing, or it was signed by a key CLAY does not trust"
+}
+
+# --- package signature preflight, BEFORE ANY DESTRUCTIVE OPERATION ------------------
+#
+# This block used to run after wipefs, sfdisk, mkfs and mount had already succeeded. The
+# ordering argument was that it only reads the package directory, so it "could go anywhere".
+# That is exactly the mistake: a check whose position does not matter is a check that does not
+# guard anything. The first destructive operation is now strictly dominated by a completed
+# preflight in which every package that could reach extraction has been authenticated.
+#
+# The per-package re-verification later in the extraction loop (PACKAGE_VERIFIED) is kept and
+# is what closes the window between this sweep and the tar read. It is not a substitute for
+# this sweep, and this sweep is not a substitute for it.
+#
+# A failure here exits before the target is touched. Nothing below this point can proceed with
+# an unauthenticated package.
+say "==> verifying package signatures"
+if [ "$verify" -eq 0 ]; then
+    sig_state=SKIPPED
+    warn "SIGNATURE VERIFICATION IS OFF ($verify_override)."
+    warn "SIGNATURE VERIFICATION IS OFF: every package below is UNVERIFIED and this install"
+    warn "  must not be reported as a verified installation."
+    say "  verification SKIPPED"
+else
+    sig_state=ENABLED
+    _nkey=$(find "$trust_dir" -name '*.pub' | wc -l)
+    say "  trust anchor: $trust_dir ($_nkey key(s)) -- from the running system, not the medium"
+    for p in "$packages_dir"/*.clay; do
+        [ -f "$p" ] || continue
+        verify_package "$p"
+        case "$VERIFY_RESULT" in
+            VERIFIED) _n_verified=$((_n_verified+1)) ;;
+            REJECTED) _n_rejected=$((_n_rejected+1)); die "REJECTED ${p##*/}: $VERIFY_WHY" ;;
+            UNKNOWN)  _n_unknown=$((_n_unknown+1))
+                      die "UNVERIFIED ${p##*/}: $VERIFY_WHY
+       Refusing to install. A package CLAY cannot authenticate is not a package CLAY will
+       install. If this is a deliberate test of the failure path, re-run with
+       --insecure-skip-signature; the install log will record that verification was skipped." ;;
+        esac
+    done
+    say "  $_n_verified package(s) VERIFIED against the trusted keyring"
+fi
+
+# --- SIGSTATE: recorded only now that it is TRUE ---------------------------------------
+# The record used to be written before the counters were initialised and before verification
+# ran, so a durable log that was later inspected read "verified=0 rejected=0" for an install
+# that had not verified anything yet. Zero successful verifications is not a result, and it
+# must never be able to read as one. The counters below are emitted after the sweep finishes,
+# and they count packages that PASSED, never packages that were discovered or attempted.
+if [ "$verify" -eq 0 ]; then
+    instlog "SIGSTATE SKIPPED reason=$verify_override"
+else
+    instlog "SIGSTATE ENABLED verified=$_n_verified rejected=$_n_rejected unknown=$_n_unknown keys=$_nkey"
+fi
+[ "$verify" -eq 0 ] && instlog "SIGOVERRIDE $verify_override"
 
 instlog "INSTALL_START target=$target packages_dir=$packages_dir root=$mount_root"
 # The verification state goes into the durable log, not just the console. An install log
 # that cannot answer "was this package verified?" reproduces the original defect in a new
 # place: the console said INSTALL COMPLETE and the only evidence of authenticity was the
 # absence of a complaint.
-instlog "SIGSTATE $sig_state verified=${_n_verified:-0} rejected=${_n_rejected:-0} unknown=${_n_unknown:-0} trust=$trust_dir"
-[ "$verify" -eq 0 ] && instlog "SIGOVERRIDE $verify_override"
+# SIGSTATE is recorded once, truthfully, immediately after the preflight sweep above.
+
 say "==> partitioning $target"
 # A GPT protective MBR plus two partitions. The start/size are explicit rather than
 # percentages: percentages are computed by libfdisk against a table that does not exist
@@ -906,103 +1074,7 @@ _n_verified=0; _n_rejected=0; _n_unknown=0
 # The signed message. Exactly this byte string, nothing else: no filename, no size, no
 # trailing newline. Anything more is another thing that has to match, and each is a
 # chance for a legitimate package to be rejected for a reason unrelated to authenticity.
-sig_message_for() {
-    printf 'clay-package-v1 %s' "$(sha256sum "$1" | cut -d' ' -f1)"
-}
 
-verify_package() {
-    # $1 = package path. Sets VERIFY_RESULT to VERIFIED / REJECTED / UNKNOWN and
-    # VERIFY_WHY to a reason naming the specific failure.
-    _pkg=$1
-    _sig="$_pkg.sig"
-    VERIFY_WHY=
-
-    if [ ! -f "$_sig" ]; then
-        VERIFY_RESULT=UNKNOWN
-        VERIFY_WHY="no signature at ${_sig##*/}"
-        return 0
-    fi
-    # The signature file is a detached Ed25519 signature in binary form. A truncated or
-    # garbage file is caught by openssl as a signature failure; that is a REJECTED, not an
-    # UNKNOWN, because the signature is present and does not verify. An EMPTY signature file
-    # is treated as absent rather than as a malformed signature, because that is what an
-    # interrupted write looks like and "no signature" is the honest description.
-    if [ ! -s "$_sig" ]; then
-        VERIFY_RESULT=UNKNOWN
-        VERIFY_WHY="signature file is empty"
-        return 0
-    fi
-
-    _tried=0
-    # The message goes in a FILE, never down a pipe.
-    #
-    # `pkeyutl -rawin` needs to know the length of the message, and it takes that from
-    # stat() on the input path. A pipe has no size, so openssl reports
-    #     Error: unable to determine file size for oneshot operation
-    #     Signature Verification Failure
-    # for EVERY package -- which reads exactly like "every package has been tampered
-    # with", and is why the first run of this gate rejected the genuine fixture too.
-    # A seekable file with byte-identical content succeeds. This cost a real debugging
-    # cycle and would have looked like a catastrophic supply-chain incident.
-    _msgfile="${TMPDIR:-/tmp}/.clay-sigmsg.$$"
-    sig_message_for "$_pkg" > "$_msgfile" || { rm -f "$_msgfile"; VERIFY_RESULT=UNKNOWN
-                                             VERIFY_WHY="could not hash $pkg"; return 0; }
-    for _key in "$trust_dir"/*.pub; do
-        [ -f "$_key" ] || continue
-        _tried=$((_tried+1))
-        # -rawin: the message is signed as-is, with no digest-then-sign step. Ed25519
-        # hashes internally, so pre-hashing here would be signing a different message than
-        # the one documented, and verification would fail on every package.
-        if openssl pkeyutl -verify -pubin -inkey "$_key" -rawin \
-                -in "$_msgfile" -sigfile "$_sig" >/dev/null 2>&1; then
-            rm -f "$_msgfile"
-            VERIFY_RESULT=VERIFIED
-            VERIFY_WHY="$(basename "$_key")"
-            return 0
-        fi
-    done
-    rm -f "$_msgfile"
-
-    if [ "$_tried" -eq 0 ]; then
-        VERIFY_RESULT=UNKNOWN
-        VERIFY_WHY="the trusted keyring is empty"
-        return 0
-    fi
-    # A signature was present and no trusted key accepted it. Whether that is a tampered
-    # package or a package signed by a key we do not trust cannot be told apart from the
-    # bytes alone, and the honest report names both possibilities rather than picking the
-    # comfortable one.
-    VERIFY_RESULT=REJECTED
-    VERIFY_WHY="signature does not verify against any of $_tried trusted key(s):
-       either the package was altered after signing, or it was signed by a key CLAY does not trust"
-}
-
-say "==> verifying package signatures"
-if [ "$verify" -eq 0 ]; then
-    sig_state=SKIPPED
-    warn "SIGNATURE VERIFICATION IS OFF ($verify_override)."
-    warn "SIGNATURE VERIFICATION IS OFF: every package below is UNVERIFIED and this install"
-    warn "  must not be reported as a verified installation."
-    say "  verification SKIPPED"
-else
-    sig_state=ENABLED
-    _nkey=$(find "$trust_dir" -name '*.pub' | wc -l)
-    say "  trust anchor: $trust_dir ($_nkey key(s)) -- from the running system, not the medium"
-    for p in "$packages_dir"/*.clay; do
-        [ -f "$p" ] || continue
-        verify_package "$p"
-        case "$VERIFY_RESULT" in
-            VERIFIED) _n_verified=$((_n_verified+1)) ;;
-            REJECTED) _n_rejected=$((_n_rejected+1)); die "REJECTED ${p##*/}: $VERIFY_WHY" ;;
-            UNKNOWN)  _n_unknown=$((_n_unknown+1))
-                      die "UNVERIFIED ${p##*/}: $VERIFY_WHY
-       Refusing to install. A package CLAY cannot authenticate is not a package CLAY will
-       install. If this is a deliberate test of the failure path, re-run with
-       --insecure-skip-signature; the install log will record that verification was skipped." ;;
-        esac
-    done
-    say "  $_n_verified package(s) VERIFIED against the trusted keyring"
-fi
 
 if [ "$dry_run" -eq 1 ]; then
     _pkgs=$(ls -1 "$packages_dir"/*.clay 2>/dev/null | wc -l)
