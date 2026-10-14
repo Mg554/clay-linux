@@ -144,15 +144,18 @@ for _p, _what in ((log_path, "serial log"), (shot_path, "screenshot")):
     if not os.path.isdir(_d):
         die("parent directory for %s does not exist: %s" % (_what, _d))
 
-sock_path = "/tmp/opencode/serial.sock"
-qmp_path = "/tmp/opencode/serial.qmp"
+# Scratch sockets and the copied OVMF vars live under TMPDIR when it is set,
+# so the bench never assumes one agent's private scratch directory.
+_tmp = os.environ.get("TMPDIR", "/tmp")
+sock_path = f"{_tmp}/serial.sock"
+qmp_path = f"{_tmp}/serial.qmp"
 for p in (sock_path, qmp_path):
     try:
         os.unlink(p)
     except OSError:
         pass
 
-vfd, vcopy = f"/tmp/opencode/vars-{os.getpid()}.fd", f"/tmp/opencode/vars-{os.getpid()}-run.fd"
+vfd, vcopy = f"{_tmp}/vars-{os.getpid()}.fd", f"{_tmp}/vars-{os.getpid()}-run.fd"
 subprocess.run(["cp", VARS, vfd], check=True)
 
 # Resolve the release image to a disposable copy, proving RELEASE_ARTIFACT != BOOT_TARGET

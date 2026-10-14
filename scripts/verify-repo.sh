@@ -19,7 +19,7 @@ export LC_ALL=C
 
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 server_dir="$project_root/src/clay-repo-server"
-bin=/tmp/opencode/verify-repo-server
+bin=${TMPDIR:-/tmp}/verify-repo-server
 work=$(mktemp -d)
 trap 'kill ${srv_pid:-} 2>/dev/null || true; rm -rf "$work" "$bin"' EXIT
 

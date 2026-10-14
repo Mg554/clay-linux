@@ -17,11 +17,11 @@ export LC_ALL=C
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 native="$project_root/build/phase2-native"
 pkg_dir="$project_root/packages"
-qp=/tmp/opencode/qpipe9
+qp=${TMPDIR:-/tmp}/qpipe9
 rm -f "$qp.in" "$qp.out"
 mkfifo "$qp.in" "$qp.out"
-guestlog=/tmp/opencode/guest9.log
-hostlog=/tmp/opencode/verify9-host.log
+guestlog=${TMPDIR:-/tmp}/guest9.log
+hostlog=${TMPDIR:-/tmp}/verify9-host.log
 : > "$guestlog"
 : > "$hostlog"
 exec 2>>"$hostlog"

@@ -1,6 +1,6 @@
 # F.33 Consumption Evidence Specification
 
-Governed by `docs/testing-principles.md` §0: evidence is part of the product.
+Governed by `docs/testing-principles.md` §0.
 This document specifies what the F.33 instrumentation records and, equally
 important, what it does not.
 

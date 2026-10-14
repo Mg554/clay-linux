@@ -22,3 +22,5 @@
 /packages/
 /rehearsal-v0.1.0/
 keys/
+# Python bytecode cache. Regenerated on every import; never build input.
+scripts/__pycache__/

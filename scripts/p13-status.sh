@@ -12,8 +12,8 @@ LOG=build/p13-status.log
 ROT=build/p13-status.$(date +%Y%m%d-%H%M).log
 [ -f "$LOG" ] && mv "$LOG" "$ROT" 2>/dev/null
 # Point this at the log of the run you want to watch:
-#   BUILD_LOG=/tmp/opencode/p13-final.out bash scripts/p13-status.sh
-BUILD_LOG=${BUILD_LOG:-/tmp/opencode/p13-final.out}
+#   BUILD_LOG=${TMPDIR:-/tmp}/p13-final.out bash scripts/p13-status.sh
+BUILD_LOG=${BUILD_LOG:-${TMPDIR:-/tmp}/p13-final.out}
 
 snapshot() {
     local n done_pkgs live

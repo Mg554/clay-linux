@@ -25,11 +25,11 @@ set -u
 export LC_ALL=C
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 native="$project_root/build/phase2-native"
-qp=/tmp/opencode/qpipe8
+qp=${TMPDIR:-/tmp}/qpipe8
 rm -f "$qp.in" "$qp.out"
 mkfifo "$qp.in" "$qp.out"
-guestlog=/tmp/opencode/guest8.log
-hostlog=/tmp/opencode/verify8-host.log
+guestlog=${TMPDIR:-/tmp}/guest8.log
+hostlog=${TMPDIR:-/tmp}/verify8-host.log
 : > "$guestlog"
 : > "$hostlog"
 exec 2>>"$hostlog"
