@@ -929,8 +929,9 @@ fi
 
 if want readline; then
 echo "== pkg: readline 8.3 =="
-# readline exists for iwctl and nothing else. Two build details are load-bearing and both
-# fail silently in a way that only shows up at LINK time of a consumer.
+# readline exists for iwctl, for python's readline module and for anything else that links
+# it. Three build details are load-bearing, and the first two used to fail silently in a way
+# that only showed up at LINK time of a consumer.
 #
 # ONE. --libdir=/usr/lib64, because that is where this project keeps 64-bit libraries: libc.so.6
 # and the other 536 entries are there, and /usr/lib holds a different 110. readline installed to
@@ -939,37 +940,46 @@ echo "== pkg: readline 8.3 =="
 # TWO. bash_cv_termcap_lib=libncursesw. readline probes for the termcap functions and on this
 # system it settles on "libc", which is simply wrong -- the chroot libc exports no termcap
 # symbols at all (checked: zero). The result is a libreadline.so carrying undefined tgetent,
-# tputs, tgoto, UP and BC, which does not fail HERE: readline builds, installs, and reports
-# success. It fails later, in whatever links against it:
+# tputs, tgoto, UP and BC. The autoconf cache variable is the supported override.
 #
-#     ld: /usr/lib64/libreadline.so.8.3: undefined reference to `tputs'
+# THREE. --with-shared-termcap-library=-lncursesw, NEW, and the one that actually mattered.
+# bash_cv_termcap_lib sets TERMCAP_LIB, and readline links its SHARED library through a
+# different variable: support/shobj-conf emits SHLIB_LIBS='' unconditionally, and configure
+# only appends SHARED_TERMCAP when --with-shared-termcap-library is given. The value must
+# carry the leading `-l`: configure's case statement matches `[Yy][Ee][Ss]` or `-l*`, so
+# `=libncursesw` silently sets nothing. Measured, before the fix:
 #
-# The autoconf cache variable is the supported override, and passing it on the configure line
-# makes the probe report "using libncursesw" and TERMCAP_LIB=-lncursesw.
-if [ ! -f /build/rlbuild/readline-8.3/Makefile ]; then
-    echo "FATAL: /build/rlbuild is missing; run the standalone readline build first" >&2
-    exit 1
-fi
+#     NEEDED libreadline.so.8.3: libc.so.6            (no terminfo at all)
+#     shlib/Makefile:              SHLIB_LIBS =
+# and every consumer that links it with --no-undefined died. Measured, after:
+#
+#     NEEDED libreadline.so.8.3: libncursesw.so.6, libc.so.6
+#     a -Wl,--no-undefined link against it: LINK-OK, and readline() runs.
+#
+# This block previously did not build readline at all: it required a pre-existing
+# /build/rlbuild tree ("run the standalone readline build first") that no script in this
+# repository creates, so the package could not be rebuilt from a clean checkout. It builds
+# from the pinned tarball now, which is also the only way the third flag can be applied.
+cd /build
+unpack readline-8.3.tar.gz
+rm -rf rlbuild
+mkdir -p rlbuild
+( cd rlbuild && bash_cv_termcap_lib=libncursesw ../readline-8.3/configure \
+      --prefix=/usr --libdir=/usr/lib64 --with-shared-termcap-library=-lncursesw \
+      > configure.log 2>&1 ) || { echo "FATAL: readline configure failed" >&2; exit 1; }
+( cd rlbuild && make -j "$jobs" > make.log 2>&1 ) \
+    || { echo "FATAL: readline make failed" >&2; tail -10 rlbuild/make.log >&2; exit 1; }
 rstage=$STAGE/readline
 rm -rf "$rstage"
-mkdir -p "$rstage"
-( cd /build/rlbuild/readline-8.3 && make install DESTDIR="$rstage" > /tmp/rl-install.log 2>&1 ) \
-    || { echo "FATAL: readline make install failed" >&2; tail -10 /tmp/rl-install.log >&2; exit 1; }
-# readline does NOT end up self-contained here, and that is worth stating rather than hiding.
-# bash_cv_termcap_lib=libncursesw makes the probe report libncursesw and sets TERMCAP_LIB, but
-# readline links its SHARED library through a fixed variable that does not consult TERMCAP_LIB,
-# so libreadline.so.8.3 ships with tputs, tgetent, tgoto, UP and BC undefined and no terminfo
-# dependency in ldd. It installs perfectly and is perfectly broken for anyone who links it.
-#
-# It was tempting to fail the build on that, and the first version of this block did -- which
-# would have been a gate that cannot pass. The fix belongs at the consumer instead: the iwd
-# block links iwctl with LIBS=-lncursesw, which resolves those symbols in the executable, and
-# then ASSERTS that iwctl actually executes. That end-to-end check is the real proof; a symbol
-# count here would only be a proxy for it.
-if nm -D "$rstage/usr/lib64/libreadline.so.8.3" 2>/dev/null | grep -q " U tputs$"; then
-    echo "   NOTE  libreadline.so has undefined terminfo symbols (expected; see comment)."
-    echo "         The iwd package links iwctl with -lncursesw and asserts iwctl runs."
-fi
+( cd rlbuild && make install DESTDIR="$rstage" > install.log 2>&1 ) \
+    || { echo "FATAL: readline make install failed" >&2; tail -10 rlbuild/install.log >&2; exit 1; }
+# Assert the property that the flags exist to produce: the shared library must carry a
+# terminfo dependency. A symbol count would only be a proxy -- the symbols stay UND in the
+# .so by design and are resolved from libncursesw at load time -- so this checks the NEEDED
+# entry, which is what the linker and the loader actually consult.
+readelf -d "$rstage/usr/lib64/libreadline.so.8.3" | grep -q 'NEEDED.*libncursesw' || {
+    echo "FATAL: libreadline.so.8.3 has no NEEDED libncursesw -- it will break every consumer" >&2
+    exit 1; }
 [ -f "$rstage/usr/lib64/libreadline.so" ] || { echo "FATAL: no libreadline.so" >&2; exit 1; }
 cp -a "$rstage/." /
 ldconfig 2>/dev/null || true
