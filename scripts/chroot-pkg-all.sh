@@ -1995,10 +1995,22 @@ meson_ fcft 3.3.3 fcft-3.3.3.tar.xz glibc fcft-3.3.3 \
 # BOOLEANS; docs/terminfo/grapheme-clustering are FEATURES. foot has no "wayland-doc".
 # deps: tllist + fcft are foot's own hard requirements; libutf8proc is avoided by
 # disabling grapheme-clustering (see the note above on that package).
+# -Dterminfo=disabled, not enabled: foot installs terminfo entries for its own terminal
+# types, and ncurses already ships them. Measured: ncurses-6.5 contains
+# usr/share/terminfo/f/{foot,foot+base,foot-direct} and foot-1.28.0 contains
+# usr/share/terminfo/f/{foot,foot-direct} -- the same upstream descriptions, compiled by a
+# different tic, so the bytes differ and mkunion's ownership gate correctly refuses the pair:
+#
+#     FAIL mkunion: path(s) claimed by more than one package:
+#          ./usr/share/terminfo/f/foot-direct  <-  foot-1.28.0-x86_64, ncurses-6.5-x86_64
+#
+# ncurses is the terminfo owner in this tree -- it ships 2912 entries, foot ships two of them
+# -- so foot is where the duplication is stopped. foot still runs: the terminfo database it
+# needs is the one ncurses provides.
 meson_ foot 1.28.0 foot-1.28.0.tar.gz \
     "wayland,libxkbcommon,freetype,fontconfig,tllist,fcft" foot \
     -Dtests=false -Ddocs=disabled -Dthemes=false -Dime=false \
-    -Dterminfo=enabled -Dgrapheme-clustering=disabled -Dutmp-backend=none
+    -Dterminfo=disabled -Dgrapheme-clustering=disabled -Dutmp-backend=none
 
 # mako (notification daemon) — DEFERRED, not built.
 #
