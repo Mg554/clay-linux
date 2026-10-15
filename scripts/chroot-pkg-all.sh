@@ -3176,6 +3176,23 @@ make install DESTDIR="$dstage" > install.log 2>&1
 # that is a tmpfs mounted by clay-init, so nothing needs to be created at build time --
 # asserted here only so a missing dhcpcd binary is not what the boot finds instead.
 [ -x "$dstage/usr/sbin/dhcpcd" ] || { echo "FATAL: dhcpcd install produced no /usr/sbin/dhcpcd" >&2; exit 1; }
+# Make the EXISTING REGULAR FILE destinations writable before the live install.
+#
+# The hooks are installed mode 0555 and 0444. On the Sep 29 build nothing overwrote them, so
+# they were never a problem; this is the first in-place rebuild of this package, and it dies:
+#
+#     cp: cannot create regular file '/./usr/libexec/dhcpcd-run-hooks': Permission denied
+#     cp: cannot create regular file '/./usr/libexec/dhcpcd-hooks/01-test': Permission denied
+#
+# uid 0 inside the bwrap user namespace has no CAP_DAC_OVERRIDE, so it cannot write a file it
+# does not own the mode of. Only REGULAR FILES are touched, by `chmod u+w` rather than by
+# unlinking: rm/cp --remove-destination would follow this tree's merged-usr symlinks
+# (/bin -> usr/bin, /lib, /lib64, /sbin) and can replace one of those symlinks with a real
+# directory when a stage carries ./bin/ or ./lib/ -- which broke the CLAY boot before and was
+# reverted in aa9b8aa. Symlinks and directories are not modified at all.
+( cd "$dstage" && find . -type f -print ) | while read -r _f; do
+    [ -f "/$_f" ] && [ ! -L "/$_f" ] && chmod u+w "/$_f" 2>/dev/null || true
+done
 cp -a "$dstage/." /
 ldconfig 2>/dev/null || true
 printf "dhcpcd|10.5.2|glibc\n" >> "$BUILT"
