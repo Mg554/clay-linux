@@ -375,7 +375,9 @@ _clay_ms() {
     _clay_ms_last=$1
     [ "$_clay_diag_ok" -eq 1 ] || return 0
     printf 'clay-install: MS %03d %s\n' "$_clay_ms_seq" "$1" >&2
-    instlog "MS %03d %s" "$_clay_ms_seq" "$1"
+    # instlog() takes one pre-formatted string; passing a format and arguments wrote a
+    # literal "MS %03d %s" into the durable log.
+    instlog "$(printf 'MS %03d %s' "$_clay_ms_seq" "$1")"
 }
 instlog_t0=""
 instlog_now() { date +%s 2>/dev/null || echo 0; }
@@ -768,7 +770,7 @@ verify_package() {
     # cycle and would have looked like a catastrophic supply-chain incident.
     _msgfile="${TMPDIR:-/tmp}/.clay-sigmsg.$$"
     sig_message_for "$_pkg" > "$_msgfile" || { rm -f "$_msgfile"; VERIFY_RESULT=UNKNOWN
-                                             VERIFY_WHY="could not hash $pkg"; return 0; }
+                                             VERIFY_WHY="could not hash $_pkg"; return 0; }
     for _key in "$trust_dir"/*.pub; do
         [ -f "$_key" ] || continue
         _tried=$((_tried+1))
@@ -813,6 +815,7 @@ verify_package() {
 #
 # A failure here exits before the target is touched. Nothing below this point can proceed with
 # an unauthenticated package.
+_n_verified=0; _n_rejected=0; _n_unknown=0
 say "==> verifying package signatures"
 if [ "$verify" -eq 0 ]; then
     sig_state=SKIPPED
@@ -1068,8 +1071,8 @@ topo_order() {
 # tampered package installed end to end, which took a full QEMU cycle per case and is not
 # a shape that can carry seven negative controls.
 # ---------------------------------------------------------------------------------------
-sig_state=SKIPPED
-_n_verified=0; _n_rejected=0; _n_unknown=0
+# sig_state is NOT reset here. The preflight sweep above has already set it to ENABLED or
+# SKIPPED; a reset at this point overwrote a true ENABLED with SKIPPED.
 
 # The signed message. Exactly this byte string, nothing else: no filename, no size, no
 # trailing newline. Anything more is another thing that has to match, and each is a
@@ -1131,7 +1134,7 @@ else
         if [ "$verify" -eq 1 ]; then
             verify_package "$pkg"
             [ "$VERIFY_RESULT" = VERIFIED ] \
-                || die "${bn} failed verification at extraction time: $VERIFY_WHY
+                || die "${_bn} failed verification at extraction time: $VERIFY_WHY
        (verified in the pre-flight sweep, then failed here -- the package set changed
         underneath the installer)"
         fi

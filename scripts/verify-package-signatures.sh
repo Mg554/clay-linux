@@ -261,6 +261,79 @@ if [ "$actual" = "$expected" ]; then ok "the signed message is byte-exact" "no t
 else bad "the signed message is byte-exact" "got [$actual]"; fi
 
 echo
+echo "== the preflight SWEEP, not only verify_package() =="
+# Everything above drives verify_package() alone. The B1 regression in 104b30a was in the
+# sweep AROUND it: the loop incremented _n_verified before anything had assigned it, and
+# under `set -u` the installer exited 1 on the first VERIFIED package, before partitioning,
+# with no message. Every case above still passed. So the sweep block is extracted from the
+# installer verbatim and run under the installer's own shell options.
+sed -n '/^_n_verified=0; _n_rejected=0; _n_unknown=0$/,/^\[ "\$verify" -eq 0 \] && instlog "SIGOVERRIDE/p' \
+    "$installer" > "$work/sweep-block.sh"
+for token in '_n_verified=0' 'verify_package "$p"' 'die "REJECTED' 'die "UNVERIFIED' 'SIGSTATE ENABLED'; do
+    if ! grep -qF -- "$token" "$work/sweep-block.sh"; then
+        bad "extracted sweep contains $token" "absent -- refusing to test a stub"
+        echo "FAIL: the sweep extraction is incomplete" >&2
+        exit 1
+    fi
+done
+ok "sweep block extracted from the installer" "$(wc -l < "$work/sweep-block.sh") lines"
+
+sweep_of() {   # <packages_dir> [block-file] -> prints output; returns the sweep's exit status
+    {
+        echo 'set -eu; set -o pipefail'
+        echo 'prog=clay-install'
+        echo 'say()  { printf "%s\n" "$*"; }'
+        echo 'warn() { printf "%s: warning: %s\n" "$prog" "$*" >&2; }'
+        echo 'die()  { printf "%s: %s\n" "$prog" "$*" >&2; exit 1; }'
+        echo 'instlog() { :; }'
+        printf 'verify=1; verify_override=; trust_dir=%q; packages_dir=%q\n' "$trust" "$1"
+        cat "$work/fns.sh" "${2:-$work/sweep-block.sh}"
+        echo 'echo SWEEP-PASSED'
+    } > "$work/sweep-run.sh"
+    bash "$work/sweep-run.sh" 2>&1
+}
+
+mkdir -p "$work/sw-good" "$work/sw-bad" "$work/sw-unsigned"
+for n in 1 2 3; do
+    cp "$work/good.clay" "$work/sw-good/p$n.clay"; cp "$work/good.clay.sig" "$work/sw-good/p$n.clay.sig"
+done
+cp "$work/sw-good/"* "$work/sw-bad/"
+cp "$work/tampered-payload.clay" "$work/tampered-payload.clay.sig" "$work/sw-bad/"
+cp "$work/sw-good/"* "$work/sw-unsigned/"
+cp "$work/good.clay" "$work/sw-unsigned/nosig.clay"
+
+out=$(sweep_of "$work/sw-good"); rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '3 package(s) VERIFIED' \
+        && printf '%s' "$out" | grep -q SWEEP-PASSED; then
+    ok "sweep over 3 signed packages completes" "3 VERIFIED, rc=0"
+else
+    bad "sweep over 3 signed packages completes" "rc=$rc: $(printf '%s' "$out" | tail -2)"
+fi
+out=$(sweep_of "$work/sw-bad"); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'REJECTED tampered-payload.clay' \
+        && ! printf '%s' "$out" | grep -q SWEEP-PASSED; then
+    ok "sweep stops on a tampered package" "rc=$rc, named"
+else
+    bad "sweep stops on a tampered package" "rc=$rc: $(printf '%s' "$out" | tail -2)"
+fi
+out=$(sweep_of "$work/sw-unsigned"); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'UNVERIFIED nosig.clay' \
+        && ! printf '%s' "$out" | grep -q SWEEP-PASSED; then
+    ok "sweep stops on an unsigned package" "rc=$rc, named"
+else
+    bad "sweep stops on an unsigned package" "rc=$rc: $(printf '%s' "$out" | tail -2)"
+fi
+# Negative control on the TEST: the same block without the counter initialisation is the
+# 104b30a defect. If this arm does not fail, the cases above cannot detect it either.
+grep -v '^_n_verified=0; _n_rejected=0; _n_unknown=0$' "$work/sweep-block.sh" > "$work/sweep-noinit.sh"
+out=$(sweep_of "$work/sw-good" "$work/sweep-noinit.sh"); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'unbound variable'; then
+    ok "control: sweep without counter init fails (the B1 defect)" "rc=$rc, so the arm above can fail"
+else
+    bad "control: sweep without counter init fails" "rc=$rc -- this test could not catch the B1 regression"
+fi
+
+echo
 echo "== pkg-closure.sh agrees with the installer =="
 # Two verifiers on the same bytes that disagree is a defect in one of them, and it would
 # present as "the build passed and the install rejected all 144 packages".
