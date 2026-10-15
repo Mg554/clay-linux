@@ -489,7 +489,13 @@ echo "== pkg: python 3.12.12 =="
 cd /build
 unpack Python-3.12.12.tar.xz
 cd Python-3.12.12 && mkdir -p build && cd build
-../configure --prefix=/usr --without-ensurepip > configure.log 2>&1
+# --without-readline is deliberate. This package declares deps glibc,zlib,bzip2,xz -- no
+# readline -- and configure otherwise probes the LIVE rootfs, where readline 8.3 sits with
+# libreadline.so.8.3 carrying undefined terminfo symbols and no ncursesw NEEDED (see the
+# readline block below). The probe succeeds, the extension is built, and it then fails to
+# import ("undefined symbol: UP"), so `make install` dies on a missing .so. The build must
+# not depend on whatever the live tree happens to contain; python here is built without it.
+../configure --prefix=/usr --without-ensurepip --without-readline > configure.log 2>&1
 echo "*disabled*" > Modules/Setup.local
 echo "_curses _curses_panel" >> Modules/Setup.local
 make -j "$jobs" > make.log 2>&1
