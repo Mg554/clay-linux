@@ -646,6 +646,21 @@ static pid_t spawn_installer(void) {
     int mounted_log = 0;
     int install_storage_blocked = 0;
 
+    /* Where the credential may be found on the package media, if at all.
+     *
+     * <media>/admin-password, i.e. a sibling of the <media>/packages directory the archives
+     * come from. It is read from the medium the operator assembled, it is never echoed, and it
+     * never passes through /proc/cmdline (world-readable, captured by hypervisors, bootloaders
+     * and crash logs) -- which is the property that makes this safe and the reason it exists
+     * instead of a kernel-argument or a --admin-password on the command line, where `ps` would
+     * show it. The content is never printed, here or by clay-install.
+     *
+     * Decided only after the mount above has succeeded, so the path is a real mounted file and
+     * not a guess. Nothing about the boot changes when the file is absent: the interactive
+     * prompt is what a human at the console gets, and it stays. */
+    char pwfile[192];
+    pwfile[0] = '\0';
+
     /* Package media. Explicit, or absent -- never inferred, and never /packages by
      * assumption. Mounted READ-ONLY: installing reads the media and writes nothing to it, and
      * a read-only mount makes that structural rather than a promise.
@@ -745,15 +760,44 @@ static pid_t spawn_installer(void) {
                 snprintf(pkgdir, sizeof(pkgdir), "%s", install_packages_dir);
                 printf("init: package media %s -> %s (read-only)\n",
                        install_packages, pkgdir);
+                /* The credential, if the media carries one. Checked HERE, after the mount has
+                 * succeeded and alongside the packages themselves, so "the medium provides the
+                 * credential" is decided by the same act that decided the medium was readable.
+                 *
+                 * R_OK plus S_ISREG: access() alone would accept a DIRECTORY named
+                 * admin-password, and head -n1 on a directory then fails inside clay-install
+                 * with an error that names neither the media nor the mount. Absent means
+                 * "prompt on the console", which is the pre-existing behaviour and stays it. */
+                snprintf(pwfile, sizeof(pwfile), "/mnt/clay-packages/admin-password");
+                struct stat pst;
+                if (access(pwfile, R_OK) != 0 || stat(pwfile, &pst) != 0 ||
+                    !S_ISREG(pst.st_mode)) {
+                    pwfile[0] = '\0';
+                } else {
+                    printf("init: package media carries %s; clay-install will read the "
+                           "administrator credential from it (contents not printed)\n", pwfile);
+                }
             }
         }
     }
 
-    char *const av[] = { "/usr/sbin/clay-install",
-                         "--target", install_target,
-                         "--esp-size", "512",
-                         "--packages", pkgdir,
-                         "--yes", NULL };
+    /* Assembled rather than declared, because --admin-password-file is CONDITIONAL. The order
+     * is otherwise byte-for-byte the order clay-install's own documentation gives, and the
+     * conditional pair is inserted as a pair: clay-install's parser consumes two arguments per
+     * option (line 237, `shift 2`), so an option name without its value would consume the next
+     * option as that value. A fixed-size literal array cannot express "maybe". */
+    char *av[16];
+    int _an = 0;
+    av[_an++] = "/usr/sbin/clay-install";
+    av[_an++] = "--target";      av[_an++] = install_target;
+    av[_an++] = "--esp-size";    av[_an++] = "512";
+    av[_an++] = "--packages";    av[_an++] = pkgdir;
+    if (pwfile[0]) {
+        av[_an++] = "--admin-password-file";
+        av[_an++] = pwfile;
+    }
+    av[_an++] = "--yes";
+    av[_an] = NULL;
     if (install_storage_blocked) {
         /* Leave the console to the normal login path so the operator sees the refusal and
          * a shell. No installer process is started, so nothing can reach a destructive step. */

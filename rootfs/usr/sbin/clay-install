@@ -225,6 +225,13 @@ sig_state=UNKNOWN
 # default is what this whole change exists to remove.
 admin_password=
 admin_password_src=
+# Initialised here for the same reason sig_state is, above: the option is optional, so on every
+# run that does not pass --admin-password-file this variable is never assigned. The one read
+# that happens unconditionally (the `:-` guard below) survives `set -u` on its own, but leaving
+# an optional parser variable undefined is the exact shape of the B-1 defect -- the variable is
+# bound only on the path that uses it, and every other path is one edit away from a read of it.
+# Assigning it removes the class, at the cost of one word.
+admin_password_file=
 no_credential=0
 admin_user=root
 
