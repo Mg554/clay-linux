@@ -301,7 +301,61 @@ static char session_tty[32] = "/dev/tty1";
  *
  * See docs/installer-auth-architecture.md for the review that produced this shape.
  */
-static int install_mode = 0;
+/* --- installer-mode state, and the rules that govern it ------------------------------
+ *
+ * Three defects lived in the two lines that used to do this. install_storage_blocked was
+ * initialised to 0 and never assigned, so the storage-conflict branch printed a refusal and
+ * then spawned the installer anyway -- the guard was a comment. install_mode was never
+ * cleared, so every exit was followed by another installer against a disk that had just been
+ * written. And there was no rate limit on that, while the getty branch two hundred lines away
+ * had one.
+ *
+ * The rules are therefore separate small functions over an explicit state, and main() asks
+ * them rather than reasoning inline. That is not style: fork(), mount() and execv() cannot be
+ * exercised on a build host, so a rule that can only be observed through them is a rule with
+ * no test -- and a test that re-derives the rule proves only the re-derivation.
+ * install-mode-test.c links these exact functions.
+ */
+typedef struct {
+    int active;        /* a clay.install= device was accepted on the kernel command line */
+    int refused;       /* spawn_installer() declined to start an installer, by design */
+    int reaped;        /* an installer process has been waited for */
+    time_t last_start; /* when the last installer was started, for the rate limit */
+} install_state_t;
+
+static install_state_t install_st = { 0, 0, 0, 0 };
+
+/* Seconds between two installer starts. Same floor and same reason as the console getty:
+ * a spawn that fails instantly, every time, must not become a spin. */
+#define INSTALL_RESPAWN_MIN_SECS 2
+
+/* Is this boot finished with the installer?
+ *
+ * A refusal is an answer, not a transient failure: the storage relationship between the
+ * target and the package media is a property of the command line and the disks, and it will
+ * not change by asking again. A reap means the installer did whatever it was going to do --
+ * including succeeding, which is the case that must never be followed by a second run against
+ * the disk it just wrote.
+ *
+ * Only a fork() that failed leaves the installer eligible, and main() retries that with the
+ * rate limit below. */
+static int install_st_final(const install_state_t *s)
+{
+    return s->refused || s->reaped;
+}
+
+/* May an installer be started right now? */
+static int install_st_may_start(const install_state_t *s)
+{
+    return s->active && !install_st_final(s);
+}
+
+/* The respawn floor. */
+static int install_st_rate_ok(const install_state_t *s, time_t now)
+{
+    return s->last_start == 0 || (now - s->last_start) >= INSTALL_RESPAWN_MIN_SECS;
+}
+
 static char install_target[64] = "";
 static char install_packages[64] = "";      /* package MEDIA device, explicit */
 static char install_packages_dir[128] = ""; /* resolved <mnt>/packages */
@@ -477,7 +531,7 @@ static void read_cmdline(void)
                 memcpy(install_target, val, i);
                 install_target[i] = '\0';
                 if (install_target_is_disk(install_target)) {
-                    install_mode = 1;
+                    install_st.active = 1;
                 } else {
                     /* Refuse loudly rather than silently. Someone who asked for the
                      * installer and did not get it must be able to tell the difference
@@ -627,6 +681,45 @@ static void release_pkg_mount(pid_t owner_pid, const char *why) {
                "pid %d (%s)\n", (int)owner_pid, why);
 }
 
+/* Build the argv clay-install is started with. Returns 1 having written a NULL-terminated
+ * argv into `av`, or 0 having written NOTHING and started nothing.
+ *
+ * Split out of spawn_installer() for the same reason install_target_usable() was split out of
+ * install_target_is_disk(): this is the decision "does an installer get started at all", and
+ * for one boot it is the ONLY thing standing between a refused pairing and a disk write. While
+ * it was inlined it was unreachable from a test, which is exactly how it went on setting the
+ * argv after printing a refusal.
+ *
+ * `blocked` is the storage-conflict verdict, and it is checked BEFORE the array is touched --
+ * a refusal must not even assemble a command line, so there is nothing to exec by accident.
+ *
+ * Assembled rather than a literal, because --admin-password-file is CONDITIONAL and a literal
+ * cannot express "maybe". It is inserted as a PAIR: clay-install's parser consumes two
+ * arguments per option (`shift 2`), so an option name without its value would swallow the next
+ * option as that value and install against a target read from --admin-password. */
+static int install_argv(char *av[], int cap, const char *target, const char *pkgdir,
+                        const char *pwfile, int blocked)
+{
+    int n = 0;
+    if (blocked)
+        return 0;
+    /* 11 slots at the longest: argv[0], four fixed pairs, the conditional pair, --yes, and the
+     * NULL that terminates it. */
+    if (cap < 11)
+        return 0;
+    av[n++] = "/usr/sbin/clay-install";
+    av[n++] = "--target";   av[n++] = (char *)target;
+    av[n++] = "--esp-size"; av[n++] = "512";
+    av[n++] = "--packages"; av[n++] = (char *)pkgdir;
+    if (pwfile && pwfile[0]) {
+        av[n++] = "--admin-password-file";
+        av[n++] = (char *)pwfile;
+    }
+    av[n++] = "--yes";
+    av[n] = NULL;
+    return 1;
+}
+
 static pid_t spawn_installer(void) {
     /* argv[0] is the program path; the arguments follow directly.
      *
@@ -682,6 +775,12 @@ static pid_t spawn_installer(void) {
                        "the package media); refusing to start the installer\n",
                        install_target, install_packages);
             install_packages[0] = '\0';
+            /* THIS is the line that was missing. Clearing install_packages only stopped the
+             * media being mounted; the argv below is built from --target alone, and the guard
+             * that reads install_storage_blocked sat between the two, so the installer ran
+             * with no packages and wrote to the disk it had just been told to protect. Set the
+             * flag here and the block at the argv assembles nothing. */
+            install_storage_blocked = 1;
         }
     }
 
@@ -781,26 +880,12 @@ static pid_t spawn_installer(void) {
         }
     }
 
-    /* Assembled rather than declared, because --admin-password-file is CONDITIONAL. The order
-     * is otherwise byte-for-byte the order clay-install's own documentation gives, and the
-     * conditional pair is inserted as a pair: clay-install's parser consumes two arguments per
-     * option (line 237, `shift 2`), so an option name without its value would consume the next
-     * option as that value. A fixed-size literal array cannot express "maybe". */
     char *av[16];
-    int _an = 0;
-    av[_an++] = "/usr/sbin/clay-install";
-    av[_an++] = "--target";      av[_an++] = install_target;
-    av[_an++] = "--esp-size";    av[_an++] = "512";
-    av[_an++] = "--packages";    av[_an++] = pkgdir;
-    if (pwfile[0]) {
-        av[_an++] = "--admin-password-file";
-        av[_an++] = pwfile;
-    }
-    av[_an++] = "--yes";
-    av[_an] = NULL;
-    if (install_storage_blocked) {
+    if (!install_argv(av, 16, install_target, pkgdir, pwfile, install_storage_blocked)) {
         /* Leave the console to the normal login path so the operator sees the refusal and
-         * a shell. No installer process is started, so nothing can reach a destructive step. */
+         * a shell. No installer process is started, so nothing can reach a destructive step.
+         * `refused` says this was a decision, so main() does not come straight back here. */
+        install_st.refused = 1;
         if (mounted_log) { log_mount_pid = -1; release_log_mount(-1, "installer not started"); }
         if (mounted_pkg) { pkg_mount_pid = -1; release_pkg_mount(-1, "installer not started"); }
         return -1;
@@ -843,6 +928,7 @@ int main(void)
     pid_t shell_pid = -1;
     pid_t session_pid = -1;
     int session_done = 0;   /* latched once the tty1 supervisor has exited */
+    int console_is_installer = 0; /* shell_pid holds the installer, not agetty */
     time_t getty_spawned_at = 0;
 
     console_stdio();
@@ -1021,7 +1107,26 @@ int main(void)
                  * here. */
                 release_log_mount(w, why);
                 release_pkg_mount(w, why);
-                if (w == shell_pid)
+                if (w == shell_pid && console_is_installer) {
+                    /* The installer is finished, successfully or not. Installer mode is over
+                     * for this boot, permanently.
+                     *
+                     * It used not to be. install_mode was cleared nowhere, so the very next pass
+                     * through this loop started clay-install again against the disk it had just
+                     * written -- and after a SUCCESSFUL install the only thing that had been
+                     * stopping it was the interactive password prompt, so the second run wiped
+                     * the machine the first one had built. A successful install is the case that
+                     * matters most here and it was the one with no guard at all.
+                     *
+                     * Clearing shell_pid here hands the console to the getty on the next pass:
+                     * the operator gets a login prompt, and the refusal or the result is on
+                     * screen and in the durable log rather than in a respawn loop. */
+                    printf("init: installer pid %d exited (%s); installer mode will NOT run "
+                           "again on this boot\n", (int)w, why);
+                    install_st.reaped = 1;
+                    shell_pid = -1;
+                    console_is_installer = 0;
+                } else if (w == shell_pid)
                     printf("init: console getty pid %d exited (%s)\n", (int)w, why);
                 else if (w == session_pid)
                     printf("init: %s session supervisor pid %d exited (%s)\n",
@@ -1050,18 +1155,34 @@ int main(void)
          * writers on one console interleave, and the getty would still be presenting a
          * login prompt that is no longer the way in.
          *
-         * When install_mode is 0 this branch is skipped entirely and the boot is exactly
-         * the boot that shipped before installer mode existed: agetty on ttyS0, both
-         * accounts locked, no way in. */
-        if (shell_pid < 0 && install_mode) {
-            printf("init: installer mode requested, target %s\n", install_target);
-            printf("init: no account credential is used or stored; clay-install will\n");
-            printf("init: prompt for the administrator password on this console.\n");
-            shell_pid = spawn_installer();
-            getty_spawned_at = time(NULL);
-            if (shell_pid < 0) {
-                printf("init: fork failed (%s), retrying\n", strerror(errno));
+         * When no clay.install= device was accepted this branch is skipped entirely and the boot is
+         * exactly the boot that shipped before installer mode existed: agetty on ttyS0, both
+         * accounts locked, no way in. And when installer mode has HAD its one attempt -- after
+         * the installer is reaped, or after it refused -- this branch is skipped too, and the
+         * boot finishes on a getty like any other. */
+        if (shell_pid < 0 && install_st_may_start(&install_st)) {
+            /* Rate-limit the installer exactly as the getty below is rate-limited: same floor,
+             * same reason, same shape. With the one-shot latch in install_st the only way back
+             * into this branch is a fork() that keeps failing, and without a floor that is a
+             * spin that also floods the console. */
+            if (!install_st_rate_ok(&install_st, time(NULL)))
                 sleep(1);
+            printf("init: installer mode requested, target %s\n", install_target);
+            printf("init: the credential is read by clay-install; init never handles it\n");
+            shell_pid = spawn_installer();
+            install_st.last_start = time(NULL);
+            console_is_installer = (shell_pid > 0);
+            if (shell_pid < 0) {
+                if (install_st.refused) {
+                    /* A refusal by design. Falling through hands the console to the getty on the
+                     * next pass, and install_st_final() keeps the installer out of the loop
+                     * afterwards -- retrying could only reprint the same message. */
+                    printf("init: installer NOT started; falling back to the console login "
+                           "(installer mode will not be retried on this boot)\n");
+                } else {
+                    printf("init: fork failed (%s), retrying\n", strerror(errno));
+                    sleep(1);
+                }
             }
         } else if (shell_pid < 0) {
             /* Rate-limit the console getty. agetty exits immediately when it
