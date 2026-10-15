@@ -2694,7 +2694,12 @@ fi
 # be built. The chroot is supposed to be a faithful prefix of the image; without this
 # it silently is not.
 CLAY_LIVE=mpfr
-auto mpfr 4.2.2 mpfr-4.2.2.tar.gz gmp \
+# mpfr-4.2.2.tar.xz, not .tar.gz: that is the filename the pin declares (versions.md row
+# `mpfr | 4.2.2 | mpfr-4.2.2.tar.xz`) and the only one fetch-sources.sh ever fetched. The
+# .gz here was a typo that no run had hit before, because nothing had built mpfr since this
+# block was added; unpack()'s fail-closed hash guard caught it ("refusing to consume an
+# unidentified source") rather than a tar error 40 lines later.
+auto mpfr 4.2.2 mpfr-4.2.2.tar.xz gmp \
     --disable-static
 CLAY_LIVE=
 
