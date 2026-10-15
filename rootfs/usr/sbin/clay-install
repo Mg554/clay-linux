@@ -1086,6 +1086,68 @@ topo_order() {
 # chance for a legitimate package to be rejected for a reason unrelated to authenticity.
 
 
+# Record one extracted package in the installed-package database.
+#
+# $1 = .clay path   $2 = target root   $3 = 1 to warn loudly on failure
+#
+# On success _RS_NAME holds the package's own name, taken from its manifest -- NOT from the
+# archive's file name, because the manifest name is what clay-pkg looks the package up by and
+# the two are not guaranteed to agree. Deriving one from the file name when the manifest cannot
+# be read would create a directory clay-pkg never looks in, which is worse than none: it reads
+# as "recorded".
+#
+# Without this a disk installed by clay-install has NO package database at all. The state is
+# only ever written by scripts/mkunion.sh, which builds the IMAGE -- so every system this
+# installer produced had 144 packages on disk and an empty `clay-pkg list`, a check_deps that
+# fails for everything with a dependency, and an upgrade-all with nothing to upgrade. The
+# installed system looked complete and was unmanaged.
+#
+# Five files, the same five and the same layout as scripts/mkunion.sh:279-284. One format, not
+# two: clay-pkg, and anything that later reads this state, reads one shape, and a second writer
+# would be a second thing to keep in step.
+#
+# The manifest is EXTRACTED TO A FILE rather than piped out with `tar -xOf`, for the reason
+# topo_order() already documents: that path silently yields nothing on some tars, and a
+# silently empty manifest is how 144 packages get skipped one at a time.
+#
+# A failure here does NOT abort the install. The package IS on the target, and refusing to
+# finish would leave a disk half-written for a bookkeeping problem. It is reported loudly on
+# the console and in the durable log instead -- because a silent failure here is precisely the
+# defect this function exists to remove.
+record_installed_state() {
+    _rs_pkg=$1; _rs_root=$2; _rs_loud=$3
+    _RS_NAME=""
+    _rs_md=$(mktemp -d "${TMPDIR:-/tmp}/clay-state.XXXXXX") || return 1
+    mkdir -p "$_rs_md/w"
+    if ! tar -xf "$_rs_pkg" -C "$_rs_md/w" .clay/manifest 2>/dev/null \
+       || [ ! -s "$_rs_md/w/.clay/manifest" ]; then
+        rm -rf "$_rs_md"
+        [ "$_rs_loud" = 1 ] && warn "$(basename "$_rs_pkg"): no readable manifest -- installed but NOT recorded"
+        return 1
+    fi
+    _RS_NAME=$(awk -F': ' '/^name: /{print $2}' "$_rs_md/w/.clay/manifest")
+    if [ -z "$_RS_NAME" ]; then
+        rm -rf "$_rs_md"
+        [ "$_rs_loud" = 1 ] && warn "$(basename "$_rs_pkg"): manifest has no name: field -- installed but NOT recorded"
+        return 1
+    fi
+    _rs_dir="$_rs_root/var/lib/clay/installed/$_RS_NAME"
+    if ! mkdir -p "$_rs_dir" 2>/dev/null; then
+        rm -rf "$_rs_md"
+        [ "$_rs_loud" = 1 ] && warn "could not create $_rs_dir -- $_RS_NAME is installed but NOT recorded"
+        _RS_NAME=""
+        return 1
+    fi
+    awk -F': ' '/^version: /{print $2}'  "$_rs_md/w/.clay/manifest" > "$_rs_dir/version"
+    awk -F': ' '/^arch: /{print $2}'    "$_rs_md/w/.clay/manifest" > "$_rs_dir/arch"
+    awk -F': ' '/^depends: /{print $2}' "$_rs_md/w/.clay/manifest" > "$_rs_dir/deps"
+    # `files:` to end of manifest, sliced exactly as mkunion.sh slices it.
+    awk '/^files:$/{f=1;next} f' "$_rs_md/w/.clay/manifest" > "$_rs_dir/files"
+    cp -f "$_rs_md/w/.clay/manifest" "$_rs_dir/manifest"
+    rm -rf "$_rs_md"
+    return 0
+}
+
 if [ "$dry_run" -eq 1 ]; then
     _pkgs=$(ls -1 "$packages_dir"/*.clay 2>/dev/null | wc -l)
     say_cmd "read \`depends:\` from all $_pkgs manifests and order them dependency-first"
@@ -1125,6 +1187,7 @@ else
          written; the target is untouched."
     fi
     _n=0
+    _state_failed=0
     _total=$(wc -l < "$order")
     while read -r pkg; do
         [ -f "$pkg" ] || continue
@@ -1148,6 +1211,15 @@ else
         instlog "PACKAGE_VERIFIED $_n/$_total $_bn"
         tar -xpf "$pkg" -C "$mount_root" --exclude='./.clay' --exclude='.clay' \
             || { instlog "PACKAGE_FAIL $_n/$_total $_bn rc=$?"; die "extracting $_bn failed"; }
+        # Installed-package state (B-4). Right here, immediately after the bytes that package
+        # contributed landed: a state written later could be wrong about what is on the disk,
+        # and a state written before would record packages that never arrived.
+        if record_installed_state "$pkg" "$mount_root" 1; then
+            instlog "STATE_OK $_n/$_total $_bn name=$_RS_NAME"
+        else
+            instlog "STATE_FAIL $_n/$_total $_bn"
+            _state_failed=$(( _state_failed + 1 ))
+        fi
         _n=$(( _n + 1 ))
         _t1=$(instlog_now)
         instlog "PACKAGE_END $_n/$_total $_bn dur_s=$(( _t1 - _t0 ))"
@@ -1159,6 +1231,22 @@ else
     done < "$order"
     say "  extracted $_n/$_total packages"
     instlog "EXTRACTION_COMPLETE $_n/$_total"
+    # The package database is now stated, not assumed. A run that extracted 144 packages and
+    # recorded none of them is a disk that looks installed and is unmanaged -- which is exactly
+    # what B-4 was, for every install this script had ever done.
+    # Counted with a glob rather than `find -mindepth 1 -maxdepth 1`: those are GNU extensions and
+    # the point of this line is to report the truth on whatever tools the medium happens to
+    # carry, so it must not depend on one find's option set.
+    _state_ok=0
+    for _d in "$mount_root"/var/lib/clay/installed/*; do
+        if [ -d "$_d" ]; then _state_ok=$(( _state_ok + 1 )); fi
+    done
+    instlog "STATE_COMPLETE recorded=$_state_ok failed=$_state_failed of $_total"
+    say "  recorded $_state_ok/$_total packages in /var/lib/clay/installed"
+    if [ "$_state_failed" -gt 0 ]; then
+        warn "$_state_failed package(s) are on disk but NOT recorded in /var/lib/clay/installed."
+        warn "  clay-pkg will not see them: `list` is short and their dependencies read as missing."
+    fi
     rm -f "$order"
 fi
 
