@@ -1245,7 +1245,7 @@ else
     say "  recorded $_state_ok/$_total packages in /var/lib/clay/installed"
     if [ "$_state_failed" -gt 0 ]; then
         warn "$_state_failed package(s) are on disk but NOT recorded in /var/lib/clay/installed."
-        warn "  clay-pkg will not see them: `list` is short and their dependencies read as missing."
+        warn "  clay-pkg will not see them: 'list' is short and their dependencies read as missing."
     fi
     rm -f "$order"
 fi
