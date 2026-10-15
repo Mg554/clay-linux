@@ -11,6 +11,15 @@
 # unavailable — this is the UEFI path, which needs no device at all. When OVMF
 # firmware is absent, the check reports SKIP (not FAIL): some hosts lack it.
 #
+# Never boot the release artifact as a WRITABLE guest disk. The guest's writes land in
+# the artifact itself, which is the documented way this image was corrupted twice already
+# (docs/release-candidate-verification.md 8b, 8e). verify-signing.sh, verify-login.sh,
+# verify-phase10.sh and run-qemu.sh already route through boot-disposable.sh; this one did
+# not, and verify-all.sh calls it (finding H-4). A disposable copy is made instead and the
+# substitution is proved against the argv that actually launches (realpath AND inode, so a
+# symlink or hardlink to the artifact is caught too). Fail closed: if isolation cannot be
+# established, do not boot at all.
+#
 # Usage: bash scripts/verify-uefi.sh
 set -u
 export LC_ALL=C
@@ -32,6 +41,13 @@ qemu=$(command -v qemu-system-x86_64) || { echo "SKIP verify-uefi: no qemu" >&2;
 accel=tcg; [[ -c /dev/kvm ]] && accel=kvm
 log="$work/uefi-serial.log"
 
+# Resolve the release artifact to a disposable writable copy and prove the substitution
+# before QEMU is named. Without this the -drive below is the artifact itself.
+boot_img=$(bash "$project_root/scripts/boot-disposable.sh" "$img" verify-uefi) || {
+    echo "FAIL verify-uefi: isolation could not be established; refusing to boot" >&2; exit 1; }
+[ -n "$boot_img" ] || { echo "FAIL verify-uefi: empty disposable path" >&2; exit 1; }
+printf '==> booting DISPOSABLE copy %s (never the release artifact)\n' "$boot_img" >&2
+
 # 240s, not the 150 this used to allow. The boot splash deliberately holds the screen for
 # about three seconds before handing over to sway, and the whole boot plus the agetty race
 # was landing within a few seconds of the old ceiling. That is not a slow machine: it is a
@@ -44,7 +60,7 @@ log="$work/uefi-serial.log"
 timeout 240 "$qemu" -m 512 -accel "$accel" -no-reboot \
     -drive file="$work/OVMF_CODE.fd",if=pflash,format=raw,readonly=on \
     -drive file="$work/OVMF_VARS.fd",if=pflash,format=raw \
-    -drive "format=raw,file=$img,if=virtio" \
+    -drive "format=raw,file=$boot_img,if=virtio" \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
     -display none -serial "file:$log" -monitor none || true
 
