@@ -836,16 +836,21 @@ make install SBINDIR=/usr/sbin DESTDIR="$STAGE/iproute2" > install.log 2>&1
 # it in busybox's block would mean busybox's build had to know what else CLAY ships,
 # which inverts the dependency.
 #
-# Only the names iproute2 actually provides are removed. busybox keeps ifconfig, ping,
-# traceroute and arping, none of which iproute2 replaces: ifconfig is net-tools and is
-# deprecated rather than replaced, and there is no ping in iproute2 at all (that is
-# iputils). Asserted, because a missing `ip` here would be a real regression.
-for b in ip route; do
-    if [ ! -x "$STAGE/iproute2/usr/sbin/$b" ]; then
-        echo "FATAL: iproute2 install produced no /usr/sbin/$b to claim the name" >&2
-        exit 1
-    fi
-done
+# Claim the `ip` name from busybox. Asserted, because a missing `ip` here would be a real
+# regression: /usr/bin precedes /usr/sbin in the session's PATH, so busybox's /usr/bin/ip
+# would otherwise shadow the real iproute2 binary, and `ip monitor`, `ip -j` and every other
+# iproute2-only feature would be unavailable while a package providing them sits in the image.
+[ -x "$STAGE/iproute2/usr/sbin/ip" ] || {
+    echo "FATAL: iproute2 install produced no /usr/sbin/ip to claim the name" >&2
+    exit 1; }
+#
+# `route` is NOT asserted, and cannot be: iproute2 7.2.0 ships no standalone route binary.
+# Measured: the tarball has no ip/route.c, and the shipped iproute2 .clay contains only
+# ./usr/sbin/ip. Upstream folded route into `ip route`, so busybox's /usr/bin/route applet is
+# the implementation of that name here — the same outcome this block already accepts for
+# ifconfig, ping, traceroute and arping, which iproute2 does not replace either. Asserting it
+# would be a gate that can never pass, and a gate that cannot pass is a gate that gets
+# disabled.
 printf "iproute2|7.2.0|glibc\n" >> "$BUILT"
 fi
 
