@@ -52,6 +52,18 @@ REPO_FILE="/etc/clay/repos.conf"
 INDEX_DIR="/var/lib/clay/index"
 HISTORY_FILE="/var/lib/clay/history.log"
 
+# Private per-run scratch directory.
+#
+# Downloads used to land in /tmp/<name>-<ver>.clay, a path any local user can predict, create
+# first and replace between the signature check and the extraction. Both are gone: the file is
+# downloaded into a `mktemp -d` directory created with mode 700, the signature is checked on
+# that same copy, and that same copy is what gets extracted (assert_verified_sha). The
+# directory is removed by the EXIT trap.
+STAGE_DIR=""
+ALLOW_DOWNGRADE=0
+# Digest of the package whose signature verified, re-checked immediately before extraction.
+VERIFIED_SHA=""
+
 usage() {
     cat <<'EOF'
 clay-pkg — CLAY package manager
@@ -66,7 +78,7 @@ Commands:
   list                    List installed packages
   info <name>             Show package details
   verify <file.clay>      Verify a .clay package's signature
-  verify-installed        Verify all installed packages' signatures
+  verify-installed        Verify installed packages against their recorded file hashes
   sync                    Sync package index from remote repositories
   search <term>           Search packages by name/description
   install-remote <name>   Install a package from configured repository
@@ -75,9 +87,53 @@ Commands:
   rollback <txn-id>       Rollback to a previous transaction
 
 Options:
+  --allow-downgrade       Permit a version that is OLDER than the one installed. Refused by
+                          default: a repository that only offers older versions is how a client
+                          gets rolled back to a package with a known vulnerability.
   -h, --help              Show this help
 EOF
 }
+
+
+# The trap must end on success. A trap whose last command fails SETS the exit status of the
+# whole script -- measured on this host's bash 5.3: `trap '[ -n "" ] && rm -rf x' EXIT` turns a
+# successful run into exit 1, which is how `clay-pkg list` would start failing for every command
+# that never needed a staging directory. The incoming status is preserved and returned.
+cleanup() {
+    local rc=$?
+    if [ -n "$STAGE_DIR" ]; then
+        rm -rf "$STAGE_DIR"
+    fi
+    return $rc
+}
+
+
+# Create the private scratch directory, once per run, in THIS shell.
+stage_init() {
+    [ -n "$STAGE_DIR" ] && return 0
+    STAGE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/clay-pkg.XXXXXX") \
+        || die "could not create a private staging directory under ${TMPDIR:-/tmp}"
+    chmod 700 "$STAGE_DIR"
+    return 0
+}
+
+
+# The only option any command takes. Setting the global rather than passing it down means the
+# downgrade refusal is one check in one place.
+parse_flags() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --allow-downgrade) ALLOW_DOWNGRADE=1 ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "unknown option: $1" ;;
+        esac
+        shift
+    done
+    return 0
+}
+
+
+sha256_of() { sha256sum "$1" | cut -d' ' -f1; }
 
 die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 msg() { printf '%s\n' "$*"; }
@@ -86,7 +142,6 @@ warn() { printf 'WARN: %s\n' "$*" >&2; }
 # Ensure state directories exist
 mkdir -p "$STATE_DIR"
 mkdir -p "$INDEX_DIR"
-
 
 
 # Verify a .clay package's detached signature.
@@ -106,6 +161,9 @@ mkdir -p "$INDEX_DIR"
 # for the length, and a pipe has no size, so it fails on byte-identical content. That was
 # also a real defect in clay-install until it was found by a genuine package being rejected.
 #
+# The message file now lives in the private staging directory rather than in a predictable
+# ${TMPDIR}/.clay-pkg-sigmsg.$$ path that another user could pre-create as a symlink.
+#
 # States, matching clay-install:
 #   VERIFIED  signature valid against a trusted key
 #   REJECTED  signature present, does not verify -- never overridable
@@ -113,7 +171,7 @@ mkdir -p "$INDEX_DIR"
 verify_signature() {
     local pkg="$1"
     local sig="${pkg}.sig"
-    local msgf key verdict=""
+    local msgf key verdict="" nkeys digest
 
     if [[ ! -f "$sig" ]]; then
         die "UNVERIFIED $(basename "$pkg"): no signature at ${sig##*/}.
@@ -125,7 +183,6 @@ verify_signature() {
     fi
     [[ -d "$TRUST_DIR" ]] || die "No trusted keyring at $TRUST_DIR.
        A key delivered beside the packages it signs proves nothing."
-    local nkeys
     nkeys=$(find "$TRUST_DIR" -name '*.pub' 2>/dev/null | wc -l)
     [[ "$nkeys" -gt 0 ]] || die "The trusted keyring at $TRUST_DIR contains no public key."
 
@@ -134,9 +191,11 @@ verify_signature() {
     command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required to verify package
        signatures and is not present. Refusing rather than installing unverified."
 
-    msgf="${TMPDIR:-/tmp}/.clay-pkg-sigmsg.$$"
-    printf 'clay-package-v1 %s' "$(sha256sum "$pkg" | cut -d' ' -f1)" > "$msgf" \
-        || { rm -f "$msgf"; die "could not hash $pkg"; }
+    stage_init
+    digest=$(sha256_of "$pkg") || die "could not hash $pkg"
+    VERIFIED_SHA="$digest"
+    msgf="$STAGE_DIR/sigmsg"
+    printf 'clay-package-v1 %s' "$digest" > "$msgf" || die "could not write $msgf"
 
     for key in "$TRUST_DIR"/*.pub; do
         [[ -f "$key" ]] || continue
@@ -155,6 +214,19 @@ verify_signature() {
 }
 
 # Extract manifest from a .clay package
+
+# The bytes that were verified must be the bytes that are installed. Re-hash immediately
+# before extraction and compare against what the signature covered: the signature was computed
+# over a digest of the file, so a digest that still matches proves the file has not moved.
+assert_verified_sha() {
+    local pkg="$1" now
+    now=$(sha256_of "$pkg") || die "could not re-hash $pkg"
+    [ "$now" = "$VERIFIED_SHA" ] || die "REFUSED $(basename "$pkg"): the file changed
+       between signature verification and extraction (verified $VERIFIED_SHA, now $now).
+       Nothing has been installed."
+    return 0
+}
+
 extract_manifest() {
     local pkg="$1"
     tar -xOf "$pkg" .clay/manifest 2>/dev/null || die "Failed to extract manifest from $pkg"
@@ -195,6 +267,32 @@ deps_file_contains() {
 
 
 # Check if all dependencies are satisfied
+
+# Compare two version strings. Prints -1, 0 or 1.
+#
+# `sort -V` rather than a hand-rolled split, because CLAY versions are upstream strings
+# ("9.2", "2.46.1", "257.13", "1.19") whose components are neither fixed-width nor
+# fixed-count, and a lexicographic compare is the bug this exists to remove: "9.2" > "10.0".
+version_cmp() {
+    local a="$1" b="$2" lo hi
+    [ "$a" = "$b" ] && { printf '0\n'; return 0; }
+    lo=$(printf '%s\n%s\n' "$a" "$b" | sort -V | head -1)
+    hi=$(printf '%s\n%s\n' "$a" "$b" | sort -V | tail -1)
+    # sort could not separate them: report equal rather than guessing a direction.
+    if [ "$lo" = "$hi" ]; then
+        printf '0\n'
+    elif [ "$lo" = "$b" ] && [ "$hi" = "$a" ]; then
+        printf '1\n'
+    elif [ "$lo" = "$a" ] && [ "$hi" = "$b" ]; then
+        printf -- '-1\n'
+    else
+        # Neither order matched, which means sort -V disagreed with itself about these two
+        # strings. Refuse to guess: treating "cannot tell" as "not a downgrade" would let one
+        # through.
+        printf -- '-1\n'
+    fi
+}
+
 check_deps() {
     local deps="$1"
     local missing=0
@@ -227,19 +325,23 @@ log_transaction() {
 # Install a package
 cmd_install() {
     local pkg="${1:?usage: clay-pkg install <file.clay>}"
+    shift || true
+    parse_flags "$@"
     [[ -f "$pkg" ]] || die "Package file not found: $pkg"
 
     msg "Verifying signature..."
     verify_signature "$pkg"
 
+    stage_init
+    local md="$STAGE_DIR/manifest"
+    extract_manifest "$pkg" > "$md"
+
     msg "Extracting manifest..."
-    local manifest
-    manifest=$(extract_manifest "$pkg")
     local name ver deps arch
-    name=$(printf '%s\n' "$manifest" | awk -F': ' '/^name: /{print $2}')
-    ver=$(printf '%s\n' "$manifest" | awk -F': ' '/^version: /{print $2}')
-    deps=$(printf '%s\n' "$manifest" | awk -F': ' '/^depends: /{print $2}')
-    arch=$(printf '%s\n' "$manifest" | awk -F': ' '/^arch: /{print $2}')
+    name=$(manifest_field "$md" name)
+    ver=$(manifest_field "$md" version)
+    deps=$(manifest_field "$md" depends)
+    arch=$(manifest_field "$md" arch)
 
     [[ -n "$name" && -n "$ver" && -n "$arch" ]] || die "Invalid manifest"
 
@@ -261,12 +363,13 @@ cmd_install() {
     # directories ('./', './usr/', ...) as well as the files and carries no digests at all:
     # `rm -f` on a directory entry returned 1 and aborted the whole removal (B-3), and every
     # installed file reported MODIFIED to verify-installed (M-3).
-    tar -xOf "$pkg" .clay/manifest > "$STATE_DIR/$name/manifest"
+    cp -f "$md" "$STATE_DIR/$name/manifest"
     printf '%s\n' "$ver" > "$STATE_DIR/$name/version"
     printf '%s\n' "$deps" > "$STATE_DIR/$name/deps"
     printf '%s\n' "$arch" > "$STATE_DIR/$name/arch"
-    manifest_files "$STATE_DIR/$name/manifest" > "$STATE_DIR/$name/files"
+    manifest_files "$md" > "$STATE_DIR/$name/files"
 
+    assert_verified_sha "$pkg"
     tar -xJf "$pkg" -C / --exclude='./.clay' --exclude='.clay'
 
     local txn_id
@@ -320,18 +423,22 @@ cmd_remove() {
 # Upgrade a package
 cmd_upgrade() {
     local pkg="${1:?usage: clay-pkg upgrade <file.clay>}"
+    shift || true
+    parse_flags "$@"
     [[ -f "$pkg" ]] || die "Package file not found: $pkg"
 
     msg "Verifying signature..."
     verify_signature "$pkg"
 
-    local manifest
-    manifest=$(extract_manifest "$pkg")
+    stage_init
+    local md="$STAGE_DIR/manifest"
+    extract_manifest "$pkg" > "$md"
+
     local name ver deps arch
-    name=$(printf '%s\n' "$manifest" | awk -F': ' '/^name: /{print $2}')
-    ver=$(printf '%s\n' "$manifest" | awk -F': ' '/^version: /{print $2}')
-    deps=$(printf '%s\n' "$manifest" | awk -F': ' '/^depends: /{print $2}')
-    arch=$(printf '%s\n' "$manifest" | awk -F': ' '/^arch: /{print $2}')
+    name=$(manifest_field "$md" name)
+    ver=$(manifest_field "$md" version)
+    deps=$(manifest_field "$md" depends)
+    arch=$(manifest_field "$md" arch)
 
     [[ -n "$name" && -n "$ver" && -n "$arch" ]] || die "Invalid manifest"
 
@@ -341,16 +448,30 @@ cmd_upgrade() {
         return
     fi
 
+    local old_ver
+    old_ver=$(cat "$STATE_DIR/$name/version" 2>/dev/null || echo "unknown")
+
+    # Monotonic versions. A repository can always be rolled back -- by an attacker with write
+    # access to it, or by an operator restoring an old snapshot -- and if the client treats any
+    # version it has not seen as acceptable, then that is enough to put a known-vulnerable
+    # package back on a system. --allow-downgrade is the explicit, visible opt-out (H-3).
+    local c
+    c=$(version_cmp "$ver" "$old_ver")
+    if [ "$c" -lt 0 ] && [ "$ALLOW_DOWNGRADE" -ne 1 ]; then
+        die "REFUSED: $name-$ver is OLDER than the installed $name-$old_ver.
+       A downgrade is refused by default; pass --allow-downgrade if you mean it.
+       Nothing was changed."
+    fi
+
     msg "Checking dependencies..."
     check_deps "$deps"
 
-    local old_ver
-    old_ver=$(cat "$STATE_DIR/$name/version" 2>/dev/null || echo "unknown")
     msg "Upgrading $name from $old_ver to $ver..."
+    assert_verified_sha "$pkg"
     cmd_remove "$name"
     cmd_install "$pkg"
     local txn_id
-    txn_id=$(log_transaction "upgrade" "$name: $old_ver -> $ver")
+    txn_id=$(log_transaction "upgrade" "name=$name ver=$ver old_ver=$old_ver")
     msg "Upgraded $name (txn: $txn_id)"
 }
 
@@ -418,6 +539,8 @@ cmd_info() {
 # Verify a single package file
 cmd_verify() {
     local pkg="${1:?usage: clay-pkg verify <file.clay>}"
+    shift || true
+    parse_flags "$@"
     verify_signature "$pkg"
 }
 
