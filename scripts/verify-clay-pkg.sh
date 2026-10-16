@@ -748,6 +748,48 @@ else
 fi
 printf 'spaces\n' > "$root/usr/share/m6 dir/a file with spaces.txt"
 
+# ================================================================= 19. what a package claims
+# A package's manifest is signed at build time, so it is the only record of what the image
+# contains -- and `verify-installed` compares the image against it. When a package records a
+# file the image does not have, no file can ever satisfy the record, and the check reports it
+# forever.
+#
+# MEASURED on the live image: busybox recorded `bin/halt`, `bin/poweroff`, `bin/reboot` and
+# `bin/ip`. Three are regular files -- mkunion copies rootfs/usr/sbin/clay-halt over them --
+# and `bin/ip` is ABSENT, because mkunion deletes it so iproute2's /usr/sbin/ip wins. Nothing
+# was wrong with the image; the manifest was claiming paths the image deliberately does not
+# ship. busybox's recipe drops those four applets, and this section is what keeps them dropped.
+sec "19. busybox claims only the applets this image ships (M6)"
+bb="$project_root/packages/busybox-1.38.0-x86_64.clay"
+[ -f "$bb" ] || fatal "missing $bb"
+bbrows=$(tar -xOf "$bb" .clay/manifest | awk '/^files:$/{f=1;next} f')
+claimed=""
+for a in halt poweroff reboot ip; do
+    grep -q "^bin/$a " <<< "$bbrows" && claimed="$claimed bin/$a"
+done
+if [ -z "$claimed" ]; then
+    ok "busybox claims no applet the image replaces or removes" \
+       "bin/{halt,poweroff,reboot,ip}: not recorded; bin/sh, bin/route, bin/ls still are"
+else
+    bad "busybox claims no applet the image replaces or removes" "recorded: $claimed"
+fi
+absent=""
+for a in sh route ls; do
+    grep -q "^bin/$a " <<< "$bbrows" || absent="$absent bin/$a"
+done
+if [ -z "$absent" ]; then
+    ok "CONTROL: the applet farm is intact otherwise" "bin/sh, bin/route (iproute2 ships none), bin/ls"
+else
+    bad "CONTROL: the applet farm is intact otherwise" "no longer recorded:$absent"
+fi
+# The replacement is real, not a deletion: the lifecycle names must be owned by something.
+if [ -f "$project_root/rootfs/usr/sbin/clay-halt" ]; then
+    ok "the three lifecycle names have an owner" \
+       "rootfs/usr/sbin/clay-halt, copied to /bin/{halt,poweroff,reboot} by mkunion"
+else
+    bad "the three lifecycle names have an owner" "rootfs/usr/sbin/clay-halt is missing"
+fi
+
 # ---------------------------------------------------------------- verdict
 say ""
 say "$pass passed, $fail failed"

@@ -1215,8 +1215,53 @@ cp -f busybox "$STAGE/busybox/bin/"
     [ -L "$l" ] || continue
     ln -sfn busybox "$l"
 done )
+# Drop the four applets this image does NOT ship. `busybox --install` creates a link for
+# every applet busybox was built with, and CLAY's image is not the union of its packages:
+# scripts/mkunion.sh replaces three of these paths and deletes the fourth, by decision.
+#
+#   halt, poweroff, reboot -- scripts/mkunion.sh copies rootfs/usr/sbin/clay-halt over
+#       /bin/{halt,poweroff,reboot}. busybox's applets call reboot(2) directly, which
+#       bypasses every step clay-init performs; in practice they did nothing at all.
+#       mkunion removes the links first and asserts that what lands is a real script.
+#   ip -- iproute2 ships the real /usr/sbin/ip, and /usr/bin precedes /usr/sbin in the
+#       session's PATH, so a busybox link there would shadow it (`ip -V` reported BusyBox
+#       while iproute2 sat in the image). mkunion deletes it for the same reason.
+#
+# WHY IT IS FIXED HERE AND NOT IN mkunion alone. mkunion cannot record what it removed: the
+# file list lives in a SIGNED .clay built before any of this runs, and every consumer reads
+# the manifest, never the staging tree. So a package that ships a file the image does not
+# have leaves a recorded path that no file can satisfy, and `clay-pkg verify-installed`
+# reports it forever -- as four busybox applets nobody claimed and one that is simply absent.
+#
+# The knowledge is stated here, in the recipe, because this is where the applet set is
+# chosen. The alternative -- keeping the links in the package and deleting them at image
+# assembly -- is what produced the dead entries in the first place.
+#
+# `route` is deliberately NOT dropped: iproute2 7.x folded route into `ip route` and ships no
+# standalone binary, so busybox's /usr/bin/route is this system's implementation of that name.
+dropped=""
+for a in halt poweroff reboot ip; do
+    if [ -L "$STAGE/busybox/bin/$a" ]; then
+        rm -f "$STAGE/busybox/bin/$a"
+        dropped="$dropped $a"
+    fi
+done
+# Assert the removal actually removed something. An upstream busybox that renames or drops an
+# applet would otherwise make this block a silent no-op, and the image would go back to
+# shipping whatever mkunion then has to clean up.
+for a in halt poweroff reboot ip; do
+    case "$dropped" in
+        *" $a") ;;
+        *) echo "FATAL: busybox $a was not in the applet farm, so this block dropped nothing" >&2
+           echo "       Re-measure: CLAY may no longer need to remove it, or busybox changed." >&2
+           exit 1 ;;
+    esac
+done
+echo "== busybox: dropped the applets CLAY does not ship --$dropped =="
 [ -e "$STAGE/busybox/bin/sh" ] \
     || { echo "FATAL: busybox applet farm missing sh" >&2; exit 1; }
+[ -e "$STAGE/busybox/bin/route" ] \
+    || { echo "FATAL: busybox applet farm missing route (iproute2 ships none)" >&2; exit 1; }
 printf "busybox|1.38.0|\n" >> "$BUILT"
 fi
 

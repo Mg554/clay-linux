@@ -1160,18 +1160,25 @@ done
 resolved=""
 for b in ip; do
     shadowed="$stage/usr/bin/$b"
-    [ -L "$shadowed" ] || continue
-    real="$stage/usr/sbin/$b"
-    if [ ! -x "$real" ]; then
-        echo "FAIL mkunion: $b is a busybox symlink but no real /usr/sbin/$b exists" >&2
+    # busybox's recipe no longer ships this applet at all (scripts/chroot-pkg-all.sh drops
+    # it), so there is normally no link left to remove. The removal stays as the backstop for
+    # any package that ships one, and the assertion below is now UNCONDITIONAL: it used to be
+    # reachable only when a busybox link was present, which meant a build that had lost the
+    # real implementation passed silently. The check got stronger, not weaker.
+    if [ -L "$shadowed" ]; then
+        rm -f "$shadowed"
+        resolved="$resolved $b"
+    fi
+    if [ ! -x "$stage/usr/sbin/$b" ]; then
+        echo "FAIL mkunion: no real /usr/sbin/$b for $b to defer to" >&2
+        echo "       /usr/bin precedes /usr/sbin in PATH, so the name would be unimplemented" >&2
         exit 1
     fi
-    rm -f "$shadowed"
-    resolved="$resolved $b"
 done
 if [ -n "$resolved" ]; then
     echo "== conflicts: busybox symlinks removed for$resolved (real /usr/sbin versions now win)"
 fi
+echo "== conflicts: $stage/usr/sbin/ip is the real implementation (asserted, not assumed)"
 
 # --- FHS skeleton dirs (mount points / homes; empty, like live rootfs) ---------
 mkdir -p "$stage"/{dev,proc,sys,tmp,root,mnt,home,opt,run,var}
