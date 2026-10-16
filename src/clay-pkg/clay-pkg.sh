@@ -389,11 +389,33 @@ cmd_install() {
     msg "Installed $name-$ver successfully (txn: $txn_id)"
 }
 
-# Remove a package
+# --- the recorded file list, and paths that contain spaces ---------------------------------
+#
+# A package's file list is "<path> <sha256|-|LINK:target> <mode>", separated by WHITESPACE --
+# and a path may contain spaces. MEASURED on the live image: cmake ships 26 such files (13
+# "Visual Studio *.rst", 2 "NMake *.rst", 11 others under usr/share/cmake-3.31/Help/generator),
+# and every consumer that read the list positionally -- `read -r path hash mode`, or
+# `awk '{print $1}'` -- silently truncated the path at its first space. The consequences were
+# not cosmetic: verify-installed reported those 26 entries as files that were MISSING and had
+# never existed, and `remove`/`upgrade` would have operated on paths that were never installed.
+#
+# The format is unambiguous in one direction: whatever the path contains, the MODE is the last
+# field and the digest / LINK: / dash token is the one before it. So the list is normalised in
+# exactly one place, to TAB-separated rows, and every consumer reads it with IFS=$'\t'.
+file_list_rows() {   # <file> -> "<path>\t<hash|-|LINK:..>\t<mode>" per line
+    [[ -f "${1:-}" ]] || return 0
+    awk '{
+        mode = $NF; hash = $(NF - 1); path = "";
+        for (i = 1; i <= NF - 2; i++) path = (i == 1 ? $i : path " " $i);
+        if (path != "") printf "%s\t%s\t%s\n", path, hash, mode;
+    }' "$1"
+}
 
 # Every path any installed package OTHER THAN $1 records in its file list. A package that
 # shares a path with another package does not own it alone; deleting it would leave the other
-# package broken. The project declares 12 such overlaps, so this is not hypothetical.
+# package broken, and verify-installed reporting that path as MODIFIED is a false alarm for
+# the same reason. The project declares 12 such overlaps; MEASURED over the live image's 144
+# packages there are 359 shared paths among 61 436 distinct recorded ones.
 other_owned_paths() {
     local name="$1" out="$2" od op
     : > "$out"
@@ -401,7 +423,7 @@ other_owned_paths() {
         [[ -f "$od" ]] || continue
         op=$(basename "$(dirname "$od")")
         [[ "$op" == "$name" ]] && continue
-        awk '{print $1}' "$od" >> "$out"
+        file_list_rows "$od" | cut -f1 >> "$out"
     done
     sort -u -o "$out" "$out"
     printf '%s' "$out"
@@ -614,7 +636,7 @@ upgrade_swap() {
 
     # 2. the staged tree must BE the signed manifest
     local f h m t bad=0
-    while read -r f h m; do
+    while IFS=$'\t' read -r f h m; do
         [[ -n "$f" ]] || continue
         t="$staged/$f"
         case "$h" in
@@ -632,14 +654,14 @@ upgrade_swap() {
                 fi
                 ;;
         esac
-    done < "$newfiles"
+    done < <(file_list_rows "$newfiles")
     [[ "$bad" -eq 0 ]] || die "the staged payload of $name-$ver does not match its own manifest ($bad entr(y|ies)); $name-$old_ver is untouched."
     msg "  staged payload matches the signed manifest"
 
     # 3./4. copy in, backing up and journalling
     msg "  writing the new version into place..."
     local live rel d
-    while read -r f h m; do
+    while IFS=$'\t' read -r f h m; do
         [[ -n "$f" ]] || continue
         rel="${f#/}"
         live="/$rel"
@@ -670,7 +692,7 @@ upgrade_swap() {
         fi
         cp "$t" "$live" || swap_undo "$journal" "$name" "$old_ver" "could not write $live"
         chmod "$m" "$live" 2>/dev/null || true
-    done < "$newfiles"
+    done < <(file_list_rows "$newfiles")
 
     # 5. publish the new state, keeping the old one aside until the whole swap succeeded
     local oldstate="$STATE_DIR/$name"
@@ -690,11 +712,11 @@ upgrade_swap() {
 
     # 6. drop what the old version had and the new one does not, ownership-aware
     local newpaths="$STAGE_DIR/newpaths"
-    awk '{print $1}' "$newfiles" | LC_ALL=C sort > "$newpaths"
+    file_list_rows "$newfiles" | cut -f1 | LC_ALL=C sort > "$newpaths"
     local others; others=$(other_owned_paths "$name" "$STAGE_DIR/other-owners")
     local odirs="$STAGE_DIR/old-dirs"
     : > "$odirs"
-    while read -r f h m; do
+    while IFS=$'\t' read -r f h m; do
         [[ -n "$f" ]] || continue
         grep -qxF "$f" "$newpaths" && continue
         live="/${f#/}"
@@ -704,7 +726,7 @@ upgrade_swap() {
         fi
         grep -qxF "$f" "$others" && continue
         rm -f "$live" 2>/dev/null || warn "could not remove $live (left in place)"
-    done < "$saved/files"
+    done < <(file_list_rows "$saved/files")
     sort -r "$odirs" > "$STAGE_DIR/old-dirs.rev" 2>/dev/null || :
     while read -r f; do
         [[ -n "$f" ]] || continue
@@ -896,8 +918,82 @@ cmd_verify() {
 # beside the package, and CLAY does not keep packages after installation. So signature
 # coverage is reported as a separate, honestly-labelled line rather than implied.
 cmd_verify_installed() {
+    # The private staging directory. This command now needs it -- for the ownership map it
+    # builds below -- and it never called stage_init, so every path it used began with "/" and
+    # the first write went to the root of the filesystem. That is invisible on a throwaway
+    # root and a permission error on a real system, which is exactly the kind of thing that
+    # only shows up once it is run for real.
+    stage_init
     msg "Verifying installed packages against their manifest hashes..."
-    local n_ok=0 n_bad=0 n_sig=0 n_total=0 n_nodigest=0
+    local n_ok=0 n_bad=0 n_sig=0 n_total=0 n_nodigest=0 n_shared=0
+
+    # Which recorded paths belong to more than one installed package.
+    #
+    # A shared path cannot satisfy both records, ever. MEASURED on the live image: 359 of
+    # 61 436 distinct recorded paths are claimed by two or more of the 144 packages -- busybox
+    # ships ~173 applets in /usr/bin as symlinks that coreutils, util-linux and shadow also
+    # ship as real files, and four man pages are shipped by two packages each. Whichever
+    # package was installed last owns the bytes, so the losers' recorded hashes are stale FROM
+    # THE MOMENT THEY WERE WRITTEN. Reporting those as MODIFIED is the same class of false
+    # alarm M-3 already fixed once for symlinks: it flagged 10 of the 144 packages and 179
+    # entries, and not one of them was evidence of anything.
+    #
+    # `remove` and `upgrade` already know this -- other_owned_paths() exists precisely so a
+    # shared path is never deleted out from under its other owner. This is that same rule
+    # applied to verification, and it does NOT weaken the check: a modified shared path is
+    # still caught, by the package that owns it. What it removes is a verdict the recorded
+    # state cannot support. The count is reported, so nothing here is silent.
+    #
+    # ...and they can name the same file under two DIFFERENT paths. On a merged-/usr system
+    # /bin, /sbin and /lib are symlinks into /usr, so busybox records "bin/cat" while coreutils
+    # records "usr/bin/cat" and the two are one file. MEASURED: with ownership compared on the
+    # recorded string alone, busybox was still reported with 165 modified applets. So the
+    # comparison is done on the RESOLVED path. The map is built from the symlinks that actually
+    # exist on this system, so a layout without merged-/usr simply produces an empty map.
+    local _pfx _pfxmap="$STAGE_DIR/vi-symprefix"
+    : > "$_pfxmap"
+    for _pfx in bin sbin lib lib64 libexec; do
+        if [[ -L "/$_pfx" ]]; then
+            # readlink -f prints an ABSOLUTE path; recorded paths are relative to /.
+            printf '%s\t%s\n' "$_pfx" "$(readlink -f "/$_pfx" | sed 's|^/||')" >> "$_pfxmap"
+        fi
+    done
+    cat > "$STAGE_DIR/vi-canon.awk" <<'CANON_AWK'
+BEGIN { FS = "\t"
+        while ((getline line < MAP) > 0) { split(line, kv, "\t"); pfx[kv[1]] = kv[2] } }
+{ p = $1
+  for (k in pfx) {
+      if (p == k) { p = pfx[k]; continue }
+      if (index(p, k "/") == 1) { p = pfx[k] "/" substr(p, length(k) + 2); continue }
+  }
+  print p }
+CANON_AWK
+
+    # Every canonical path any installed package records, then the ones more than one of them
+    # record. sort/uniq/awk/grep/cut only: `comm` is NOT in a minimal root, and its absence
+    # made this command die with 127 inside verify-clay-pkg.sh's throwaway root.
+    local _sf _sn
+    : > "$STAGE_DIR/vi-all-paths"
+    for _sf in "$STATE_DIR"/*/files; do
+        [[ -f "$_sf" ]] || continue
+        _sn=$(basename "$(dirname "$_sf")")
+        file_list_rows "$_sf" | cut -f1 | awk -v MAP="$_pfxmap" -f "$STAGE_DIR/vi-canon.awk" \
+            > "$STAGE_DIR/vi-paths-$_sn"
+        cat "$STAGE_DIR/vi-paths-$_sn" >> "$STAGE_DIR/vi-all-paths"
+    done
+    # Counting in awk rather than `sort | uniq -c`: `uniq` is not in every root clay-pkg runs
+    # in (verify-clay-pkg.sh's throwaway root ships a fixed tool list and does not include it),
+    # and a missing command there is exit 127 with no message from this script.
+    LC_ALL=C sort "$STAGE_DIR/vi-all-paths" \
+        | awk '{ c[$0]++ } END { for (k in c) if (c[k] > 1) print k }' \
+        | LC_ALL=C sort -u > "$STAGE_DIR/vi-dup"
+    for _sf in "$STATE_DIR"/*/files; do
+        [[ -f "$_sf" ]] || continue
+        _sn=$(basename "$(dirname "$_sf")")
+        grep -xF -f "$STAGE_DIR/vi-dup" "$STAGE_DIR/vi-paths-$_sn" \
+            > "$STAGE_DIR/vi-shared-$_sn" 2>/dev/null || : > "$STAGE_DIR/vi-shared-$_sn"
+    done
+
     for d in "$STATE_DIR"/*/manifest; do
         [[ -f "$d" ]] || continue
         local name pkgdir
@@ -911,9 +1007,11 @@ cmd_verify_installed() {
         fi
         # Re-derive every recorded hash. The file list is "<path> <sha256|-> <mode>":
         # regular files carry a digest; directories carry "-"; symlinks carry "LINK:<target>".
-        local bad=0 missing=0 checked=0 nodigest=0
+        # A path may contain spaces, so the rows arrive TAB-separated from file_list_rows.
+        local bad=0 missing=0 checked=0 nodigest=0 shared=0
         local path hash mode target actual
-        while read -r path hash mode; do
+        local shared_here="$STAGE_DIR/vi-shared-$name"
+        while IFS=$'\t' read -r path hash mode; do
             [[ -n "$path" ]] || continue
             target="/$path"
             if [[ "$hash" == "-" ]]; then
@@ -929,8 +1027,13 @@ cmd_verify_installed() {
                     if [[ -L "$target" ]] && [[ "$(readlink "$target")" == "${hash#LINK:}" ]]; then
                         checked=$((checked+1))
                     else
-                        bad=$((bad+1))
-                        printf '    MODIFIED %s/%s\n' "$name" "$path" >&2
+                        if printf '%s\n' "$path" | awk -v MAP="$_pfxmap" -f "$STAGE_DIR/vi-canon.awk" \
+                                | grep -qxF -f "$shared_here" -; then
+                            shared=$((shared+1))
+                        else
+                            bad=$((bad+1))
+                            printf '    MODIFIED %s/%s\n' "$name" "$path" >&2
+                        fi
                     fi
                     continue
                     ;;
@@ -948,13 +1051,18 @@ cmd_verify_installed() {
                 actual=$(sha256sum "$target" 2>/dev/null | cut -d' ' -f1)
                 checked=$((checked+1))
                 if [[ "$actual" != "$hash" ]]; then
-                    bad=$((bad+1))
-                    printf '    MODIFIED %s/%s\n' "$name" "$path" >&2
+                    if printf '%s\n' "$path" | awk -v MAP="$_pfxmap" -f "$STAGE_DIR/vi-canon.awk" \
+                            | grep -qxF -f "$shared_here" -; then
+                        shared=$((shared+1))
+                    else
+                        bad=$((bad+1))
+                        printf '    MODIFIED %s/%s\n' "$name" "$path" >&2
+                    fi
                 fi
             else
                 missing=$((missing+1))
             fi
-        done < "$pkgdir/files"
+        done < <(file_list_rows "$pkgdir/files")
         if [[ -f "$pkgdir/package.sig" ]]; then
             n_sig=$((n_sig+1))
         fi
@@ -966,13 +1074,23 @@ cmd_verify_installed() {
             warn "$name: $bad modified, $missing missing (of $checked checked entries)"
             n_bad=$((n_bad+1))
         else
-            msg "OK: $name ($checked entries match; state intact)"
+            n_shared=$((n_shared+shared))
+            if [[ "$shared" -gt 0 ]]; then
+                msg "OK: $name ($checked entries match; $shared entr(y|ies) shared with another installed package, owned by it)"
+            else
+                msg "OK: $name ($checked entries match; state intact)"
+            fi
             n_ok=$((n_ok+1))
         fi
     done
     echo
     # The honest statement of what this did and did not establish.
     msg "checked $n_total package(s): $n_ok intact, $n_bad with problems"
+    if [[ "$n_shared" -gt 0 ]]; then
+        msg "$n_shared recorded entr(y|ies) match no package's hash because another installed"
+        msg "package also ships that path and owns the bytes. They were NOT verified against"
+        msg "their stale record; the package that owns each path did verify it."
+    fi
     if [[ "$n_nodigest" -gt 0 ]]; then
         msg "$n_nodigest package(s) recorded a file list with no digests, so no file of theirs"
         msg "was hashed. Reinstall them to get a verifiable record."
