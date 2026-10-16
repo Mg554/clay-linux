@@ -424,10 +424,11 @@ repo_state() {   # one digest over the whole repository directory
 # Build a fixture package with mkpkg.sh (the project's real signer, real .clay + .sig).
 # The fifth argument is how many random bytes to pad the payload with: the fixtures have to fit
 # under the 4096 byte ceiling this section runs the server with, except the one that must not.
-mkfixture() {    # <name> <version> <deps> <stagedir> [padbytes] -> path of the .clay
-    local name="$1" ver="$2" deps="$3" dir="$4" pad="${5:-0}" out="$work/$1-$2-x86_64.clay"
+mkfixture() {    # <name> <version> <deps> <stagedir> [padbytes] [marker] -> path of the .clay
+    local name="$1" ver="$2" deps="$3" dir="$4" pad="${5:-0}" marker="${6:-$1 $2}"
+    local out="$work/$1-$2-x86_64.clay"
     rm -rf "$dir"; mkdir -p "$dir/usr/bin" "$dir/usr/share"
-    printf '#!/bin/sh\necho %s %s\n' "$name" "$ver" > "$dir/usr/bin/$name"
+    printf '#!/bin/sh\necho %s\n' "$marker" > "$dir/usr/bin/$name"
     chmod 755 "$dir/usr/bin/$name"
     # Random bytes, so "oversize" means oversize AFTER compression rather than before it.
     if [ "$pad" -gt 0 ]; then head -c "$pad" /dev/urandom > "$dir/usr/share/$name-blob"; fi
@@ -476,16 +477,28 @@ done
 kill "$nopid" 2>/dev/null; wait "$nopid" 2>/dev/null || true
 
 # --- 14b) a writable server with no trusted keyring must not start either -------
+# Started in the background and polled rather than run in the foreground: a server that does
+# NOT refuse has to be killable, and a foreground `server` would hang this gate forever
+# instead of failing it. That is exactly what the pre-M5 server does with these variables.
 p=$((40000 + RANDOM % 10000))
 CLAY_REPO_PKGS="$repo" CLAY_REPO_ADDR="127.0.0.1:$p" CLAY_REPO_API_KEY="verify-secret" \
     CLAY_REPO_TRUSTED_KEYS="$work/no-such-keyring" \
-    "$bin" > "$work/nokeys.log" 2>&1 || true
-if grep -q 'keyring' "$work/nokeys.log"; then
+    "$bin" > "$work/nokeys.log" 2>&1 &
+nopid=$!
+refused=no
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if ! kill -0 "$nopid" 2>/dev/null; then refused=yes; break; fi
+    sleep 0.3
+done
+if [ "$refused" = yes ] && grep -q 'keyring' "$work/nokeys.log"; then
     ok "an empty trusted keyring stops the server" \
        "every upload would be unverifiable: $(head -1 "$work/nokeys.log" | cut -c1-70)…"
 else
-    bad "an empty trusted keyring stops the server" "$(tail -1 "$work/nokeys.log")"
+    kill "$nopid" 2>/dev/null; wait "$nopid" 2>/dev/null || true
+    bad "an empty trusted keyring stops the server" \
+        "it kept running with no key to verify an upload against"
 fi
+wait "$nopid" 2>/dev/null || true
 
 # --- 14c) the negative cases, against a read-write server with a small ceiling --
 port=$((40000 + RANDOM % 10000))
@@ -533,21 +546,31 @@ post_accept() {   # <code> <what> <body>
     fi
 }
 
-# The fixture the step-7 upload already published. Re-uploading it must be refused and must not
-# change a single byte of it.
+# A DIFFERENT package claiming a name-version the repository already holds. Re-uploading the
+# published file itself would prove nothing: a server that happily rewrites it with identical
+# bytes would still pass a sha256 comparison, and that server is exactly the one this rule is
+# about. So the second upload carries different content under the same name-version.
 pubpkg="$work/verify-repo-upload-1.0-x86_64.clay"
-pubsum_before=$(sha256sum -- "$pubpkg" | cut -d' ' -f1)
+pubsum_before=$(sha256sum -- "$repo/verify-repo-upload-1.0-x86_64.clay" | cut -d' ' -f1)
+impostor=$(mkfixture "verify-repo-upload" "1.0" "" "$work/stage-impostor" 0 "IMPOSTOR")
+if cmp -s "$impostor" "$repo/verify-repo-upload-1.0-x86_64.clay"; then
+    bad "the overwrite fixture is a distinct package" \
+        "it is byte-identical to the published one, so the 409 case would be vacuous"
+else
+    ok "the overwrite fixture is a distinct package" "same name-version, different bytes"
+fi
 before=$(repo_state)
 code=$(curl -sS -o "$work/dup.json" -w '%{http_code}' \
     -H "Authorization: Bearer verify-secret" \
-    -F "package=@$pubpkg" \
-    -F "signature=@$work/verify-repo-upload-1.0-x86_64.clay.sig" \
+    -F "package=@$impostor" \
+    -F "signature=@$impostor.sig" \
     "http://127.0.0.1:$port/api/upload" || true)
 post_upload "$code" "an existing name-version is refused" 409 "$work/dup.json"
 if [ "$(sha256sum -- "$repo/verify-repo-upload-1.0-x86_64.clay" | cut -d' ' -f1)" = "$pubsum_before" ]; then
     ok "the published package was not overwritten" "sha256 unchanged after the 409"
 else
-    bad "the published package was not overwritten" "the bytes changed"
+    bad "the published package was not overwritten" \
+        "sha256 went $pubsum_before -> $(sha256sum -- "$repo/verify-repo-upload-1.0-x86_64.clay" | cut -d' ' -f1)"
 fi
 
 # Oversize -> 413. The fixture is ~64 KiB of random bytes against a 4096 byte ceiling.
