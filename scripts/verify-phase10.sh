@@ -34,6 +34,14 @@ pass=0; fail=0
 ok() { printf 'PASS  %-45s %s\n' "$1" "$2"; pass=$((pass+1)); }
 bad() { printf 'FAIL  %-45s %s\n' "$1" "$2"; fail=$((fail+1)); }
 
+# Progress line for the host operator. This was CALLED at the QEMU-launch point but never
+# DEFINED anywhere in the script, so under `set -eu` the boot step died with
+#     scripts/verify-phase10.sh: line 51: say: command not found
+# and exit 127 -- after the 4.9 GB disposable copy had been made and before QEMU ever
+# started. A progress printer is not a safety control, but a missing one must not be able to
+# abort the run.
+say() { printf '==> %s\n' "$*"; }
+
 # 1) Repository config exists in image
 [[ -f "$project_root/rootfs/etc/clay/repos.conf" ]] && ok "host: repos.conf exists" "in rootfs/etc/clay/" || bad "host: repos.conf missing" ""
 
