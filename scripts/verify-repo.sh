@@ -18,7 +18,11 @@ set -eu
 export LC_ALL=C
 
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-server_dir="$project_root/src/clay-repo-server"
+# CLAY_REPO_SERVER_DIR points this gate at a different clay-repo-server source tree, which is
+# how the mutation check is run: the pre-M5 server is extracted with `git show <rev>:` into the
+# scratch directory and the SAME gate is pointed at it, so what fails is this gate and not a
+# reduced copy of it. It defaults to the tree, so a plain run still measures the tree.
+server_dir="${CLAY_REPO_SERVER_DIR:-$project_root/src/clay-repo-server}"
 bin=${TMPDIR:-/tmp}/verify-repo-server
 work=$(mktemp -d)
 trap 'kill ${srv_pid:-} 2>/dev/null || true; rm -rf "$work" "$bin"' EXIT
@@ -50,19 +54,61 @@ bash "$project_root/scripts/mkpkg.sh" "$stage" verify-repo-tool 1.0 \
     && ok "fixture package signed" ".sig exists" || bad "fixture package signed" "no .sig"
 
 # --- 3) Start the server (read-write, API key set) ---------------------------
+# The trusted keyring the upload path verifies against. A server that accepts uploads must have
+# one: refusing to start without it is half of the H-2 fix. The key is COPIED as a .pub out of
+# keys/ so the server process is never pointed at the directory that holds private keys.
+keyring="$work/trusted-keys"
+mkdir -p "$keyring"
+cp "$project_root/keys/clay-release-ed25519.pub" "$keyring/"
+
 port=$((40000 + RANDOM % 10000))
 CLAY_REPO_PKGS="$repo" \
 CLAY_REPO_ADDR="127.0.0.1:$port" \
 CLAY_REPO_API_KEY="verify-secret" \
+CLAY_REPO_TRUSTED_KEYS="$keyring" \
 "$bin" > "$work/server.log" 2>&1 &
 srv_pid=$!
 sleep 1
+if ! kill -0 "$srv_pid" 2>/dev/null; then
+    bad "server started" "it exited: $(tail -2 "$work/server.log")"
+    printf '\n%d passed, %d failed\n' "$pass" "$fail"
+    echo "PHASE 11 REPO SERVER FAILED"
+    exit 1
+fi
 
 # --- 4) /health --------------------------------------------------------------
 if curl -fsS "http://127.0.0.1:$port/health" | grep -q '"status":"ok"'; then
     ok "/health" "returns {status:ok}"
 else
     bad "/health" "no ok response"
+fi
+
+# The upload ceiling has to admit the largest package that actually exists, or that package
+# could never be published. Compared against packages/ itself rather than against a number
+# written in a comment: gcc-15.3.0-x86_64.clay is the largest thing CLAY builds, and it is
+# the file that decides this. /health publishes the ceiling the server is really using.
+largest=$(ls -l "$project_root"/packages/*.clay 2>/dev/null | awk '{ if ($5 > m) m = $5 } END { print m+0 }')
+health=$(curl -fsS "http://127.0.0.1:$port/health")
+ceiling=$(printf '%s' "$health" | sed -n 's/.*"max_upload_bytes":\([0-9]*\).*/\1/p')
+if [ -n "$largest" ] && [ "${ceiling:-0}" -ge "$largest" ] 2>/dev/null; then
+    ok "upload ceiling covers the largest package" \
+       "limit ${ceiling}B >= packages/gcc* largest ${largest}B"
+else
+    bad "upload ceiling covers the largest package" \
+       "server reports ${ceiling:-none}, packages/ largest is ${largest:-none}"
+fi
+# The four timeouts are published so this can be measured rather than read out of the source.
+# The check is per key, because Go marshals a map with sorted keys and the order is not the one
+# written here.
+missing=""
+for t in read_header read write idle; do
+    printf '%s' "$health" | grep -qE "\"$t\":[0-9]*[1-9]" || missing="$missing $t"
+done
+if [ -z "$missing" ]; then
+    ok "the server publishes its timeouts" \
+       "$(printf '%s' "$health" | sed -n 's/.*"timeouts_seconds":{\(.*\)}.*/\1/p')"
+else
+    bad "the server publishes its timeouts" "no positive value for:$missing -- $health"
 fi
 
 # --- 5) /index.txt -----------------------------------------------------------
@@ -193,31 +239,48 @@ fi
 
 # Every row of the pin table in docs/versions.md must be parseable by
 # scripts/fetch-sources.sh. That script skips any row whose package-name column
-# fails ^[a-z0-9]+$, and it skips it SILENTLY -- so a hyphenated name such as
-# "json-glib" produces a source that is never downloaded, never hashed, and never
-# reported missing. The pin then quietly stops being enforced, and the build fails
-# much later for an unrelated-looking reason. Caught here instead.
+# fails its own pattern, and it skips it SILENTLY -- so a name it does not accept
+# produces a source that is never downloaded, never hashed, and never reported
+# missing. The pin then quietly stops being enforced, and the build fails much
+# later for an unrelated-looking reason. Caught here instead.
 #
-# The convention that avoids it: strip separators from the package name and keep
-# them only in the filename column -- "alsalib" / alsa-lib-1.2.16.tar.bz2, "sdlib" /
-# systemd-257.13.tar.gz, "jsonc" / json-c-0.19.tar.gz.
-badpins=""
-nchecked=0
-while IFS='|' read -r _ raw_pkg _ver _file raw_sha _rest; do
-    pkg=$(printf '%s' "$raw_pkg" | awk '{$1=$1};1')
-    sha=$(printf '%s' "$raw_sha" | awk '{$1=$1};1')
-    # Only rows carrying a real pinned sha256 are pin rows. docs/versions.md also
-    # contains a "Host build prerequisites" table whose first column is an item
-    # name ("OS", "compiler", ...), and matching on the name alone swept that in.
-    [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || continue
-    nchecked=$((nchecked + 1))
-    [[ "$pkg" =~ ^[a-z0-9]+$ ]] || badpins="$badpins $pkg"
-done < "$project_root/docs/versions.md"
-[ "$nchecked" -gt 0 ] || badpins=" (no pin rows were recognised at all -- the parser and this check have diverged)"
-if [ -z "$badpins" ]; then
-    ok "pin table names" "all $nchecked pin rows in docs/versions.md are parser-safe [a-z0-9]+"
+# The pattern is READ OUT OF scripts/fetch-sources.sh rather than restated here.
+# It used to be restated as ^[a-z0-9]+$, which fetch-sources.sh no longer uses: it was
+# corrected to accept hyphens (hyphens are legal in package names -- wireless-regdb, xdg-*,
+# lib-*), and this check was not corrected with it, so it reported a defect that had already
+# been fixed on the other side. A check that restates its subject's rule is exactly the kind
+# that drifts; this one cannot, and if the extraction below stops working it FAILS rather than
+# quietly passing everything.
+pin_re=$(sed -n 's/.*=~ \(.*\) \]\] *|| continue.*/\1/p' "$project_root/scripts/fetch-sources.sh" | head -1)
+if [ -z "$pin_re" ]; then
+    bad "pin table names" "could not read the parser's own pattern out of scripts/fetch-sources.sh"
 else
-    bad "pin table names" "fetch-sources.sh would silently skip:$badpins"
+    badpins=""
+    nchecked=0
+    while IFS='|' read -r _ raw_pkg _ver _file raw_sha _rest; do
+        pkg=$(printf '%s' "$raw_pkg" | awk '{$1=$1};1')
+        sha=$(printf '%s' "$raw_sha" | awk '{$1=$1};1')
+        # Only rows carrying a real pinned sha256 are pin rows. docs/versions.md also
+        # contains a "Host build prerequisites" table whose first column is an item
+        # name ("OS", "compiler", ...), and matching on the name alone swept that in.
+        [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || continue
+        nchecked=$((nchecked + 1))
+        [[ "$pkg" =~ $pin_re ]] || badpins="$badpins $pkg"
+    done < "$project_root/docs/versions.md"
+    [ "$nchecked" -gt 0 ] || badpins=" (no pin rows were recognised at all -- the parser and this check have diverged)"
+    # The control: the extracted pattern must actually accept the hyphenated names it is
+    # there to accept and reject a name the parser could not use. Without this the check
+    # would also pass if the extraction returned something that matches everything.
+    if [[ "wireless-regdb" =~ $pin_re && ! "Not A Package" =~ $pin_re ]]; then
+        ok "pin table names" \
+           "all $nchecked pin rows in docs/versions.md match fetch-sources.sh's own /$pin_re/"
+    else
+        bad "pin table names" \
+            "the pattern read out of fetch-sources.sh (/$pin_re/) does not behave like a package-name parser"
+    fi
+    if [ -n "$badpins" ]; then
+        bad "pin table names" "fetch-sources.sh would silently skip:$badpins"
+    fi
 fi
 
 # rootfs/ is SITE POLICY. It holds the handful of files a distro owns rather than
@@ -235,22 +298,38 @@ fi
 # So: every file in a rootfs/ directory that mirrors a package-owned path must be
 # CLAY's own. Naming them *clay* is the convention the two real files already
 # follow, which makes the check a name test rather than a heuristic.
+#
+# Only TRACKED files are scanned, and that is the whole correction. /rootfs/ is in .gitignore
+# because "the driver live-installs every package into it", so on any machine where a build has
+# run that directory legitimately contains the package's own files. MEASURED here: 38 files sit
+# in rootfs/usr/lib/udev/rules.d/, of which 2 are tracked CLAY policy (70-clay-devices.rules,
+# 90-clay-seat.rules) and 36 are untracked build output; `diff -rq` against the copy inside
+# packages/udev-257.13-x86_64.clay reports the 35 udev ones byte-identical, and the last one is
+# from libinput. The previous version of this check read the filesystem, so it failed on build
+# output -- which makes it a check that can never pass in a built tree, and a check that always
+# fails is not a stricter check, it is an absent one. What it still guards is the leak that
+# matters and that .gitignore cannot express (the whole directory is ignored): package content
+# COMMITTED to rootfs/, which is the only version of this defect anyone else could inherit.
 strays=""
-for d in "$project_root/rootfs/usr/lib/udev/rules.d" \
-         "$project_root/rootfs/etc/sway/config.d"; do
-    [ -d "$d" ] || continue
-    for f in "$d"/*; do
-        [ -e "$f" ] || continue
-        case "$(basename "$f")" in
-            *clay*|*sway*|*portals*) : ;;
-            *) strays="$strays ${f#"$project_root"/}" ;;
-        esac
-    done
+site_files="$work/site-policy-files"
+: > "$site_files"
+for d in rootfs/usr/lib/udev/rules.d rootfs/etc/sway/config.d; do
+    git -C "$project_root" ls-files -- "$d" >> "$site_files" || true
 done
-if [ -z "$strays" ]; then
-    ok "rootfs site policy" "no package content leaked into rootfs/ overlay dirs"
+nscanned=$(wc -l < "$site_files")
+while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    case "$(basename "$rel")" in
+        *clay*|*sway*|*portals*) : ;;
+        *) strays="$strays $rel" ;;
+    esac
+done < "$site_files"
+if [ -z "$strays" ] && [ "$nscanned" -gt 0 ]; then
+    ok "rootfs site policy" \
+       "$nscanned tracked file(s) in the two overlay dirs, all CLAY's own"
 else
-    bad "rootfs site policy" "package files under rootfs/ (should be packages):$strays"
+    bad "rootfs site policy" \
+        "package files tracked under rootfs/ (should be packages):${strays:- (and $nscanned were scanned)}"
 fi
 
 # --- the boot path must still start its services ------------------------------------
@@ -326,6 +405,297 @@ else
     fi
     rm -f "$tmpbody"
 fi
+
+# --- 14) H-2: the server must fail closed, and a refusal must leave no trace ----
+#
+# Everything above proves the happy path works. Everything below drives the real binary and
+# asserts the refusal AND that the repository directory is byte-for-byte what it was before the
+# attempt. The directory state is a digest over every file's NAME, SIZE and sha256, not over the
+# one file the attempt was about: a refusal that leaves a temp file behind is a refusal that can
+# be resumed into a corrupt repository, and a leftover temp file is invisible to any check that
+# looks only at the published name.
+
+repo_state() {   # one digest over the whole repository directory
+    ( cd "$repo" && ls -A | LC_ALL=C sort | while IFS= read -r f; do
+        printf '%s %s\n' "$f" "$(sha256sum -- "$f" | cut -d' ' -f1)"
+    done ) | sha256sum | cut -d' ' -f1
+}
+
+# Build a fixture package with mkpkg.sh (the project's real signer, real .clay + .sig).
+# The fifth argument is how many random bytes to pad the payload with: the fixtures have to fit
+# under the 4096 byte ceiling this section runs the server with, except the one that must not.
+mkfixture() {    # <name> <version> <deps> <stagedir> [padbytes] -> path of the .clay
+    local name="$1" ver="$2" deps="$3" dir="$4" pad="${5:-0}" out="$work/$1-$2-x86_64.clay"
+    rm -rf "$dir"; mkdir -p "$dir/usr/bin" "$dir/usr/share"
+    printf '#!/bin/sh\necho %s %s\n' "$name" "$ver" > "$dir/usr/bin/$name"
+    chmod 755 "$dir/usr/bin/$name"
+    # Random bytes, so "oversize" means oversize AFTER compression rather than before it.
+    if [ "$pad" -gt 0 ]; then head -c "$pad" /dev/urandom > "$dir/usr/share/$name-blob"; fi
+    bash "$project_root/scripts/mkpkg.sh" "$dir" "$name" "$ver" "$deps" "$out" >/dev/null 2>&1 \
+        || bad "fixture $name-$ver" "mkpkg.sh failed"
+    printf '%s' "$out"
+}
+
+# --- 14a) an empty API key must stop the server from starting at all ------------
+kill "$srv_pid" 2>/dev/null; wait "$srv_pid" 2>/dev/null || true; sleep 1
+p=$((40000 + RANDOM % 10000))
+CLAY_REPO_PKGS="$repo" CLAY_REPO_ADDR="127.0.0.1:$p" \
+    "$bin" > "$work/nokey.log" 2>&1 &
+nopid=$!
+refused=no
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if ! kill -0 "$nopid" 2>/dev/null; then refused=yes; break; fi
+    sleep 0.3
+done
+if [ "$refused" = yes ] && grep -q 'CLAY_REPO_API_KEY' "$work/nokey.log"; then
+    ok "an empty API key stops the server" \
+       "rc!=0: $(head -1 "$work/nokey.log" | cut -c1-70)…"
+else
+    kill "$nopid" 2>/dev/null; wait "$nopid" 2>/dev/null || true
+    bad "an empty API key stops the server" \
+        "it kept running, so anyone could upload: $(tail -1 "$work/nokey.log")"
+fi
+wait "$nopid" 2>/dev/null || true
+
+# ...and read-only is the ONLY configuration in which an empty key is allowed.
+p=$((40000 + RANDOM % 10000))
+CLAY_REPO_PKGS="$repo" CLAY_REPO_ADDR="127.0.0.1:$p" CLAY_REPO_READONLY="true" \
+    "$bin" > "$work/nokey-ro.log" 2>&1 &
+nopid=$!
+ro_started=no
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if curl -fsS --max-time 1 "http://127.0.0.1:$p/health" 2>/dev/null | grep -q '"status":"ok"'; then
+        ro_started=yes; break
+    fi
+    kill -0 "$nopid" 2>/dev/null || break
+    sleep 0.3
+done
+[ "$ro_started" = yes ] \
+    && ok "read-only needs no API key" "starts and serves /health" \
+    || bad "read-only needs no API key" "refused to start: $(tail -1 "$work/nokey-ro.log")"
+kill "$nopid" 2>/dev/null; wait "$nopid" 2>/dev/null || true
+
+# --- 14b) a writable server with no trusted keyring must not start either -------
+p=$((40000 + RANDOM % 10000))
+CLAY_REPO_PKGS="$repo" CLAY_REPO_ADDR="127.0.0.1:$p" CLAY_REPO_API_KEY="verify-secret" \
+    CLAY_REPO_TRUSTED_KEYS="$work/no-such-keyring" \
+    "$bin" > "$work/nokeys.log" 2>&1 || true
+if grep -q 'keyring' "$work/nokeys.log"; then
+    ok "an empty trusted keyring stops the server" \
+       "every upload would be unverifiable: $(head -1 "$work/nokeys.log" | cut -c1-70)…"
+else
+    bad "an empty trusted keyring stops the server" "$(tail -1 "$work/nokeys.log")"
+fi
+
+# --- 14c) the negative cases, against a read-write server with a small ceiling --
+port=$((40000 + RANDOM % 10000))
+CLAY_REPO_PKGS="$repo" \
+CLAY_REPO_ADDR="127.0.0.1:$port" \
+CLAY_REPO_API_KEY="verify-secret" \
+CLAY_REPO_TRUSTED_KEYS="$keyring" \
+CLAY_REPO_MAX_UPLOAD=4096 \
+"$bin" > "$work/server-neg.log" 2>&1 &
+srv_pid=$!
+sleep 1
+if ! kill -0 "$srv_pid" 2>/dev/null; then
+    bad "read-write server started" "exited: $(tail -2 "$work/server-neg.log")"
+else
+    ok "read-write server started" "api key + keyring + a 4096 byte ceiling"
+fi
+
+post_upload() {   # <code> <what> <expected-code> <body>
+    if [ "$1" = "$3" ]; then
+        if [ "$(repo_state)" = "$before" ]; then
+            ok "$2" "$3, repository directory byte-identical"
+        else
+            bad "$2" "$3 but the repository directory changed"
+        fi
+    else
+        bad "$2" "got http=$1, want $3: $(head -c 120 "$4" 2>/dev/null)"
+    fi
+}
+
+# The one case where the directory MUST change: a signed, non-conflicting upload. It must gain
+# exactly the package and its signature, and no temp file.
+post_accept() {   # <code> <what> <body>
+    if [ "$1" != "200" ]; then
+        bad "$2" "got http=$1, want 200: $(head -c 120 "$3" 2>/dev/null)"
+        return
+    fi
+    local gained stray
+    gained=$( cd "$repo" && ls -A | LC_ALL=C sort | while IFS= read -r f; do
+        printf '%s %s\n' "$f" "$(sha256sum -- "$f" | cut -d' ' -f1)"; done )
+    stray=$(printf '%s\n' "$gained" | grep 'clay-upload' || true)
+    if [ -z "$stray" ] && [ "$(printf '%s\n' "$gained" | wc -l)" -ge 2 ]; then
+        ok "$2" "200, published with no temp file left"
+    else
+        bad "$2" "200 but the directory holds:$(printf '%s\n' "$gained" | tr '\n' ' ')"
+    fi
+}
+
+# The fixture the step-7 upload already published. Re-uploading it must be refused and must not
+# change a single byte of it.
+pubpkg="$work/verify-repo-upload-1.0-x86_64.clay"
+pubsum_before=$(sha256sum -- "$pubpkg" | cut -d' ' -f1)
+before=$(repo_state)
+code=$(curl -sS -o "$work/dup.json" -w '%{http_code}' \
+    -H "Authorization: Bearer verify-secret" \
+    -F "package=@$pubpkg" \
+    -F "signature=@$work/verify-repo-upload-1.0-x86_64.clay.sig" \
+    "http://127.0.0.1:$port/api/upload" || true)
+post_upload "$code" "an existing name-version is refused" 409 "$work/dup.json"
+if [ "$(sha256sum -- "$repo/verify-repo-upload-1.0-x86_64.clay" | cut -d' ' -f1)" = "$pubsum_before" ]; then
+    ok "the published package was not overwritten" "sha256 unchanged after the 409"
+else
+    bad "the published package was not overwritten" "the bytes changed"
+fi
+
+# Oversize -> 413. The fixture is ~64 KiB of random bytes against a 4096 byte ceiling.
+big=$(mkfixture "verify-repo-big" "1.0" "" "$work/stage-big" 65536)
+before=$(repo_state)
+code=$(curl -sS -o "$work/big.json" -w '%{http_code}' \
+    -H "Authorization: Bearer verify-secret" \
+    -F "package=@$big" -F "signature=@$big.sig" \
+    "http://127.0.0.1:$port/api/upload" || true)
+post_upload "$code" "an oversize upload is refused" 413 "$work/big.json"
+
+# No signature at all -> 400.
+nosig=$(mkfixture "verify-repo-nosig" "1.0" "" "$work/stage-nosig")
+before=$(repo_state)
+code=$(curl -sS -o "$work/nosig.json" -w '%{http_code}' \
+    -H "Authorization: Bearer verify-secret" \
+    -F "package=@$nosig" \
+    "http://127.0.0.1:$port/api/upload" || true)
+post_upload "$code" "an upload with no signature is refused" 400 "$work/nosig.json"
+
+# A signature by a key CLAY does not trust -> 400.
+#
+# The project's own untrusted test key, the same one verify-package-signatures.sh and
+# verify-clay-pkg.sh use. Only openssl reads it; nothing here prints key material. The CONTROL
+# comes first: that signature really does verify against its own public key, so the 400 below can
+# only be about TRUST and not about a signature that happens to be corrupt.
+untrusted_key="$project_root/keys/clay-untrusted-test-ed25519.pem"
+if [ ! -f "$untrusted_key" ]; then
+    openssl genpkey -algorithm ed25519 -out "$untrusted_key" 2>/dev/null \
+        && chmod 0600 "$untrusted_key"
+fi
+badsig=$(mkfixture "verify-repo-badsig" "1.0" "" "$work/stage-badsig")
+printf 'clay-package-v1 %s' "$(sha256sum -- "$badsig" | cut -d' ' -f1)" > "$work/u.msg"
+openssl pkey -in "$untrusted_key" -pubout -out "$work/untrusted.pub" 2>/dev/null
+openssl pkeyutl -sign -inkey "$untrusted_key" -rawin -in "$work/u.msg" \
+    -out "$badsig.sig" 2>/dev/null
+if openssl pkeyutl -verify -pubin -inkey "$work/untrusted.pub" -rawin -in "$work/u.msg" \
+        -sigfile "$badsig.sig" >/dev/null 2>&1; then
+    ok "control: the untrusted signature is genuine" "so the refusal below is about trust"
+else
+    bad "control: the untrusted signature is genuine" "control broken"
+fi
+before=$(repo_state)
+code=$(curl -sS -o "$work/badsig.json" -w '%{http_code}' \
+    -H "Authorization: Bearer verify-secret" \
+    -F "package=@$badsig" -F "signature=@$badsig.sig" \
+    "http://127.0.0.1:$port/api/upload" || true)
+post_upload "$code" "an untrusted signature is refused" 400 "$work/badsig.json"
+rm -f "$work/u.msg" "$work/untrusted.pub"
+
+# A tampered payload carrying the genuine signature -> 400. The signature is valid for the
+# bytes mkpkg.sh signed; the bytes uploaded are not. One byte is flipped inside the compressed
+# stream, which is exactly the substitution an attacker makes, and the signature covers the
+# file's sha256 so the server must refuse it before it ever tries to open it as an archive.
+tamp=$(mkfixture "verify-repo-tamper" "1.0" "" "$work/stage-tamper")
+cp "$tamp" "$work/verify-repo-tampered-1.0-x86_64.clay"
+cp "$tamp.sig" "$work/verify-repo-tampered-1.0-x86_64.clay.sig"
+printf 'X' | dd of="$work/verify-repo-tampered-1.0-x86_64.clay" bs=1 seek=200 \
+    conv=notrunc status=none
+if cmp -s "$tamp" "$work/verify-repo-tampered-1.0-x86_64.clay"; then
+    bad "the tamper fixture is identical to the genuine package" "the 400 case would be vacuous"
+else
+    ok "the tamper fixture differs from the genuine package" "one byte flipped at offset 200"
+fi
+before=$(repo_state)
+code=$(curl -sS -o "$work/tamper.json" -w '%{http_code}' \
+    -H "Authorization: Bearer verify-secret" \
+    -F "package=@$work/verify-repo-tampered-1.0-x86_64.clay" \
+    -F "signature=@$work/verify-repo-tampered-1.0-x86_64.clay.sig" \
+    "http://127.0.0.1:$port/api/upload" || true)
+post_upload "$code" "a tampered payload with a real .sig is refused" 400 "$work/tamper.json"
+
+# --- 14d) the index: deps from the manifest, newest version numerically --------
+dep_pkg=$(mkfixture "verify-repo-deps" "1.0" "libfoo,libbar" "$work/stage-deps")
+before=$(repo_state)
+code=$(curl -sS -o "$work/deps.json" -w '%{http_code}' \
+    -H "Authorization: Bearer verify-secret" \
+    -F "package=@$dep_pkg" -F "signature=@$dep_pkg.sig" \
+    "http://127.0.0.1:$port/api/upload" || true)
+post_accept "$code" "a signed package with deps is accepted" "$work/deps.json"
+if curl -fsS "http://127.0.0.1:$port/index.txt" \
+    | grep -q '^verify-repo-deps|1.0|x86_64|libfoo,libbar|'; then
+    ok "index deps come from the package manifest" \
+       "field 4 = $(curl -fsS "http://127.0.0.1:$port/index.txt" | grep '^verify-repo-deps|' | cut -d'|' -f4)"
+else
+    bad "index deps come from the package manifest" \
+       "$(curl -fsS "http://127.0.0.1:$port/index.txt" | grep '^verify-repo-deps|' || echo 'no row')"
+fi
+
+# 9.2 and 10.0 of the same package: a byte compare would advertise 9.2 as the newest.
+v92=$(mkfixture "verify-repo-order" "9.2" "" "$work/stage-92")
+v100=$(mkfixture "verify-repo-order" "10.0" "" "$work/stage-100")
+for v in "$v92" "$v100"; do
+    curl -sS -o /dev/null -H "Authorization: Bearer verify-secret" \
+        -F "package=@$v" -F "signature=@$v.sig" \
+        "http://127.0.0.1:$port/api/upload" >/dev/null
+done
+if row=$(curl -fsS "http://127.0.0.1:$port/index.txt" | grep '^verify-repo-order|'); then
+    if [ "$(printf '%s' "$row" | cut -d'|' -f2)" = "10.0" ]; then
+        ok "the index orders versions numerically" "9.2 and 10.0 both published, index says 10.0"
+    else
+        bad "the index orders versions numerically" "index says $(printf '%s' "$row" | cut -d'|' -f2)"
+    fi
+else
+    bad "the index orders versions numerically" "no row for verify-repo-order"
+fi
+
+# The URL clay-pkg consumes, and the .sig it derives from it by appending ".sig".
+if row=$(curl -fsS "http://127.0.0.1:$port/index.txt" | grep '^verify-repo-deps|'); then
+    url=$(printf '%s' "$row" | cut -d'|' -f7)
+    if [ "$url" = "/packages/verify-repo-deps-1.0-x86_64.clay" ]; then
+        ok "the index URL is the one clay-pkg resolves" "field 7 = $url"
+    else
+        bad "the index URL is the one clay-pkg resolves" "field 7 = $url"
+    fi
+    if curl -fsS "http://127.0.0.1:$port$url.sig" -o "$work/url.sig" \
+        && cmp -s "$work/url.sig" "$dep_pkg.sig"; then
+        ok "\$url.sig is served beside the package" "byte identical to the uploaded .sig"
+    else
+        bad "\$url.sig is served beside the package" "the URL clay-pkg derives does not resolve"
+    fi
+fi
+
+# --- 14e) an in-progress upload is not reachable ------------------------------
+# A temp file from an interrupted upload lives in the served directory by design (that is what
+# makes the publish atomic), so the download path has to refuse it explicitly.
+tmpf="$repo/.clay-upload-leftover"
+printf 'half a package\n' > "$tmpf"
+if curl -fsS --max-time 5 "http://127.0.0.1:$port/packages/.clay-upload-leftover" >/dev/null 2>&1; then
+    bad "an in-progress upload is not downloadable" "the temp file was served"
+else
+    ok "an in-progress upload is not downloadable" "refused, as a dotfile"
+fi
+if curl -fsS --max-time 5 "http://127.0.0.1:$port/index.txt" 2>/dev/null | grep -q 'clay-upload'; then
+    bad "an in-progress upload is not indexed" "a temp file appeared in the index"
+else
+    ok "an in-progress upload is not indexed" ""
+fi
+rm -f "$tmpf"
+
+# A directory listing of the whole repository is not a feature of an index endpoint.
+if curl -fsS --max-time 5 "http://127.0.0.1:$port/packages/" 2>/dev/null | grep -qi 'directory listing'; then
+    bad "the download path serves no directory listing" "it answered with one"
+else
+    ok "the download path serves no directory listing" ""
+fi
+
+kill "$srv_pid" 2>/dev/null; wait "$srv_pid" 2>/dev/null || true
 
 # --- verdict ----------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
