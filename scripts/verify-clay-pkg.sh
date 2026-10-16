@@ -688,6 +688,66 @@ if [ ! -e "$root/tmp/clay-m4-tool-1.1-x86_64.clay" ] && [ ! -e "$root/tmp/clay-m
     ok "no <name>-<ver>.clay was ever left in /tmp" ""
 else bad "no <name>-<ver>.clay was ever left in /tmp" "found in the root's /tmp"; fi
 
+# ================================================================= 18. the recorded file list
+# Two defects that made `clay-pkg verify-installed` impossible to pass on a healthy system, and
+# that no existing check could see: both need a package whose recorded file list has a shape the
+# old reader silently mangled, and the suite had no such package.
+#
+# MEASURED on the live image before the fix: cmake reported 23 and setuptools 3 MISSING files
+# that exist and are shipped by the package -- 26 paths containing a space -- and 9 packages
+# reported 179 MODIFIED files that are owned by another installed package.
+sec "18. paths with spaces, and paths two packages share (M6)"
+
+m6mk() {   # <name> <path-with-or-without-spaces> <content>
+    local n="$1" p="$2" c="$3"
+    local stg="$fix/stage-$n"
+    rm -rf "$stg"; mkdir -p "$stg/$(dirname "$p")"
+    printf '%s\n' "$c" > "$stg/$p"
+    chmod 644 "$stg/$p"
+    bash "$project_root/scripts/mkpkg.sh" "$stg" "$n" 1.0 "" "$fix/$n-1.0-x86_64.clay" >/dev/null 2>&1 \
+        || bad "fixture $n" "mkpkg.sh failed"
+}
+m6mk m6-spaces      "usr/share/m6 dir/a file with spaces.txt" "spaces"
+m6mk m6-shared-win  "usr/share/m6-shared/data.txt"            "the winner"
+m6mk m6-shared-lose "usr/share/m6-shared/data.txt"            "the loser"
+for pf in m6-spaces m6-shared-win m6-shared-lose; do
+    clay install "$fix/$pf-1.0-x86_64.clay" >/dev/null 2>&1
+done
+clay verify-installed; dump <<< "$OUT"
+
+# 1. A recorded path containing spaces must be VERIFIED, not reported missing.
+if grep -q "^OK: m6-spaces " <<< "$OUT" && ! grep -qE "^(WARN: m6-spaces| +MODIFIED m6-spaces)" <<< "$OUT"; then
+    ok "a recorded path containing spaces is verified, not reported missing" \
+       "$(grep -m1 '^OK: m6-spaces' <<< "$OUT")"
+else
+    bad "a recorded path containing spaces is verified, not reported missing" \
+        "$(grep -m1 -E '^(WARN: m6-spaces| +MODIFIED m6-spaces)' <<< "$OUT" | tr -s ' ')"
+fi
+
+# 2. Two packages recording the same path: the loser's record is stale BY CONSTRUCTION, and
+#    that is not damage. The winner verifies the bytes; the loser must not be failed for them.
+if grep -q "^OK: m6-shared-win " <<< "$OUT" && ! grep -qE "^(WARN: m6-shared-lose| +MODIFIED m6-shared-lose)" <<< "$OUT"; then
+    ok "a path two packages share is not reported as modified for the loser" \
+       "m6-shared-win owns the bytes and verifies them"
+else
+    bad "a path two packages share is not reported as modified for the loser" \
+        "$(grep -m1 'm6-shared-lose:' <<< "$OUT" | tr -s ' ')"
+fi
+
+# 3. THE CONTROL. A modified file that nobody else owns MUST still fail, spaces and all -- the
+#    point of 18.1 and 18.2 is that they skip nothing, they only stop counting a package's own
+#    stale bookkeeping as tampering. Without this the two checks above would pass just as well
+#    against a checker that verified nothing.
+printf 'tampered\n' >> "$root/usr/share/m6 dir/a file with spaces.txt"
+clay verify-installed; dump <<< "$OUT"
+if [ $RC -ne 0 ] && grep -q 'MODIFIED m6-spaces/usr/share/m6 dir/a file with spaces.txt' <<< "$OUT"; then
+    ok "CONTROL: a modified file with a space in its name is still detected" \
+       "$(grep -m1 'MODIFIED m6-spaces' <<< "$OUT" | tr -s ' ')"
+else
+    bad "CONTROL: a modified file with a space in its name is still detected" "rc=$RC"
+fi
+printf 'spaces\n' > "$root/usr/share/m6 dir/a file with spaces.txt"
+
 # ---------------------------------------------------------------- verdict
 say ""
 say "$pass passed, $fail failed"
