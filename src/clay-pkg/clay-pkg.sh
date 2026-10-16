@@ -9,7 +9,7 @@
 #   clay-pkg list                    — list installed packages
 #   clay-pkg info <name>             — show package details
 #   clay-pkg verify <file.clay>      — verify a .clay package's signature
-#   clay-pkg verify-installed        — verify all installed packages' signatures
+#   clay-pkg verify-installed        — verify installed packages against their recorded hashes
 #   clay-pkg sync                    — sync package index from remote repositories
 #   clay-pkg search <term>           — search packages by name/description
 #   clay-pkg install-remote <name>   — install a package from configured repository
@@ -18,7 +18,9 @@
 #
 # State stored in /var/lib/clay/installed/:
 #   <name>/manifest        — the package's manifest
-#   <name>/files           — list of installed files (for removal)
+#   <name>/files           — "<path> <sha256|-> <mode>" per line, the manifest's own `files:`
+#                            slice (decision 0004). Written identically by clay-install and
+#                            scripts/mkunion.sh; one format, not three.
 #   <name>/deps            — comma-separated dependencies
 #   <name>/version         — package version
 #   <name>/arch            — package architecture
@@ -171,6 +173,27 @@ manifest_files() {
     awk '/^files:$/{f=1;next} f' "$manifest"
 }
 
+# Does a recorded `depends:` list name this package?
+#
+# NOT `grep -w`. `-w` treats '-' as a word boundary, so `grep -qw gcc` matches the line
+# "gcc-libs" and `grep -qw clay-m4-alpha` matches "clay-m4-alpha-libs": removals that are
+# perfectly safe were refused because of an unrelated package's name (M-3). The list is
+# comma-separated, so compare the trimmed items exactly.
+deps_file_contains() {
+    local file="$1" name="$2" dep
+    [[ -f "$file" ]] || return 1
+    local raw
+    raw=$(cat "$file")
+    local items=()
+    IFS=',' read -r -a items <<< "$raw"
+    for dep in ${items[@]+"${items[@]}"}; do
+        dep=$(printf '%s' "$dep" | awk '{$1=$1};1')
+        [ "$dep" = "$name" ] && return 0
+    done
+    return 1
+}
+
+
 # Check if all dependencies are satisfied
 check_deps() {
     local deps="$1"
@@ -188,6 +211,11 @@ check_deps() {
 }
 
 # Log transaction
+#
+# `details` is self-describing ("name=<pkg> ver=<version> ..."). It used to be bare
+# "<name>-<version>", which is not recoverable: rollback recovered the name with
+# `cut -d'-' -f1`, which resolves "clay-m4-libs" to "clay" and "xkeyboard-config" to
+# "xkeyboard" — a package that either does not exist, or worse, does (M-3).
 log_transaction() {
     local txn_type="$1"
     local txn_id="$(date '+%Y%m%d%H%M%S')-$$"
@@ -226,23 +254,23 @@ cmd_install() {
     msg "Installing $name-$ver ($arch)..."
     mkdir -p "$STATE_DIR/$name"
 
-    # Extract files to system root
+    # Record state BEFORE extracting, so that a package whose payload is on disk always has a
+    # record that says so. The file list is the manifest's own `files:` slice -- "<path>
+    # <sha256|-> <mode>" -- which is what verify-installed reads back and what clay-install and
+    # scripts/mkunion.sh write. It used to be built from `tar -tf`, which lists the
+    # directories ('./', './usr/', ...) as well as the files and carries no digests at all:
+    # `rm -f` on a directory entry returned 1 and aborted the whole removal (B-3), and every
+    # installed file reported MODIFIED to verify-installed (M-3).
     tar -xOf "$pkg" .clay/manifest > "$STATE_DIR/$name/manifest"
     printf '%s\n' "$ver" > "$STATE_DIR/$name/version"
     printf '%s\n' "$deps" > "$STATE_DIR/$name/deps"
     printf '%s\n' "$arch" > "$STATE_DIR/$name/arch"
+    manifest_files "$STATE_DIR/$name/manifest" > "$STATE_DIR/$name/files"
 
-    # Extract payload, recording installed files
-    local file_list="$STATE_DIR/$name/files"
-    : > "$file_list"
-    tar -xOf "$pkg" .clay/manifest >/dev/null  # just to advance
-    tar -tf "$pkg" | grep -v -e '^\./$' -e '^\.clay/$' -e '^\.clay/manifest$' | while read -r f; do
-        printf '%s\n' "$f" >> "$file_list"
-    done
-    tar -xJf "$pkg" -C / --exclude='./.clay' --exclude='.clay/manifest'
+    tar -xJf "$pkg" -C / --exclude='./.clay' --exclude='.clay'
 
     local txn_id
-    txn_id=$(log_transaction "install" "$name-$ver")
+    txn_id=$(log_transaction "install" "name=$name ver=$ver arch=$arch")
     msg "Installed $name-$ver successfully (txn: $txn_id)"
 }
 
@@ -258,7 +286,7 @@ cmd_remove() {
         local dep_name
         dep_name=$(basename "$(dirname "$d")")
         [[ "$dep_name" == "$name" ]] && continue
-        if grep -qw "$name" "$d" 2>/dev/null; then
+        if deps_file_contains "$d" "$name"; then
             dependents+=("$dep_name")
         fi
     done
@@ -406,7 +434,7 @@ cmd_verify() {
 # coverage is reported as a separate, honestly-labelled line rather than implied.
 cmd_verify_installed() {
     msg "Verifying installed packages against their manifest hashes..."
-    local n_ok=0 n_bad=0 n_sig=0 n_total=0
+    local n_ok=0 n_bad=0 n_sig=0 n_total=0 n_nodigest=0
     for d in "$STATE_DIR"/*/manifest; do
         [[ -f "$d" ]] || continue
         local name pkgdir
@@ -418,15 +446,42 @@ cmd_verify_installed() {
             n_bad=$((n_bad+1))
             continue
         fi
-        # Re-derive every recorded hash. The file list is "<path> <sha256|-> <mode>";
-        # directories and symlinks carry "-" and are checked for existence only.
-        local bad=0 missing=0 checked=0
+        # Re-derive every recorded hash. The file list is "<path> <sha256|-> <mode>":
+        # regular files carry a digest; directories carry "-"; symlinks carry "LINK:<target>".
+        local bad=0 missing=0 checked=0 nodigest=0
+        local path hash mode target actual
         while read -r path hash mode; do
             [[ -n "$path" ]] || continue
-            [[ "$hash" == "-" ]] && continue
-            local target="/$path"
+            target="/$path"
+            if [[ "$hash" == "-" ]]; then
+                # A directory. Recorded as "-" by the manifest; existence is all there is.
+                [[ -d "$target" ]] || missing=$((missing+1))
+                continue
+            fi
+            case "$hash" in
+                LINK:*)
+                    # A symlink. Hashed "as a file" it would read the file it points at and
+                    # compare the result against the string "LINK:...", which can never match,
+                    # so every symlink in every package reported MODIFIED.
+                    if [[ -L "$target" ]] && [[ "$(readlink "$target")" == "${hash#LINK:}" ]]; then
+                        checked=$((checked+1))
+                    else
+                        bad=$((bad+1))
+                        printf '    MODIFIED %s/%s\n' "$name" "$path" >&2
+                    fi
+                    continue
+                    ;;
+                *)
+                    ;;
+            esac
+            if [[ -z "$mode" ]]; then
+                # A one-field line: a file list written before the state format was the
+                # manifest's own. There is nothing to verify against, and counting it as
+                # checked would be a pass that proved nothing.
+                nodigest=$((nodigest+1))
+                continue
+            fi
             if [[ -e "$target" ]]; then
-                local actual
                 actual=$(sha256sum "$target" 2>/dev/null | cut -d' ' -f1)
                 checked=$((checked+1))
                 if [[ "$actual" != "$hash" ]]; then
@@ -440,17 +495,25 @@ cmd_verify_installed() {
         if [[ -f "$pkgdir/package.sig" ]]; then
             n_sig=$((n_sig+1))
         fi
-        if [[ "$bad" -gt 0 || "$missing" -gt 0 ]]; then
-            warn "$name: $bad modified, $missing missing (of $checked hashed files)"
+        if [[ "$nodigest" -gt 0 ]]; then
+            n_nodigest=$((n_nodigest+1))
+            warn "$name: the recorded file list carries no digests for $nodigest entr(y|ies) (written by an older clay-pkg); nothing was hashed"
+            n_bad=$((n_bad+1))
+        elif [[ "$bad" -gt 0 || "$missing" -gt 0 ]]; then
+            warn "$name: $bad modified, $missing missing (of $checked checked entries)"
             n_bad=$((n_bad+1))
         else
-            msg "OK: $name ($checked file hashes match; state intact)"
+            msg "OK: $name ($checked entries match; state intact)"
             n_ok=$((n_ok+1))
         fi
     done
     echo
     # The honest statement of what this did and did not establish.
     msg "checked $n_total package(s): $n_ok intact, $n_bad with problems"
+    if [[ "$n_nodigest" -gt 0 ]]; then
+        msg "$n_nodigest package(s) recorded a file list with no digests, so no file of theirs"
+        msg "was hashed. Reinstall them to get a verifiable record."
+    fi
     if [[ "$n_sig" -gt 0 ]]; then
         msg "$n_sig package(s) retained their .sig; run clay-pkg verify FILE to check one"
     else
@@ -578,23 +641,29 @@ cmd_rollback() {
     # Simple rollback: reverse the transaction
     case "$txn_type" in
         install)
-            # Extract package name from details
+            # The package name comes out of the self-describing `name=` field written by
+            # log_transaction. It used to be `cut -d'-' -f1` on "<name>-<version>", which
+            # resolves "clay-m4-libs" to "clay" and every other hyphenated name to its first
+            # component: a rollback that removed the wrong package, or none (M-3).
             local name
-            name=$(echo "$details" | cut -d'-' -f1)
+            name=$(printf '%s' "$details" | sed -n 's/.*name=\([^ ]*\).*/\1/p')
+            [[ -n "$name" ]] || die "Transaction $txn_id records no package name.
+       Refusing to guess one from '$details'; a wrong guess removes the wrong package."
             cmd_remove "$name"
             ;;
         remove)
             warn "Cannot auto-rollback remove (package file needed). Reinstall manually."
             ;;
         upgrade)
-            warn "Cannot auto-rollback upgrade (old package file needed). Downgrade manually."
+            warn "Cannot auto-rollback upgrade (old package file needed). Downgrade manually"
+            warn "with 'clay-pkg upgrade <old.clay> --allow-downgrade'."
             ;;
         *)
             die "Unknown transaction type: $txn_type"
             ;;
     esac
     local rollback_id
-    rollback_id=$(log_transaction "rollback" "reverted $txn_id")
+    rollback_id=$(log_transaction "rollback" "name=${name:-none} reverted=$txn_id")
     msg "Rollback complete (txn: $rollback_id)"
 }
 
