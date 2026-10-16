@@ -1110,16 +1110,18 @@ Integrity of the new pins:
   runtime deps); Gorilla mux/handlers + httpsnoop are `go mod vendor`ed so the
   chroot build needs no network. Installed to `/usr/bin/clay-repo-server`; ships
   a systemd unit (unused — clay-init is PID 1, unit kept as a reference config).
-  Manifest deps: `go` (build-time tool; the binary itself is static).
-  **M5 note:** the server now also needs `xz` **at run time**. Reading a
+  Manifest deps: `go` (build-time tool; the binary itself is static), `xz`
+  (run time).
+  **M5 note, closed in M6:** the server needs `xz` **at run time**. Reading a
   package's manifest — the only place its dependency list exists, and the
   reason the index can carry deps — means decompressing the package, because
   `mkpkg.sh` writes `.clay/manifest` as the last member of the archive. Go's
   standard library has no xz decoder and the project takes no new dependency,
   so the server execs `xz -dc`, exactly as `clay-pkg` and `clay-install`
-  already do. **The manifest line in `chroot-pkg-all.sh` still says `go`, so
-  `xz` is undeclared until the package is next rebuilt** — that belongs with
-  the next `chroot-pkg-all.sh` run (M2), not with a change to `packages/`.
+  already do. **`chroot-pkg-all.sh` declared only `go`, so `xz` was undeclared
+  until the package was next rebuilt. It was rebuilt in M6** — the
+  `chroot-pkg-all.sh` + `mkunion.sh` run that put the M4 `clay-pkg` and this
+  M5 server into `clay.img` — and the manifest line now reads `go,xz`.
   Operating notes, including TLS-via-reverse-proxy, are in
   `src/clay-repo-server/README.md`.
 

@@ -1411,7 +1411,16 @@ Group=clay-repo
 [Install]
 WantedBy=multi-user.target
 SVC_EOF
-printf "clay-repo-server|1.0|go\n" >> "$BUILT"
+# `go` is a BUILD-time dependency (the staged toolchain, above); `xz` is a RUN-time one.
+# M5 hardened the server so the index can carry each package's dependency list, which it
+# reads out of the package's manifest -- and mkpkg.sh writes .clay/manifest as the last
+# member of the archive, so reading it means decompressing the package. Go's standard
+# library has no xz decoder and this project takes no new dependency, so the server execs
+# `xz -dc`, exactly as clay-pkg and clay-install already do. Without xz declared here, an
+# installed system could carry a clay-repo-server that publishes an index with an empty
+# dependency column for every package -- see the M5 note in docs/versions.md, which said
+# this line had to change at the next package build. It is that build.
+printf "clay-repo-server|1.0|go,xz\n" >> "$BUILT"
 fi
 
 # --- Phase 12: Graphics Foundation (new to CLAY, must live-install) ---------
