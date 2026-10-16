@@ -32,7 +32,7 @@ The SSD is **ext2** (`/dev/sdb1`, 441 GB, 82 % used). ext2 has **no journal**. P
 
 | What | Where | Why it matters |
 |---|---|---|
-| Claude's memory for this project (the free-model rule, supervision rules) and the session transcripts | `~/.claude/projects/-mnt-WD-testproject/` | The folder is named after the project path. If the path stays `/mnt/WD/testproject`, Claude finds it again on the new host. |
+| Claude's memory for this project (the free-model rule, supervision rules) and the session transcripts | `~/.claude/projects/-mnt-WD-testproject/` | Your Claude account does **not** sync sessions; they are local files. Copy this folder to the same path on the new host, then run `cd /mnt/WD/testproject && claude --resume` and pick this session. The folder is named after the project path, so this only works if the path stays `/mnt/WD/testproject`. |
 | opencode sessions and history (needed to check which model ran, see the free-model rule) | `~/.local/share/opencode/` (`opencode.db`) | Only needed for auditing old runs. New runs work without it. |
 | opencode login and service config | `~/.config/opencode/` | **Do not copy credentials.** Log in again on the new host. |
 | git identity | `~/.gitconfig` | Set `user.name Mg554` and your email again. |
@@ -62,9 +62,22 @@ sudo dnf install qemu-system-x86 edk2-ovmf bubblewrap e2fsprogs mtools xorriso \
                  golang openssl gnupg2 git python3 make gcc
 ```
 - `debugfs` and `e2fsck` come from e2fsprogs.
-- The OVMF files must be at `/usr/share/edk2/ovmf/` (Fedora's layout). On another distro, check where the scripts look for them.
+- The scripts read OVMF from `/usr/share/OVMF/` (Fedora provides it there as compatibility links).
 - Unprivileged user namespaces must be enabled (bwrap): `sysctl user.max_user_namespaces` must be > 0.
 - Add yourself to the `kvm` group if `/dev/kvm` is not readable.
+
+**If the new host is Debian 12 (bookworm), as planned:**
+```
+sudo apt install qemu-system-x86 ovmf bubblewrap e2fsprogs mtools xorriso \
+                 openssl gnupg git python3 make gcc
+```
+- **Go:** bookworm ships Go 1.19, but `src/clay-repo-server/go.mod` needs **Go ≥ 1.22**. Install `golang-1.22` (or newer) from bookworm-backports, or the official tarball from go.dev. Then check `go version`.
+- **OVMF:** the scripts use `/usr/share/OVMF/OVMF_CODE.fd` and `OVMF_VARS.fd`. That is Debian's own directory. Bookworm's `ovmf` package may only have the `_4M` file names, so run `ls /usr/share/OVMF/` and, if needed, symlink the two names the scripts expect to the `_4M` files.
+- **SELinux:** Debian has none, so skip `restorecon`.
+- **User namespaces:** `sysctl kernel.unprivileged_userns_clone` must be 1 (bookworm's default).
+- **`/tmp`:** bookworm keeps `/tmp` on disk, not in RAM, so the tmpfs limit below does not apply. It still needs about 10 GB free on the system disk.
+- **Your user:** the first user on Debian is UID 1000, which matches the SSD. If your user has a different UID, use the `chown` above.
+- **Mounting:** ext2 is supported out of the box. Add the same fstab line.
 
 **`/tmp`:** `chroot-pkg-all.sh` must run with `TMPDIR=/tmp`, because bwrap cannot see host paths (see the M2 report). On Fedora, `/tmp` is a tmpfs of half the RAM, so 8 GB. That is enough, but keep other tools from filling it. On the old host, `/tmp/opencode` alone used 1.5 GB of the quota.
 
