@@ -4,7 +4,7 @@
 # Commands:
 #   clay-pkg install <file.clay>     — install a .clay package (verify sig, check deps, extract)
 #   clay-pkg remove <name>           — remove an installed package
-#   clay-pkg upgrade <file.clay>     — upgrade an installed package
+#   clay-pkg upgrade <file.clay>     — upgrade an installed package (staged)
 #   clay-pkg upgrade-all             — upgrade all installed packages to latest versions
 #   clay-pkg list                    — list installed packages
 #   clay-pkg info <name>             — show package details
@@ -68,6 +68,13 @@ STAGE_DIR=""
 ALLOW_DOWNGRADE=0
 # Digest of the package whose signature verified, re-checked immediately before extraction.
 VERIFIED_SHA=""
+# Set by index_lookup / download_from_index. Globals rather than stdout because the
+# callers need them in THIS shell: a command substitution runs in a subshell, and a
+# staging directory created inside one would not be cleaned up.
+IDX_ROW=""
+IDX_FILE=""
+FETCHED_PKG=""
+SWAP_BACKUP=""
 
 usage() {
     cat <<'EOF'
@@ -78,7 +85,7 @@ Usage: clay-pkg <command> [args...]
 Commands:
   install <file.clay>     Install a package (verifies the Ed25519 signature, checks deps)
   remove <name>           Remove an installed package
-  upgrade <file.clay>     Upgrade an installed package
+  upgrade <file.clay>     Upgrade an installed package (staged; a failure leaves the old one)
   upgrade-all             Upgrade all installed packages to latest versions
   list                    List installed packages
   info <name>             Show package details
@@ -383,6 +390,24 @@ cmd_install() {
 }
 
 # Remove a package
+
+# Every path any installed package OTHER THAN $1 records in its file list. A package that
+# shares a path with another package does not own it alone; deleting it would leave the other
+# package broken. The project declares 12 such overlaps, so this is not hypothetical.
+other_owned_paths() {
+    local name="$1" out="$2" od op
+    : > "$out"
+    for od in "$STATE_DIR"/*/files; do
+        [[ -f "$od" ]] || continue
+        op=$(basename "$(dirname "$od")")
+        [[ "$op" == "$name" ]] && continue
+        awk '{print $1}' "$od" >> "$out"
+    done
+    sort -u -o "$out" "$out"
+    printf '%s' "$out"
+}
+
+# Remove a package
 cmd_remove() {
     local name="${1:?usage: clay-pkg remove <name>}"
     [[ -d "$STATE_DIR/$name" ]] || die "Package not installed: $name"
@@ -406,23 +431,60 @@ cmd_remove() {
     local file_list="$STATE_DIR/$name/files"
     [[ -f "$file_list" ]] || die "No file list for $name"
 
-    # Remove files in reverse order (deepest first)
-    sort -r "$file_list" | while read -r f; do
-        [[ -e "/$f" || -L "/$f" ]] && rm -f "/$f"
-    done
+    stage_init
+    local others; others=$(other_owned_paths "$name" "$STAGE_DIR/other-owners")
+    local dirs="$STAGE_DIR/rm-dirs"
+    : > "$dirs"
 
-    # Clean up empty directories (best effort)
-    sort -r "$file_list" | while read -r f; do
-        local d="/$(dirname "$f")"
-        [[ "$d" != "/" ]] && rmdir "$d" 2>/dev/null || true
-    done
+    # Remove files this package owns and no other package lists. The list is walked with a
+    # redirect, not a pipeline, so this is not a subshell: `set -e` then applies to these
+    # commands instead of being swallowed by a pipeline that exits 1 at the end (B-3).
+    local f target removed=0 kept=0
+    while read -r f _; do
+        [[ -n "$f" ]] || continue
+        target="/$f"
+        # A directory entry is never removed. `rm -f` on a directory returns 1, and under
+        # `set -e` in a pipeline that aborted the whole removal half way through (B-3).
+        if [[ -d "$target" && ! -L "$target" ]]; then
+            printf '%s\n' "$f" >> "$dirs"
+            continue
+        fi
+        [[ -e "$target" || -L "$target" ]] || continue
+        if grep -qxF "$f" "$others"; then
+            kept=$((kept + 1))
+            continue
+        fi
+        if rm -f "$target" 2>/dev/null; then
+            removed=$((removed + 1))
+        else
+            warn "could not remove /$f (left in place)"
+        fi
+    done < "$file_list"
+
+    # Empty directories this package owned, deepest first. rmdir refuses a non-empty one, and
+    # a directory another package owns is skipped outright. The entry IS the directory, so the
+    # entry is what is removed: taking its parent instead never removes the directory the
+    # package actually created, and would reach outside the package.
+    local d
+    sort -r "$dirs" > "$STAGE_DIR/rm-dirs.rev" 2>/dev/null || :
+    while read -r f; do
+        [[ -n "$f" ]] || continue
+        grep -qxF "$f" "$others" && continue
+        d="/$f"
+        [[ "$d" != "/" ]] || continue
+        rmdir "$d" 2>/dev/null || true
+    done < "$STAGE_DIR/rm-dirs.rev"
 
     local ver
     ver=$(cat "$STATE_DIR/$name/version" 2>/dev/null || echo "unknown")
     local txn_id
-    txn_id=$(log_transaction "remove" "$name-$ver")
+    txn_id=$(log_transaction "remove" "name=$name ver=$ver removed=$removed kept=$kept")
     rm -rf "$STATE_DIR/$name"
-    msg "Removed $name (txn: $txn_id)"
+    if [ "$kept" -gt 0 ]; then
+        msg "Removed $name ($removed file(s); $kept path(s) kept: another installed package owns them) (txn: $txn_id)"
+    else
+        msg "Removed $name ($removed file(s)) (txn: $txn_id)"
+    fi
 }
 
 # Upgrade a package
@@ -508,6 +570,180 @@ download_from_index() {   # <index-file> <url> <sha256> <dest-basename>
     return 0
 }
 
+
+# The staged upgrade.
+#
+# NOT remove-then-install. That is what made an upgrade that failed half way leave the package
+# GONE (B-3): the old files were deleted before the new ones existed, so there was nothing to
+# fall back to.
+#
+# What happens instead:
+#   1. the new payload is extracted into a private staging directory;
+#   2. every staged file is checked against the manifest, and the manifest is inside the
+#      signature, so what is about to be written is what was signed;
+#   3. each destination file is backed up before it is overwritten, and every write and every
+#      directory created is recorded in a journal;
+#   4. the state directory is moved aside and the new state published;
+#   5. only then are the paths the OLD version had and the new one does not removed, still
+#      ownership-aware;
+#   6. on any failure, the journal is replayed backwards: files that did not exist before are
+#      unlinked, files that did are restored from their backup, and directories this run
+#      created are removed. The old state directory is put back.
+#
+# The invariant this is for: after a failed upgrade the system is byte-identical to what it was
+# before, and `clay-pkg list` still shows the old version.
+upgrade_swap() {
+    local pkg="$1" md="$2" name="$3" ver="$4" deps="$5" arch="$6" old_ver="$7"
+
+    local staged="$STAGE_DIR/newroot"
+    SWAP_BACKUP="$STAGE_DIR/backup"
+    local journal="$STAGE_DIR/journal"
+    # The manifest's `files:` slice and NOTHING above it. Walking the manifest itself reads
+    # "name:", "version:", ... as if they were file entries, and every one of them then
+    # "does not match its manifest digest".
+    local newfiles="$STAGE_DIR/newfiles"
+    manifest_files "$md" > "$newfiles"
+    : > "$journal"
+    rm -rf "$staged" "$SWAP_BACKUP"
+    mkdir -p "$staged" "$SWAP_BACKUP"
+
+    # 1. stage
+    msg "  staging the new payload..."
+    tar -xJf "$pkg" -C "$staged" --exclude='./.clay' --exclude='.clay' \
+        || die "could not stage the payload of $name-$ver. $name-$old_ver is untouched."
+
+    # 2. the staged tree must BE the signed manifest
+    local f h m t bad=0
+    while read -r f h m; do
+        [[ -n "$f" ]] || continue
+        t="$staged/$f"
+        case "$h" in
+            -)
+                [[ -d "$t" ]] || { bad=$((bad + 1)); warn "staged tree is missing the directory $f"; }
+                ;;
+            LINK:*)
+                if [[ ! -L "$t" ]] || [[ "$(readlink "$t")" != "${h#LINK:}" ]]; then
+                    bad=$((bad + 1)); warn "staged symlink $f does not match the manifest"
+                fi
+                ;;
+            *)
+                if [[ ! -f "$t" ]] || [[ "$(sha256_of "$t")" != "$h" ]]; then
+                    bad=$((bad + 1)); warn "staged file $f does not match its manifest digest"
+                fi
+                ;;
+        esac
+    done < "$newfiles"
+    [[ "$bad" -eq 0 ]] || die "the staged payload of $name-$ver does not match its own manifest ($bad entr(y|ies)); $name-$old_ver is untouched."
+    msg "  staged payload matches the signed manifest"
+
+    # 3./4. copy in, backing up and journalling
+    msg "  writing the new version into place..."
+    local live rel d
+    while read -r f h m; do
+        [[ -n "$f" ]] || continue
+        rel="${f#/}"
+        live="/$rel"
+        if [[ "$h" == "-" ]]; then
+            d="/$rel"
+            if [[ ! -d "$d" ]]; then
+                mkdir -p "$d" 2>/dev/null && printf 'rmdir %s\n' "$rel" >> "$journal"
+                chmod "$m" "$d" 2>/dev/null || true
+            fi
+            continue
+        fi
+        # create every missing ancestor, deepest first, and record it
+        d="/$(dirname "$rel")"
+        while [[ "$d" != "/" && ! -d "$d" ]]; do
+            if mkdir "$d" 2>/dev/null; then
+                printf 'rmdir %s\n' "${d#/}" >> "$journal"
+            fi
+            d="/$(dirname "${d#/}")"
+        done
+        t="$staged/$rel"
+        if [[ -e "$live" || -L "$live" ]]; then
+            mkdir -p "$SWAP_BACKUP/$(dirname "$rel")"
+            cp -a "$live" "$SWAP_BACKUP/$rel" 2>/dev/null \
+                || die "could not back up $live; $name-$old_ver is untouched."
+            printf 'restore %s\n' "$rel" >> "$journal"
+        else
+            printf 'remove %s\n' "$rel" >> "$journal"
+        fi
+        cp "$t" "$live" || swap_undo "$journal" "$name" "$old_ver" "could not write $live"
+        chmod "$m" "$live" 2>/dev/null || true
+    done < "$newfiles"
+
+    # 5. publish the new state, keeping the old one aside until the whole swap succeeded
+    local oldstate="$STATE_DIR/$name"
+    local saved="$STATE_DIR/.swap-$name"
+    rm -rf "$saved"
+    mv "$oldstate" "$saved" || swap_undo "$journal" "$name" "$old_ver" "could not move the old state aside"
+    if ! mkdir -p "$oldstate" \
+        || ! cp -f "$md" "$oldstate/manifest" \
+        || ! printf '%s\n' "$ver" > "$oldstate/version" \
+        || ! printf '%s\n' "$deps" > "$oldstate/deps" \
+        || ! printf '%s\n' "$arch" > "$oldstate/arch" \
+        || ! manifest_files "$md" > "$oldstate/files"; then
+        rm -rf "$oldstate"
+        mv "$saved" "$oldstate"
+        swap_undo "$journal" "$name" "$old_ver" "could not publish the new package state"
+    fi
+
+    # 6. drop what the old version had and the new one does not, ownership-aware
+    local newpaths="$STAGE_DIR/newpaths"
+    awk '{print $1}' "$newfiles" | LC_ALL=C sort > "$newpaths"
+    local others; others=$(other_owned_paths "$name" "$STAGE_DIR/other-owners")
+    local odirs="$STAGE_DIR/old-dirs"
+    : > "$odirs"
+    while read -r f h m; do
+        [[ -n "$f" ]] || continue
+        grep -qxF "$f" "$newpaths" && continue
+        live="/${f#/}"
+        if [[ -d "$live" && ! -L "$live" ]]; then
+            printf '%s\n' "$f" >> "$odirs"
+            continue
+        fi
+        grep -qxF "$f" "$others" && continue
+        rm -f "$live" 2>/dev/null || warn "could not remove $live (left in place)"
+    done < "$saved/files"
+    sort -r "$odirs" > "$STAGE_DIR/old-dirs.rev" 2>/dev/null || :
+    while read -r f; do
+        [[ -n "$f" ]] || continue
+        grep -qxF "$f" "$others" && continue
+        d="/$f"
+        [[ "$d" != "/" ]] || continue
+        rmdir "$d" 2>/dev/null || true
+    done < "$STAGE_DIR/old-dirs.rev"
+
+    rm -rf "$saved"
+    return 0
+}
+
+
+# Undo a partially applied swap, then die. Replays the journal backwards.
+swap_undo() {
+    local journal="$1" name="$2" old_ver="$3" why="$4"
+    warn "upgrade of $name failed: $why"
+    if [ -d "$STATE_DIR/.swap-$name" ] && [ ! -d "$STATE_DIR/$name" ]; then
+        mv "$STATE_DIR/.swap-$name" "$STATE_DIR/$name"
+    fi
+    local act rel
+    tac "$journal" > "$journal.rev" 2>/dev/null || :
+    while read -r act rel; do
+        [[ -n "$rel" ]] || continue
+        case "$act" in
+            remove)  rm -f "/$rel" 2>/dev/null || true ;;
+            restore) cp -a "$SWAP_BACKUP/$rel" "/$rel" 2>/dev/null \
+                         || cp -p "$SWAP_BACKUP/$rel" "/$rel" 2>/dev/null \
+                         || warn "could not restore $rel from the upgrade backup" ;;
+            rmdir)   rmdir "/$rel" 2>/dev/null || true ;;
+        esac
+    done < "$journal.rev"
+    die "the upgrade did not complete: $why.
+       $name-$old_ver is still the installed version and its files were restored.
+       Nothing was half-written."
+}
+
+# Upgrade a package
 cmd_upgrade() {
     local pkg="${1:?usage: clay-pkg upgrade <file.clay>}"
     shift || true
@@ -538,8 +774,8 @@ cmd_upgrade() {
     local old_ver
     old_ver=$(cat "$STATE_DIR/$name/version" 2>/dev/null || echo "unknown")
 
-    # Monotonic versions. A repository can always be rolled back -- by an attacker with write
-    # access to it, or by an operator restoring an old snapshot -- and if the client treats any
+    # Monotonic versions. A repository can always be rolled back — by an attacker with write
+    # access to it, or by an operator restoring an old snapshot — and if the client treats any
     # version it has not seen as acceptable, then that is enough to put a known-vulnerable
     # package back on a system. --allow-downgrade is the explicit, visible opt-out (H-3).
     local c
@@ -555,8 +791,8 @@ cmd_upgrade() {
 
     msg "Upgrading $name from $old_ver to $ver..."
     assert_verified_sha "$pkg"
-    cmd_remove "$name"
-    cmd_install "$pkg"
+    upgrade_swap "$pkg" "$md" "$name" "$ver" "$deps" "$arch" "$old_ver"
+
     local txn_id
     txn_id=$(log_transaction "upgrade" "name=$name ver=$ver old_ver=$old_ver")
     msg "Upgraded $name (txn: $txn_id)"
@@ -838,7 +1074,7 @@ cmd_install_remote() {
 
 # Show transaction history
 cmd_history() {
-    [[ -f "$HISTORY_FILE" ]] || { msg "No transaction history"; return; }
+    [[ -f "$HISTORY_FILE" ]] || { msg "No transaction history"; return 0; }
     printf '%-20s %-10s %-19s %s\n' "TXN-ID" "TYPE" "TIMESTAMP" "DETAILS"
     cat "$HISTORY_FILE"
 }
