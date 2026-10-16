@@ -10,6 +10,8 @@ set -eu
 export LC_ALL=C
 
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# One QEMU choice for every boot in this tree, resolved by probing `-netdev help`.
+. "$project_root/scripts/lib/qemu.sh"
 native="$project_root/build/phase2-native"
 qp=${TMPDIR:-/tmp}/qpipe10
 rm -f "$qp.in" "$qp.out"
@@ -20,7 +22,11 @@ hostlog=${TMPDIR:-/tmp}/verify10-host.log
 : > "$hostlog"
 exec 2>>"$hostlog"
 
-qemu=$(command -v qemu-system-x86_64)
+# The boot below attaches `-netdev user`, which is a compile-time choice in QEMU: the first
+# qemu-system-x86_64 on PATH may not have it, and the boot would die in argument parsing with
+# a message about the host that reads like a gate failure. The resolver picks a binary that
+# has the backend and names it, here, in this log.
+qemu=$(clay_resolve_qemu) || { echo "FAIL verify-phase10: no qemu-system-x86_64 with the -netdev user backend; refusing to boot" >&2; exit 1; }
 accel=tcg; [[ -c /dev/kvm ]] && accel=kvm
 
 # Host-side static checks

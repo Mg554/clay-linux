@@ -54,6 +54,8 @@ set -o pipefail
 export LC_ALL=C
 
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# One QEMU choice for every boot in this tree, resolved by probing `-netdev help`.
+. "$project_root/scripts/lib/qemu.sh"
 native_dir="$project_root/build/phase2-native"
 img="$native_dir/clay.img"
 out_dir="${CLAY_GFX_OUT:-$native_dir}"
@@ -65,7 +67,12 @@ die() { echo "FAIL verify-gfx: $*" >&2; exit 1; }
 say() { echo "== $*"; }
 
 [[ -s "$img" ]] || die "no $img — run scripts/mkunion.sh first"
-command -v qemu-system-x86_64 >/dev/null || die "qemu-system-x86_64 not found"
+# The capture below boots with `-netdev user,id=n0`, and that backend is a compile-time choice
+# inside QEMU, so "some qemu-system-x86_64 is on PATH" was never evidence that this script
+# could run. Resolve a binary that has it, then pin it in QEMU= for gfx-capture.py so both
+# processes record the same choice instead of each picking their own.
+qemu=$(clay_resolve_qemu) || die "no qemu-system-x86_64 with the -netdev user backend"
+export QEMU=$qemu
 [[ -f /usr/share/OVMF/OVMF_CODE.fd && -f /usr/share/OVMF/OVMF_VARS.fd ]] \
     || die "OVMF firmware not found"
 mkdir -p "$out_dir"

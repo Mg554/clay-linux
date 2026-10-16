@@ -15,6 +15,8 @@ set -eu
 export LC_ALL=C
 
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# One QEMU choice for every boot in this tree, resolved by probing `-netdev help`.
+. "$project_root/scripts/lib/qemu.sh"
 native="$project_root/build/phase2-native"
 pkg_dir="$project_root/packages"
 qp=${TMPDIR:-/tmp}/qpipe9
@@ -59,7 +61,11 @@ nsig=$(ls "$pkg_dir"/*.sig 2>/dev/null | wc -l)
 [[ "$nclay" -eq "$nsig" ]] && ok "host: .sig count matches .clay" "$nclay packages, $nsig sigs" || bad "host: .sig count mismatch" "$nclay packages, $nsig sigs"
 
 # --- Boot the installed image to test clay-pkg on-box ---
-qemu=$(command -v qemu-system-x86_64)
+# Not `command -v`: the boot below attaches `-netdev user`, which is a compile-time choice in
+# QEMU, and the first one on PATH may not have it. The resolver picks one that does and says
+# which one, in this log. Under `set -eu` a bare assignment would abort here silently-ish, so
+# the failure is named rather than left to the exit status alone.
+qemu=$(clay_resolve_qemu) || { echo "FAIL verify-signing: no qemu-system-x86_64 with the -netdev user backend; refusing to boot" >&2; exit 1; }
 accel=tcg; [[ -c /dev/kvm ]] && accel=kvm
 
 # Never boot the release artifact as a WRITABLE guest disk. The guest's writes would land

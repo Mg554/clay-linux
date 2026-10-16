@@ -15,6 +15,8 @@
 set -eu
 export LC_ALL=C
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# One QEMU choice for every boot in this tree, resolved by probing `-netdev help`.
+. "$project_root/scripts/lib/qemu.sh"
 native_dir="$project_root/build/phase2-native"
 bzimage="$native_dir/bzImage"
 initrd="$native_dir/initramfs.cpio.gz"
@@ -59,7 +61,18 @@ if (( gpu )); then
     extra+=(-device virtio-gpu-pci)
 fi
 
-qemu=$(command -v qemu-system-x86_64) || { echo 'ERROR: qemu-system-x86_64 not found' >&2; exit 1; }
+# `-netdev user` is attached in --installed mode only (see `extra` above), and `user` is a
+# compile-time choice inside QEMU: the first qemu-system-x86_64 on PATH may not have it, and
+# the installed boot then dies in argument parsing. So the requirement follows the mode, and
+# both modes resolve through scripts/lib/qemu.sh -- the chosen binary and its version are
+# announced in this log either way.
+if (( installed )); then
+    qemu=$(clay_resolve_qemu) \
+        || { echo 'ERROR: no qemu-system-x86_64 with the -netdev user backend' >&2; exit 1; }
+else
+    qemu=$(clay_resolve_qemu_any) \
+        || { echo 'ERROR: qemu-system-x86_64 not found' >&2; exit 1; }
+fi
 
 # Accelerator: KVM when the host offers it, else pure emulation. (QEMU takes
 # one -accel per flag; there is no kvm:tcg fallback syntax.)

@@ -39,6 +39,8 @@ set -o pipefail
 export LC_ALL=C
 
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# One QEMU choice for every boot in this tree, resolved by probing `-netdev help`.
+. "$project_root/scripts/lib/qemu.sh"
 native_dir="$project_root/build/phase2-native"
 iso="$native_dir/clay.iso"
 
@@ -46,7 +48,9 @@ die() { echo "FAIL verify-iso: $*" >&2; exit 1; }
 say() { echo "== $*"; }
 
 [[ -s "$iso" ]] || die "no ISO at $iso — run scripts/mkiso.sh first"
-qemu=$(command -v qemu-system-x86_64) || die "qemu-system-x86_64 not found"
+# Not `command -v`: this boot attaches `-netdev user`, a compile-time choice inside QEMU, and
+# the first qemu-system-x86_64 on PATH may not have it. The resolver picks one that does.
+qemu=$(clay_resolve_qemu) || die "no qemu-system-x86_64 with the -netdev user backend"
 firmware=/usr/share/OVMF/OVMF_CODE.fd
 vars=/usr/share/OVMF/OVMF_VARS.fd
 [[ -f "$firmware" && -f "$vars" ]] || die "OVMF firmware not found (need $firmware and $vars)"

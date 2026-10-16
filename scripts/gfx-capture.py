@@ -47,6 +47,7 @@ import time
 _HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_HERE)
 BOOT_DISPOSABLE = os.path.join(PROJECT_ROOT, "scripts", "boot-disposable.sh")
+QEMU_RESOLVER = os.path.join(PROJECT_ROOT, "scripts", "lib", "qemu.sh")
 
 FIRMWARE = "/usr/share/OVMF/OVMF_CODE.fd"
 VARS = "/usr/share/OVMF/OVMF_VARS.fd"
@@ -115,6 +116,8 @@ if not os.path.isfile(BOOT_DISPOSABLE):
     die("disposable-boot helper not found next to this script: " + BOOT_DISPOSABLE)
 if not os.access(BOOT_DISPOSABLE, os.R_OK):
     die("disposable-boot helper is not readable: " + BOOT_DISPOSABLE)
+if not os.path.isfile(QEMU_RESOLVER):
+    die("qemu resolver not found next to this script: " + QEMU_RESOLVER)
 if not os.path.isfile(FIRMWARE):
     die("OVMF firmware not found: " + FIRMWARE)
 if not os.path.isfile(VARS):
@@ -132,11 +135,33 @@ if _resolve_only:
     }, indent=2))
     sys.exit(0)
 
+
+def resolve_qemu():
+    """Ask scripts/lib/qemu.sh which qemu-system-x86_64 to run, and say so.
+
+    The capture attaches `-netdev user,id=n0` below. That backend is a compile-time choice
+    inside QEMU, so the bare name picked up whatever was first on PATH -- and on a host whose
+    first QEMU was built without slirp, the boot died in argument parsing and the run looked
+    like a broken display stack. The resolver picks a binary that has the backend, honours an
+    explicit QEMU= override exclusively, and prints its rejections on stderr, which is why it
+    is not run with capture_output.
+    """
+    if not os.path.isfile(QEMU_RESOLVER) or not os.access(QEMU_RESOLVER, os.R_OK):
+        die("qemu resolver is not runnable: " + QEMU_RESOLVER)
+    r = subprocess.run(["bash", QEMU_RESOLVER])
+    if r.returncode != 0:
+        sys.exit("gfx-capture: REFUSING to boot: no usable qemu-system-x86_64 "
+                 "(see the resolver's report above)")
+
 if len(_argv) < 2:
     die("expected <serial.log> <shot.ppm>\n" + USAGE)
 log_path = _argv[0]
 shot_path = _argv[1]
 ready_timeout = int(os.environ.get("CLAY_GFX_WAIT", "420"))
+
+# Which QEMU, decided before anything expensive happens: a host whose only QEMU lacks
+# `-netdev user` should be refused before a 4.9 GB disposable copy is made, not after.
+QEMU = resolve_qemu()
 
 # Fail clearly rather than letting QEMU create a screenshot somewhere unintended.
 for _p, _what in ((log_path, "serial log"), (shot_path, "screenshot")):
@@ -171,7 +196,7 @@ print(f"[guard] booting disposable copy {boot_img} (never the release artifact)"
 for _l in _r.stderr.strip().splitlines():
     print(_l, file=sys.stderr)
 argv = [
-    "qemu-system-x86_64",
+    QEMU,
     "-machine", "q35,accel=kvm:tcg",
     "-cpu", "max",
     "-m", "3072", "-smp", "4",

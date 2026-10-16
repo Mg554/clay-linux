@@ -13,6 +13,8 @@
 set -u
 export LC_ALL=C
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# One QEMU choice for every boot in this tree, resolved by probing `-netdev help`.
+. "$project_root/scripts/lib/qemu.sh"
 native_dir="$project_root/build/phase2-native"
 log="$native_dir/boot-serial.log"
 
@@ -27,9 +29,14 @@ report() { # name rc detail
 
 # --- prerequisite tools -----------------------------------------------------
 bwrap=$(command -v bwrap)
-qemu=$(command -v qemu-system-x86_64)
+# "a qemu-system-x86_64 exists" was never the prerequisite: every boot below attaches
+# `-netdev user`, and a QEMU built without slirp cannot run any of them -- so this row used to
+# report PASS on a host where the boot tests were unrunnable. Ask the resolver instead; its own
+# stderr explains any refusal.
+qemu=$(clay_resolve_qemu 2>/dev/null || true)
 report "host: bwrap"              $([ -n "$bwrap" ]; echo $?) "user-ns chroot jail (scripts/chroot-clay.sh)"
-report "host: qemu-system-x86_64" $([ -n "$qemu"  ]; echo $?) "boot tests (scripts/run-qemu.sh)"
+report "host: qemu-system-x86_64" $([ -n "$qemu" ]; echo $?) \
+    "${qemu:-none with -netdev user} — boot tests (scripts/run-qemu.sh)"
 
 # --- Phase 1: cross toolchain ----------------------------------------------
 out=$(bash "$project_root/scripts/verify-hello.sh" 2>&1); rc=$?

@@ -24,6 +24,8 @@
 set -u
 export LC_ALL=C
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# One QEMU choice for every boot in this tree, resolved by probing `-netdev help`.
+. "$project_root/scripts/lib/qemu.sh"
 native="$project_root/build/phase2-native"
 qp=${TMPDIR:-/tmp}/qpipe8
 rm -f "$qp.in" "$qp.out"
@@ -34,7 +36,9 @@ hostlog=${TMPDIR:-/tmp}/verify8-host.log
 : > "$hostlog"
 exec 2>>"$hostlog"
 
-qemu=$(command -v qemu-system-x86_64)
+# stderr is already redirected into $hostlog above, so the resolver's choice of binary and the
+# reason for every rejection land in this script's log, where the guest evidence lives too.
+qemu=$(clay_resolve_qemu) || { echo "FAIL verify-login: no qemu-system-x86_64 with the -netdev user backend; refusing to boot" >&2; exit 1; }
 accel=tcg; [[ -c /dev/kvm ]] && accel=kvm
 
   # Boot a THROWAWAY COPY, never the release artifact, and PROVE it. boot-isolation-guard.py

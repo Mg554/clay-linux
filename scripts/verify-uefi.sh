@@ -24,6 +24,8 @@
 set -u
 export LC_ALL=C
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# One QEMU choice for every boot in this tree, resolved by probing `-netdev help`.
+. "$project_root/scripts/lib/qemu.sh"
 native="$project_root/build/phase2-native"
 img="$native/clay.img"
 [[ -s "$img" ]] || { echo "SKIP verify-uefi: no $img (run mkunion.sh)" >&2; exit 0; }
@@ -37,7 +39,16 @@ trap 'rm -rf "$work"' EXIT
 cp "$code" "$vars" "$work/"
 chmod 664 "$work"/*
 
-qemu=$(command -v qemu-system-x86_64) || { echo "SKIP verify-uefi: no qemu" >&2; exit 0; }
+# The one binary every boot script used to take blind: the first qemu-system-x86_64 on PATH.
+# That binary can lack the `-netdev user` backend, in which case the boot below dies during
+# argument parsing and CLAY-NET-OK can never appear -- so "a qemu exists" was never evidence
+# that this gate could run. scripts/lib/qemu.sh picks one that has the backend, and announces
+# it and its version in this log.
+# This used to report SKIP and exit 0 when there was no qemu at all. A gate that asserts
+# CLAY-NET-OK cannot pass without one, so exiting 0 there reported success for evidence that
+# was never collected (testing-principles.md 4.1: missing evidence is UNKNOWN, never PASS).
+# The SKIPs that remain -- no image, no OVMF firmware -- are still SKIPs.
+qemu=$(clay_resolve_qemu) || { echo "FAIL verify-uefi: no qemu-system-x86_64 with the -netdev user backend; refusing to boot" >&2; exit 1; }
 accel=tcg; [[ -c /dev/kvm ]] && accel=kvm
 log="$work/uefi-serial.log"
 

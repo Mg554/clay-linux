@@ -10,17 +10,25 @@
 set -eu
 export LC_ALL=C
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# One QEMU choice for every boot in this tree, resolved by scripts/lib/qemu.sh.
+. "$project_root/scripts/lib/qemu.sh"
 out_dir="$project_root/build/qemu-smoke"
 marker="CLAY-QEMU-SMOKE-OK"
 img="$out_dir/smoke.img"
 
 # --- prerequisites ------------------------------------------------------------
-for cmd in qemu-system-x86_64 as ld objcopy dd truncate timeout; do
+for cmd in as ld objcopy dd truncate timeout; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         printf 'ERROR: required tool not found: %s\n' "$cmd" >&2
         exit 1
     fi
 done
+
+# This is the one boot in the tree that attaches NO NIC -- it runs a 512-byte boot sector, so
+# it has no use for `-netdev user`. It resolves through scripts/lib/qemu.sh anyway, so the
+# chosen binary and its version are recorded in this log and a $QEMU override is honoured
+# consistently with every other call site; the `user` backend is simply not required here.
+qemu=$(clay_resolve_qemu_any) || { printf 'ERROR: no usable qemu-system-x86_64\n' >&2; exit 1; }
 
 mkdir -p "$out_dir"
 
@@ -91,7 +99,7 @@ dd if="$out_dir/boot.bin" of="$img" conv=notrunc status=none
 # (software emulation) is used — KVM is optional and not needed for this test.
 log="$out_dir/boot.log"
 set +e
-timeout 10 qemu-system-x86_64 \
+timeout 10 "$qemu" \
     -drive "format=raw,file=$img" \
     -display none -serial stdio -no-reboot \
     > "$log" 2>&1
