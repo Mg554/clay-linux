@@ -1111,6 +1111,17 @@ Integrity of the new pins:
   chroot build needs no network. Installed to `/usr/bin/clay-repo-server`; ships
   a systemd unit (unused — clay-init is PID 1, unit kept as a reference config).
   Manifest deps: `go` (build-time tool; the binary itself is static).
+  **M5 note:** the server now also needs `xz` **at run time**. Reading a
+  package's manifest — the only place its dependency list exists, and the
+  reason the index can carry deps — means decompressing the package, because
+  `mkpkg.sh` writes `.clay/manifest` as the last member of the archive. Go's
+  standard library has no xz decoder and the project takes no new dependency,
+  so the server execs `xz -dc`, exactly as `clay-pkg` and `clay-install`
+  already do. **The manifest line in `chroot-pkg-all.sh` still says `go`, so
+  `xz` is undeclared until the package is next rebuilt** — that belongs with
+  the next `chroot-pkg-all.sh` run (M2), not with a change to `packages/`.
+  Operating notes, including TLS-via-reverse-proxy, are in
+  `src/clay-repo-server/README.md`.
 
 ## Phase 10 additions (2026-09-24)
 
