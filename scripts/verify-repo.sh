@@ -25,7 +25,76 @@ project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 server_dir="${CLAY_REPO_SERVER_DIR:-$project_root/src/clay-repo-server}"
 bin=${TMPDIR:-/tmp}/verify-repo-server
 work=$(mktemp -d)
-trap 'kill ${srv_pid:-} 2>/dev/null || true; rm -rf "$work" "$bin"' EXIT
+
+# --- stopping a server this gate started -------------------------------------------------
+# This gate starts SIX servers. Every one of them has to be stopped, or stopped reliably, in
+# two situations: when its own check fails, and when the gate itself exits early. Both were
+# wrong.
+#
+#  * `kill $p; wait $p` does not stop a server that ignores SIGTERM -- `wait` then blocks
+#    FOREVER. MEASURED with the scratch mutant build/scratch/m6/mutant-ignore-term (the
+#    pre-M5 server plus `signal.Ignore(syscall.SIGTERM)`): this gate stopped after 13 of its
+#    41 checks with rc 124 under `timeout 100`, and the server was still running afterwards.
+#    A gate that hangs reports nothing, which is strictly worse than one that aborts.
+#  * The EXIT trap killed only `$srv_pid`. The two servers started as `$nopid` (the empty-key
+#    and the empty-keyring cases) were not in it, so a gate that died between starting one of
+#    them and stopping it left that server running -- holding the port the next case binds.
+#
+# So: every started pid is tracked, the trap stops all of them, and stopping escalates
+# SIGTERM -> bounded wait -> SIGKILL -> reap, then PROVES the pid is gone and says so loudly
+# if it is not. No check is changed by this; only the teardown is.
+server_pids=""
+track_server() { server_pids="$server_pids $1"; }
+
+stop_server() {   # <pid>... : stop them for certain, or complain that we could not
+    local p alive waited
+    for p in "$@"; do
+        [ -n "${p:-}" ] || continue
+        kill -TERM "$p" 2>/dev/null || true
+    done
+    # Bounded wait. 3s is three orders of magnitude more than a Go server needs to act on
+    # SIGTERM (the normal case is sub-millisecond); the escalation below is what makes this
+    # bound safe to have at all.
+    waited=0
+    while [ "$waited" -lt 30 ]; do
+        alive=0
+        for p in "$@"; do
+            [ -n "${p:-}" ] || continue
+            if kill -0 "$p" 2>/dev/null; then alive=1; fi
+        done
+        [ "$alive" = 0 ] && break
+        sleep 0.1
+        waited=$((waited+1))
+    done
+    for p in "$@"; do
+        [ -n "${p:-}" ] || continue
+        if kill -0 "$p" 2>/dev/null; then kill -KILL "$p" 2>/dev/null || true; fi
+    done
+    for p in "$@"; do
+        [ -n "${p:-}" ] || continue
+        wait "$p" 2>/dev/null || true      # reap: never leave a zombie holding a port
+    done
+    for p in "$@"; do
+        [ -n "${p:-}" ] || continue
+        if kill -0 "$p" 2>/dev/null; then
+            printf 'gate teardown defect: pid %s survived SIGTERM and SIGKILL. The next case\n' "$p" >&2
+            printf '  is either measuring the wrong server or dying on "address already in use".\n' >&2
+        else
+            # Forget it once it is gone. A pid left in the tracking list is a hazard of its
+            # own: the kernel is free to reuse it for an unrelated process, and the EXIT
+            # trap would then signal something that has nothing to do with this gate.
+            server_pids=$(printf '%s' "$server_pids" | tr ' ' '\n' | grep -vx -- "$p" | tr '\n' ' ')
+        fi
+    done
+    return 0
+}
+
+stop_all_servers() {
+    # shellcheck disable=SC2086
+    [ -n "$server_pids" ] || return 0
+    stop_server $server_pids
+}
+trap 'stop_all_servers; rm -rf "$work" "$bin"' EXIT
 
 pass=0; fail=0
 ok() { printf 'PASS  %-50s %s\n' "$1" "$2"; pass=$((pass+1)); }
@@ -68,6 +137,7 @@ CLAY_REPO_API_KEY="verify-secret" \
 CLAY_REPO_TRUSTED_KEYS="$keyring" \
 "$bin" > "$work/server.log" 2>&1 &
 srv_pid=$!
+track_server "$srv_pid"
 sleep 1
 if ! kill -0 "$srv_pid" 2>/dev/null; then
     bad "server started" "it exited: $(tail -2 "$work/server.log")"
@@ -180,13 +250,14 @@ up400=$(curl -sS -o /dev/null -w '%{http_code}' \
     || bad "basename mismatch upload" "got http=$up400"
 
 # --- 11) read-only mode rejects uploads --------------------------------------
-kill "$srv_pid" 2>/dev/null; wait "$srv_pid" 2>/dev/null || true; sleep 1
+stop_server "$srv_pid"; srv_pid=; sleep 1
 CLAY_REPO_PKGS="$repo" \
 CLAY_REPO_ADDR="127.0.0.1:$port" \
 CLAY_REPO_API_KEY="verify-secret" \
 CLAY_REPO_READONLY="true" \
 "$bin" > "$work/server-ro.log" 2>&1 &
 srv_pid=$!
+track_server "$srv_pid"
 sleep 1
 up403=$(curl -sS -o /dev/null -w '%{http_code}' \
     -H "Authorization: Bearer verify-secret" \
@@ -438,11 +509,12 @@ mkfixture() {    # <name> <version> <deps> <stagedir> [padbytes] [marker] -> pat
 }
 
 # --- 14a) an empty API key must stop the server from starting at all ------------
-kill "$srv_pid" 2>/dev/null; wait "$srv_pid" 2>/dev/null || true; sleep 1
+stop_server "$srv_pid"; srv_pid=; sleep 1
 p=$((40000 + RANDOM % 10000))
 CLAY_REPO_PKGS="$repo" CLAY_REPO_ADDR="127.0.0.1:$p" \
     "$bin" > "$work/nokey.log" 2>&1 &
 nopid=$!
+track_server "$nopid"
 refused=no
 for _ in 1 2 3 4 5 6 7 8 9 10; do
     if ! kill -0 "$nopid" 2>/dev/null; then refused=yes; break; fi
@@ -452,29 +524,33 @@ if [ "$refused" = yes ] && grep -q 'CLAY_REPO_API_KEY' "$work/nokey.log"; then
     ok "an empty API key stops the server" \
        "rc!=0: $(head -1 "$work/nokey.log" | cut -c1-70)…"
 else
-    kill "$nopid" 2>/dev/null; wait "$nopid" 2>/dev/null || true
+    # It is still running, i.e. it would serve uploads to anybody. Stop it -- for certain --
+    # before recording the failure: a server left behind here holds this port, and the next
+    # case would die on "address already in use" instead of reporting its own result.
+    stop_server "$nopid"
     bad "an empty API key stops the server" \
         "it kept running, so anyone could upload: $(tail -1 "$work/nokey.log")"
 fi
-wait "$nopid" 2>/dev/null || true
+stop_server "$nopid"
 
 # ...and read-only is the ONLY configuration in which an empty key is allowed.
 p=$((40000 + RANDOM % 10000))
 CLAY_REPO_PKGS="$repo" CLAY_REPO_ADDR="127.0.0.1:$p" CLAY_REPO_READONLY="true" \
     "$bin" > "$work/nokey-ro.log" 2>&1 &
 nopid=$!
+track_server "$nopid"
 ro_started=no
 for _ in 1 2 3 4 5 6 7 8 9 10; do
     if curl -fsS --max-time 1 "http://127.0.0.1:$p/health" 2>/dev/null | grep -q '"status":"ok"'; then
         ro_started=yes; break
     fi
-    kill -0 "$nopid" 2>/dev/null || break
+    if ! kill -0 "$nopid" 2>/dev/null; then break; fi
     sleep 0.3
 done
 [ "$ro_started" = yes ] \
     && ok "read-only needs no API key" "starts and serves /health" \
     || bad "read-only needs no API key" "refused to start: $(tail -1 "$work/nokey-ro.log")"
-kill "$nopid" 2>/dev/null; wait "$nopid" 2>/dev/null || true
+stop_server "$nopid"
 
 # --- 14b) a writable server with no trusted keyring must not start either -------
 # Started in the background and polled rather than run in the foreground: a server that does
@@ -485,6 +561,7 @@ CLAY_REPO_PKGS="$repo" CLAY_REPO_ADDR="127.0.0.1:$p" CLAY_REPO_API_KEY="verify-s
     CLAY_REPO_TRUSTED_KEYS="$work/no-such-keyring" \
     "$bin" > "$work/nokeys.log" 2>&1 &
 nopid=$!
+track_server "$nopid"
 refused=no
 for _ in 1 2 3 4 5 6 7 8 9 10; do
     if ! kill -0 "$nopid" 2>/dev/null; then refused=yes; break; fi
@@ -494,11 +571,12 @@ if [ "$refused" = yes ] && grep -q 'keyring' "$work/nokeys.log"; then
     ok "an empty trusted keyring stops the server" \
        "every upload would be unverifiable: $(head -1 "$work/nokeys.log" | cut -c1-70)…"
 else
-    kill "$nopid" 2>/dev/null; wait "$nopid" 2>/dev/null || true
+    # Same as 14a: a server that survives this case must not survive the port.
+    stop_server "$nopid"
     bad "an empty trusted keyring stops the server" \
         "it kept running with no key to verify an upload against"
 fi
-wait "$nopid" 2>/dev/null || true
+stop_server "$nopid"
 
 # --- 14c) the negative cases, against a read-write server with a small ceiling --
 port=$((40000 + RANDOM % 10000))
@@ -509,6 +587,7 @@ CLAY_REPO_TRUSTED_KEYS="$keyring" \
 CLAY_REPO_MAX_UPLOAD=4096 \
 "$bin" > "$work/server-neg.log" 2>&1 &
 srv_pid=$!
+track_server "$srv_pid"
 sleep 1
 if ! kill -0 "$srv_pid" 2>/dev/null; then
     bad "read-write server started" "exited: $(tail -2 "$work/server-neg.log")"
@@ -718,7 +797,7 @@ else
     ok "the download path serves no directory listing" ""
 fi
 
-kill "$srv_pid" 2>/dev/null; wait "$srv_pid" 2>/dev/null || true
+stop_server "$srv_pid"; srv_pid=
 
 # --- verdict ----------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
