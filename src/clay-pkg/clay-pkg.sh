@@ -118,7 +118,7 @@ cleanup() {
     fi
     return $rc
 }
-
+trap cleanup EXIT
 
 # Create the private scratch directory, once per run, in THIS shell.
 stage_init() {
