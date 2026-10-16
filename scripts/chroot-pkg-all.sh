@@ -1263,9 +1263,15 @@ done
 # Assert the removal actually removed something. An upstream busybox that renames or drops an
 # applet would otherwise make this block a silent no-op, and the image would go back to
 # shipping whatever mkunion then has to clean up.
+#
+# The pattern matches a whole word ANYWHERE in the list: `$dropped` accumulates one leading
+# space per name (" halt poweroff reboot ip"), so an unanchored `*" $a"` would only ever match
+# the LAST name and abort the build on the other three (measured: halt/poweroff/reboot FATAL,
+# ip ok). Padding both sides of the pattern is what makes it a word match rather than a
+# suffix match.
 for a in halt poweroff reboot ip; do
-    case "$dropped" in
-        *" $a") ;;
+    case " $dropped " in
+        *" $a "*) ;;
         *) echo "FATAL: busybox $a was not in the applet farm, so this block dropped nothing" >&2
            echo "       Re-measure: CLAY may no longer need to remove it, or busybox changed." >&2
            exit 1 ;;
