@@ -27,7 +27,12 @@
 #
 # Repository config: /etc/clay/repos.conf
 #   Format: name|url|enabled (1/0)
-#   Index: <url>/index.txt with lines: name|version|arch|deps|sha256|description
+#   Index: <url>/index.txt with lines:
+#     name|version|arch|deps|sha256|description|url
+#   The url field is whatever the repository wrote. It may be absolute, or relative to the
+#   repository base (clay-repo-server writes "/packages/<file>", which is relative) — resolve_url
+#   handles both, because handing a relative URL to curl fails with "curl: (3) URL rejected:
+#   No host part in the URL".
 #
 # The trusted public keys must be available at /usr/lib/clay/trusted-keys/*.pub
 # (installed by clay-install from the running system, and shipped with CLAY itself).
@@ -421,6 +426,88 @@ cmd_remove() {
 }
 
 # Upgrade a package
+
+# Resolve an index URL against the repository it came from.
+#
+# The index URL may be absolute ("http://host/x.clay") or relative ("/packages/x.clay", which
+# is what src/clay-repo-server writes). Passing a relative URL straight to curl fails:
+#     curl: (3) URL rejected: No host part in the URL
+# and every remote install in the field stopped there (B-2).
+resolve_url() {
+    local base="$1" url="$2"
+    case "$url" in
+        http://*|https://*|file://*) printf '%s' "$url"; return 0 ;;
+    esac
+    base="${base%/}"
+    case "$url" in
+        /*) printf '%s%s' "$base" "$url" ;;
+        *)  printf '%s/%s' "$base" "$url" ;;
+    esac
+}
+
+
+# The repository an index file came from, and therefore the base its relative URLs hang off.
+# The index file is named after the repository, so this is a lookup rather than a guess.
+repo_base_for_index() {
+    local idx="$1" rn
+    rn=$(basename "$idx")
+    rn="${rn%.idx}"
+    awk -F'|' -v r="$rn" '$1==r {print $2; exit}' "$REPO_FILE" 2>/dev/null
+}
+
+
+# Find a package in the index. Sets IDX_ROW and IDX_FILE.
+index_lookup() {
+    local n="$1" f row
+    IDX_ROW=""
+    IDX_FILE=""
+    for f in "$INDEX_DIR"/*.idx; do
+        [[ -f "$f" ]] || continue
+        row=$(awk -F'|' -v n="$n" '$1==n {print; exit}' "$f")
+        if [[ -n "$row" ]]; then
+            IDX_ROW="$row"
+            IDX_FILE="$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
+
+# Download a package and its detached signature into the private staging directory, check the
+# digest the index published, and set FETCHED_PKG to the copy that must be installed.
+#
+# Three separate defects, one place:
+#   * the .sig was never downloaded, so every remote install died in verify_signature with
+#     "UNVERIFIED ...: no signature" (B-2);
+#   * the URL was handed to curl unresolved (B-2, see resolve_url);
+#   * the index digest was never checked. The index is UNSIGNED, so it is exactly the part an
+#     attacker controls: serving an older validly-signed package (a rollback) or withholding
+#     updates (a freeze) needs nothing but a change to this line (H-3).
+download_from_index() {   # <index-file> <url> <sha256> <dest-basename>
+    local idx="$1" url="$2" want="$3" dest_name="$4"
+    local base full dest got
+    base=$(repo_base_for_index "$idx")
+    [[ -n "$base" ]] || die "No repository URL is configured for the index $(basename "$idx").
+       Refusing to guess a base for the relative URL $url."
+    full=$(resolve_url "$base" "$url")
+    stage_init
+    dest="$STAGE_DIR/$dest_name"
+    msg "Downloading $full"
+    curl -fsSL "$full" -o "$dest" || die "Failed to download $full"
+    curl -fsSL "$full.sig" -o "$dest.sig" \
+        || die "Failed to download the signature $full.sig
+       A package CLAY cannot authenticate is not a package CLAY will install."
+    if [[ -n "$want" && "$want" != "-" ]]; then
+        got=$(sha256_of "$dest")
+        [[ "$got" = "$want" ]] || die "REFUSED $(basename "$dest"): the repository index says this
+       package has digest $want, the download hashes to $got. Either the index is wrong or the
+       download was altered in transit. Nothing was installed."
+    fi
+    FETCHED_PKG="$dest"
+    return 0
+}
+
 cmd_upgrade() {
     local pkg="${1:?usage: clay-pkg upgrade <file.clay>}"
     shift || true
@@ -477,39 +564,56 @@ cmd_upgrade() {
 
 # Upgrade all installed packages
 cmd_upgrade_all() {
+    parse_flags "$@"
     [[ -f "$REPO_FILE" ]] || die "No repository config at $REPO_FILE. Run 'clay-pkg sync' first."
     [[ -d "$INDEX_DIR" ]] || die "No package index. Run 'clay-pkg sync' first."
 
     msg "Checking for upgrades..."
     local upgrades=0
+    local d name cur_ver f row v best_row best_ver best_file best_url best_sha c
     for d in "$STATE_DIR"/*/version; do
         [[ -f "$d" ]] || continue
-        local name cur_ver
         name=$(basename "$(dirname "$d")")
         cur_ver=$(cat "$d")
 
-        # Find latest version in index
-        local latest_ver latest_pkg
-        latest_ver=$(awk -F'|' -v n="$name" '$1==n {print $2}' "$INDEX_DIR"/*.idx 2>/dev/null | sort -V | tail -1)
-        [[ -z "$latest_ver" ]] && continue
-
-        if [[ "$latest_ver" != "$cur_ver" ]]; then
-            msg "Upgrade available: $name $cur_ver -> $latest_ver"
-            # Find the package file (would need to download)
-            local pkg_url
-            pkg_url=$(awk -F'|' -v n="$name" -v v="$latest_ver" '$1==n && $2==v {print $3}' "$INDEX_DIR"/*.idx 2>/dev/null | head -1)
-            if [[ -n "$pkg_url" ]]; then
-                local tmp_pkg="/tmp/${name}-${latest_ver}.clay"
-                msg "Downloading $pkg_url..."
-                if curl -fsSL "$pkg_url" -o "$tmp_pkg"; then
-                    cmd_upgrade "$tmp_pkg"
-                    rm -f "$tmp_pkg"
-                    upgrades=$((upgrades + 1))
-                else
-                    warn "Failed to download $pkg_url"
-                fi
+        # The newest version any configured index offers. `sort -V` over the rows, so a
+        # lexicographic "9.2 beats 10.0" cannot decide which one to install.
+        best_row=""; best_ver=""; best_file=""; best_url=""; best_sha=""
+        for f in "$INDEX_DIR"/*.idx; do
+            [[ -f "$f" ]] || continue
+            row=$(awk -F'|' -v n="$name" '$1==n {print; exit}' "$f")
+            [[ -n "$row" ]] || continue
+            v=$(printf '%s' "$row" | cut -d'|' -f2)
+            if [[ -z "$best_ver" ]] || [ "$(version_cmp "$v" "$best_ver")" -gt 0 ]; then
+                best_ver="$v"; best_row="$row"; best_file="$f"
+                # field 7 is the URL. It used to read field 3, which is the architecture, and
+                # then try to curl "x86_64" (B-2).
+                best_url=$(printf '%s' "$row" | cut -d'|' -f7)
+                best_sha=$(printf '%s' "$row" | cut -d'|' -f5)
             fi
+        done
+        [[ -n "$best_ver" ]] || continue
+
+        c=$(version_cmp "$best_ver" "$cur_ver")
+        if [ "$c" -eq 0 ]; then
+            continue
         fi
+        if [ "$c" -lt 0 ]; then
+            if [ "$ALLOW_DOWNGRADE" -eq 1 ]; then
+                msg "Downgrade allowed: $name $cur_ver -> $best_ver"
+            else
+                # Treats "different" as "up to date" would re-install an older package over a
+                # newer one every time it ran. Refused unless asked for (H-3/M-3).
+                msg "Skipping $name: the repository offers $best_ver, older than the installed $cur_ver"
+                continue
+            fi
+        else
+            msg "Upgrade available: $name $cur_ver -> $best_ver"
+        fi
+
+        download_from_index "$best_file" "$best_url" "$best_sha" "${name}-${best_ver}.clay"
+        cmd_upgrade "$FETCHED_PKG"
+        upgrades=$((upgrades + 1))
     done
     [[ "$upgrades" -eq 0 ]] && msg "All packages up to date" || msg "Upgraded $upgrades package(s)"
 }
@@ -650,6 +754,7 @@ cmd_verify_installed() {
 
 # Sync repository indexes
 cmd_sync() {
+    parse_flags "$@"
     [[ -f "$REPO_FILE" ]] || die "No repository config at $REPO_FILE"
 
     msg "Syncing repositories..."
@@ -673,7 +778,10 @@ cmd_sync() {
     done < "$REPO_FILE"
 
     local total
-    total=$(wc -l "$INDEX_DIR"/*.idx 2>/dev/null | awk '{print $1}')
+    # `wc` on a glob that matches nothing exits 1, and under `set -e` in a pipeline that
+    # aborted the whole sync after it had already reported success -- with no index and no
+    # error message. Report zero instead.
+    total=$(wc -l "$INDEX_DIR"/*.idx 2>/dev/null | awk 'END {print $1+0}') || total=""
     msg "Sync complete. Total packages indexed: ${total:-0}"
 }
 
@@ -683,7 +791,9 @@ cmd_search() {
     [[ -d "$INDEX_DIR" ]] || die "No package index. Run 'clay-pkg sync' first."
 
     msg "Searching for '$term'..."
-    grep -i "$term" "$INDEX_DIR"/*.idx 2>/dev/null | while IFS='|' read -r name ver arch deps sha256 desc; do
+    # name|version|arch|deps|sha256|description|url -- seven fields. Reading six put the URL
+    # in $desc, so every search result ended in "/packages/x.clay" (B-2, same defect).
+    grep -i "$term" "$INDEX_DIR"/*.idx 2>/dev/null | while IFS='|' read -r name ver arch deps sha256 desc url; do
         [[ -z "$name" ]] && continue
         local installed_ver=""
         [[ -f "$STATE_DIR/$name/version" ]] && installed_ver=$(cat "$STATE_DIR/$name/version")
@@ -696,15 +806,16 @@ cmd_search() {
 # Install from remote repository
 cmd_install_remote() {
     local name="${1:?usage: clay-pkg install-remote <name>}"
+    shift || true
+    parse_flags "$@"
     [[ -d "$INDEX_DIR" ]] || die "No package index. Run 'clay-pkg sync' first."
 
     # Find package in index
-    local entry
-    entry=$(grep "^${name}|" "$INDEX_DIR"/*.idx 2>/dev/null | head -1)
-    [[ -n "$entry" ]] || die "Package '$name' not found in index"
+    index_lookup "$name" || die "Package '$name' not found in index"
 
-    IFS='|' read -r pkg_name ver arch deps sha256 desc url <<< "$entry"
-    [[ -n "$url" ]] || die "No download URL for $name"
+    local pkg_name ver arch deps sha256 desc url
+    IFS='|' read -r pkg_name ver arch deps sha256 desc url <<< "$IDX_ROW"
+    [[ -n "$url" ]] || die "No download URL for $name in $(basename "$IDX_FILE")"
 
     # Check if already installed
     if [[ -d "$STATE_DIR/$name" ]]; then
@@ -712,34 +823,17 @@ cmd_install_remote() {
         cur_ver=$(cat "$STATE_DIR/$name/version" 2>/dev/null || echo "unknown")
         if [[ "$cur_ver" == "$ver" ]]; then
             msg "Package $name-$ver already installed"
-            return
-        else
-            msg "Upgrading $name from $cur_ver to $ver..."
-            cmd_upgrade_remote "$name" "$ver" "$url"
-            return
+            return 0
         fi
+        msg "Upgrading $name from $cur_ver to $ver..."
+        download_from_index "$IDX_FILE" "$url" "$sha256" "${name}-${ver}.clay"
+        cmd_upgrade "$FETCHED_PKG"
+        return 0
     fi
 
     msg "Installing $name-$ver from remote..."
-    local tmp_pkg="/tmp/${name}-${ver}.clay"
-    if curl -fsSL "$url" -o "$tmp_pkg"; then
-        cmd_install "$tmp_pkg"
-        rm -f "$tmp_pkg"
-    else
-        die "Failed to download $url"
-    fi
-}
-
-# Helper for remote upgrade
-cmd_upgrade_remote() {
-    local name="${1:?}" ver="${2:?}" url="${3:?}"
-    local tmp_pkg="/tmp/${name}-${ver}.clay"
-    if curl -fsSL "$url" -o "$tmp_pkg"; then
-        cmd_upgrade "$tmp_pkg"
-        rm -f "$tmp_pkg"
-    else
-        die "Failed to download $url"
-    fi
+    download_from_index "$IDX_FILE" "$url" "$sha256" "${name}-${ver}.clay"
+    cmd_install "$FETCHED_PKG"
 }
 
 # Show transaction history
