@@ -664,6 +664,15 @@ def main():
         out = run_cmd("K", "ls /usr/lib/clay/trusted-keys/*.pub | wc -l", 60)
         check(last(out) == "1", "the installed system carries the trusted keyring",
               "%s key(s)" % last(out))
+        # /dev/fd, because a target without it cannot run a staged upgrade at all. MEASURED on
+        # the run before this check existed: `ls /dev/fd` answered "No such file or directory",
+        # and `clay-pkg upgrade-all` then died with "/dev/fd/63: No such file or directory"
+        # inside its swap. It is checked here, early and cheaply, rather than being discovered
+        # as a line-number error inside another program nine steps later.
+        out = run_cmd("DFD", "readlink /dev/fd; test -e /dev/fd/0 && echo resolves", 60)
+        check("/proc/self/fd" in (out or "") and "resolves" in (out or ""),
+              "the installed system has /dev/fd (process substitution needs it)",
+              " / ".join((out or "no reply").split()[:4]))
 
         # Point the client at the host through user-mode NAT. 10.0.2.2 is slirp's gateway,
         # which libslirp maps onto the host's loopback -- which is why the repository is

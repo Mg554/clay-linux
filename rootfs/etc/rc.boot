@@ -53,6 +53,38 @@ mount -t proc     proc     /proc 2>/dev/null || true
 mount -t sysfs    sysfs    /sys  2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev  2>/dev/null || true
 
+# /dev/fd, /dev/stdin, /dev/stdout, /dev/stderr.
+#
+# devtmpfs creates device nodes and nothing else; these four are symlinks into /proc/self/fd
+# that every other distribution gets from systemd-tmpfiles or an init script. CLAY has neither,
+# and nothing in this tree created them: measured on an INSTALLED system, `ls /dev/fd` answers
+# "No such file or directory".
+#
+# What that costs, measured: bash's process substitution -- `while ...; done < <(cmd)` -- opens
+# /dev/fd/63 for the pipe, so every process substitution in a script fails. `clay-pkg upgrade-all`
+# died inside its staged upgrade with
+#
+#     /usr/bin/clay-pkg: line 617: /dev/fd/63: No such file or directory
+#     awk: fatal: cannot open file `/tmp/clay-pkg.XXXXXX/newfiles' for reading: No such file or directory
+#
+# The second line is the first one's consequence, not a second defect: the failed redirection
+# ends the script under `set -e`, the EXIT trap removes the private staging directory, and the
+# awk that was forked for the substitution then finds its input gone. /tmp was NOT the problem
+# -- the same probe measured a 985 MB tmpfs at 1% used.
+#
+# Created here, right after the devtmpfs mount that defines /dev, and asserted below: a missing
+# /dev/fd breaks every shell tool that uses process substitution, and the only symptom is a
+# line-number error inside some other program.
+ln -sf /proc/self/fd   /dev/fd      2>/dev/null || true
+ln -sf /proc/self/fd/0 /dev/stdin   2>/dev/null || true
+ln -sf /proc/self/fd/1 /dev/stdout  2>/dev/null || true
+ln -sf /proc/self/fd/2 /dev/stderr  2>/dev/null || true
+if [ -e /dev/fd/0 ] && [ -e /dev/stdout ]; then
+    echo "CLAY-DEVFD-OK (/dev/fd -> /proc/self/fd)"
+else
+    echo "CLAY-DEVFD-FAIL: /dev/fd/0 does not resolve; process substitution is broken on this system"
+fi
+
 # /dev/pts and /dev/shm MUST be mounted here, after the devtmpfs remount above,
 # and not by clay-init. A devpts superblock mounted before the remount belongs
 # to the previous devtmpfs instance: its ptmx device registers against a /dev
