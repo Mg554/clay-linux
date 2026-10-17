@@ -677,13 +677,19 @@ def main():
         # source is the first of two layers; KERNEL_NOISE in run_cmd is the second, because a
         # message already in the pipe buffer cannot be recalled.
         out = run_cmd("PK", "echo 1 > /proc/sys/kernel/printk 2>&1; cat /proc/sys/kernel/printk", 60)
-        # The FIRST field, not "1" anywhere: /proc/sys/kernel/printk is four numbers and the
-        # default ("4 4 1 7") already contains a 1, so a substring test can never fail. Only
-        # field 1 is the console level, and only 1 means "KERN_ALERT only".
-        pk = (out or "").strip().splitlines()
-        pk_level = pk[-1].split()[0] if pk and pk[-1].split() else "?"
-        check(pk_level == "1", "kernel printk quieted to level 1 for the session",
-              "printk is now '%s' (first field %s)" % (last(out) or "unchanged", pk_level))
+        # Parse the VALUE, not "the last line". MEASURED, r1: the session's PTY banner
+        # ("clay-session-run: PTY ready at session ready (...)") arrives asynchronously and can
+        # land INSIDE the marker window, so the last line was the banner and a last-line parse
+        # reported "first field clay-session-run:" -- the write had worked and the check could
+        # not tell. /proc/sys/kernel/printk is four numbers, so the value is the only line in
+        # that window that matches; a banner, a warning or a lost character does not invent one.
+        # Only field 1 is the console level, and only "1" means KERN_ALERT only -- the default
+        # "4 4 1 7" already contains a 1 in field 3, which is why a substring test could not fail.
+        m = re.search(r"(?m)^(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$", out or "")
+        check(m is not None and m.group(1) == "1",
+              "kernel printk quieted to level 1 for the session",
+              "printk is now '%s' (first field %s)" % (m.group(0).strip() if m else "not read",
+                                                      m.group(1) if m else "?"))
 
         out = run_cmd("U", "id -u")
         check(last(out) == "0", "the shell really is uid 0", repr(last(out)) or "no reply")
