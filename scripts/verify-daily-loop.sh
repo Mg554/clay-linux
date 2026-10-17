@@ -796,15 +796,14 @@ def main():
         # now run every time: what /tmp is, whether it is full, how many descriptors the shell
         # may open, and what is mounted there. One console round-trip, no verdict attached.
         probe = run_cmd("UPP", PROBE_CMD, 90) or "(no probe output)"
-        out = run_cmd("V2", "cat /var/lib/clay/installed/%s/version" % PKG, 60)
-        # ...and again AFTER the reboot, because the reboot is what proves the identity came from
-        # the installed disk rather than from anything the installer's medium still had mounted.
-        out = run_cmd("OSR2", ". /etc/os-release 2>/dev/null && echo \"$ID $VERSION_ID\"", 60)
-        check((out or "").strip() == "clay 0.3.0",
-              "after the reboot the system still reports clay 0.3.0",
-              "ID/VERSION_ID = %r" % ((out or "no reply").strip()[:40]))
-        check(last(out) == "2.0", "the recorded version is 2.0 before the reboot",
-              repr(last(out)) + " | upgrade output: " + " / ".join(upg_out.splitlines()[:20])
+        # Each check gets its OWN variable from here on. They all shared `out`, and adding the
+        # os-release check in front of the version check silently made the version check read the
+        # os-release answer: MEASURED, r1 on the os-release image, "the recorded version is 2.0
+        # before the reboot -- 'clay 0.3.0'". A shared scratch variable is a gate bug waiting for
+        # the next check anyone adds.
+        ver_before = run_cmd("V2", "cat /var/lib/clay/installed/%s/version" % PKG, 60)
+        check(last(ver_before) == "2.0", "the recorded version is 2.0 before the reboot",
+              repr(last(ver_before)) + " | upgrade output: " + " / ".join(upg_out.splitlines()[:20])
               + " | guest at failure: " + " / ".join(probe.splitlines()[:12]))
 
         # ---- 5. reboot, and the state has to survive it
@@ -837,9 +836,15 @@ def main():
                 break
         check(ready2, "console usable after the reboot")
 
-        out = run_cmd("W", "cat /var/lib/clay/installed/%s/version" % PKG, 60)
-        check(last(out) == "2.0", "AFTER THE REBOOT the installed version is still 2.0",
-              repr(last(out)) or "no reply")
+        ver_after = run_cmd("W", "cat /var/lib/clay/installed/%s/version" % PKG, 60)
+        # The release identity, read AFTER the reboot: the reboot is what proves it came from the
+        # installed disk rather than from the installer's medium, which is still attached here.
+        osr_after = run_cmd("OSR2", ". /etc/os-release 2>/dev/null && echo \"$ID $VERSION_ID\"", 60)
+        check((osr_after or "").strip() == "clay 0.3.0",
+              "AFTER THE REBOOT the system still reports clay 0.3.0",
+              "ID/VERSION_ID = %r" % ((osr_after or "no reply").strip()[:40]))
+        check(last(ver_after) == "2.0", "AFTER THE REBOOT the installed version is still 2.0",
+              repr(last(ver_after)) or "no reply")
         out = run_cmd("G2", "cat /usr/share/m6/version; /usr/bin/%s" % PKG, 60)
         check("version 2.0" in (out or ""), "AFTER THE REBOOT the payload on disk is v2",
               repr(out.strip()[:60]) if out else "no reply")
