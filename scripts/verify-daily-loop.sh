@@ -941,11 +941,25 @@ GOK=$(grep -c '^PASS' "$DRPT" 2>/dev/null || true); GOK=${GOK:-0}
 # what was meant: this is a count, and zero is a legitimate answer to it.
 GFAIL=$(grep -c '^FAIL' "$DRPT" 2>/dev/null || true); GFAIL=${GFAIL:-0}
 pass=$((pass+GOK)); fail=$((fail+GFAIL))
-if [ "$DRC" = 0 ] && [ "$GFAIL" = 0 ]; then
-    ok "every guest step passed" "$GOK checks in ${DWALL}s; serial log $(wc -c < "$DSER") bytes"
-else
+# The floor. A driver that exits 0 having run NOTHING writes no report, or an empty one, and
+# GOK=0 with GFAIL=0 satisfied the test above -- so "every guest step passed" could be printed
+# for a gate that had tested nothing. GOK is the number of checks the driver reports, so a
+# minimum derived from a run that demonstrably worked is the honest floor: r1h (the first run
+# in which the whole guest loop passed) reported 34 PASS and 0 FAIL, so 34 is the number below
+# which something did not happen. Missing report and short report fail, separately, so the
+# message says which.
+MIN_GUEST_CHECKS=34
+if [ ! -s "$DRPT" ]; then
+    bad "every guest step passed" "driver rc=$DRC but its report $DRPT is missing or empty (GOK=$GOK); the driver ran nothing"
+    tail -25 "$DSER" | sed 's/^/         /'
+elif [ "$GOK" -lt "$MIN_GUEST_CHECKS" ]; then
+    bad "every guest step passed" "driver rc=$DRC, $GFAIL failure(s), but only $GOK of at least $MIN_GUEST_CHECKS guest checks reported; the driver did not finish"
+    tail -25 "$DSER" | sed 's/^/         /'
+elif [ "$DRC" != 0 ] || [ "$GFAIL" != 0 ]; then
     bad "every guest step passed" "driver rc=$DRC, $GFAIL failure(s); last console:"
     tail -25 "$DSER" | sed 's/^/         /'
+else
+    ok "every guest step passed" "$GOK checks in ${DWALL}s; serial log $(wc -c < "$DSER") bytes"
 fi
 
 SHA_POST2=$(sha256sum "$ART" | cut -d' ' -f1)
