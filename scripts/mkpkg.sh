@@ -39,6 +39,11 @@ keys_dir="$project_root/keys"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/.clay"
+# Scratch files live in $work, NOT in $work/.clay. The archive is built with
+# `-C "$work" .clay`, which takes the whole directory, so anything left in .clay/ is packed
+# as payload: a first attempt put these two there and every package then held two entries
+# its manifest did not list, which scripts/pkg-closure.sh rejected for all six rebuilt
+# packages ("lists 405 files but tar holds 407 payload entries").
 
 # The file list first, on its own, so the `config:` section above can be checked against it.
 # `<path> <hash|-> <mode>` per line; a path may contain a space, so the path is everything
@@ -56,7 +61,7 @@ while read -r type mode path; do
         printf 'FAIL mkpkg: unsupported type %s: %s\n' "$type" "$rel" >&2
         exit 1
     fi
-done > "$work/.clay/filelist"
+done > "$work/filelist"
 
 # The paths a `config:` declaration may name: the regular files this package ships. A
 # directory ("-" as the hash) and a symlink (LINK:<target>) are not configuration -- one is a
@@ -65,7 +70,7 @@ awk '{
     mode = $NF; hash = $(NF - 1); path = ""
     for (i = 1; i <= NF - 2; i++) path = (i == 1 ? $i : path " " $i)
     if (path != "" && hash != "-" && hash !~ /^LINK:/) print path
-}' "$work/.clay/filelist" > "$work/.clay/configurable"
+}' "$work/filelist" > "$work/configurable"
 
 {
     printf 'name: %s\nversion: %s\narch: %s\ndepends: %s\n' \
@@ -97,7 +102,7 @@ awk '{
                         "$name" "$_c" >&2
                     exit 1 ;;
             esac
-            if ! grep -qxF "$_c" "$work/.clay/configurable"; then
+            if ! grep -qxF "$_c" "$work/configurable"; then
                 printf 'FAIL mkpkg: %s declares config path "%s", which it does not ship as a regular file\n' \
                     "$name" "$_c" >&2
                 printf '       A config declaration exempts that path from verify-installed'"'"'s hash\n' >&2
@@ -108,7 +113,7 @@ awk '{
         done
     fi
     printf 'files:\n'
-    cat "$work/.clay/filelist"
+    cat "$work/filelist"
 } > "$work/.clay/manifest"
 
 # Payload + manifest, deterministic order, root-owned, xz.
