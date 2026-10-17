@@ -79,10 +79,22 @@ waitfor 'CLAY-INIT-UP' || true
 waitfor 'CLAY-INSTALLED-ROOT-OK' || true
 waitfor 'CLAY-NET-OK' || true
 
-# 3) Login as root - wait for the SECOND occurrence of login prompt (first might be early)
-# agetty prints "clay login:" multiple times; we need the one that's actually ready
-waitfor_n 'clay login:' 2 || bad "guest: console login prompt" "no login: prompt"
-grep -q 'clay login:' "$guestlog" && ok "guest: console login prompt" "serial shows 'clay login:'" || true
+# 3) Wait for the login prompt.
+#
+# This used to wait for the SECOND occurrence of "clay login:", on the theory that the first might
+# be too early to use. How many have appeared by a given second is a RACE, not a property, and the
+# gate proved it by contradicting itself inside one run -- MEASURED, 2026-10-17, this file:
+#     FAIL  guest: console login prompt   no login: prompt
+#     PASS  guest: console login prompt   serial shows 'clay login:'
+#     PASS  guest: username accepted      Password prompt appeared
+# The count was still 1 when the 120 s wait expired (the serial log ends the run with 3 of them);
+# the prompt was there, and the login then worked.
+#
+# So this waits for ONE prompt, which is what the check means, and readiness is proved directly by
+# the login below: no "Password:" after the username is a FAIL, not a SKIP.
+waitfor 'clay login:' || bad "guest: console login prompt" "no login: prompt"
+grep -q 'clay login:' "$guestlog" && ok "guest: console login prompt (serial echo)" \
+    "serial shows 'clay login:'" || true
 
 # THREE OUTCOMES, and they are not the same fact. This was one `if` that turned every failure into
 # a SKIP, which would have hidden a broken login path behind "no credential":
