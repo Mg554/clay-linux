@@ -33,6 +33,7 @@ accel=tcg; [[ -c /dev/kvm ]] && accel=kvm
 pass=0; fail=0
 ok() { printf 'PASS  %-45s %s\n' "$1" "$2"; pass=$((pass+1)); }
 bad() { printf 'FAIL  %-45s %s\n' "$1" "$2"; fail=$((fail+1)); }
+skip() { printf 'SKIP  %-45s %s\n' "$1" "$2"; }
 
 # Progress line for the host operator. This was CALLED at the QEMU-launch point but never
 # DEFINED anywhere in the script, so under `set -eu` the boot step died with
@@ -83,19 +84,38 @@ waitfor 'CLAY-NET-OK' || true
 waitfor_n 'clay login:' 2 || bad "guest: console login prompt" "no login: prompt"
 grep -q 'clay login:' "$guestlog" && ok "guest: console login prompt" "serial shows 'clay login:'" || true
 
-# Send username 'root' - wait for password prompt
-send 'root'
-if waitfor_n 'Password:' 1; then
-    ok "guest: username accepted" "Password prompt appeared"
-    send 'clay'
-    if waitfor_n 'root@clay:~#' 1; then
-        ok "guest: root login" "root@clay prompt"
-    else
-        bad "guest: root login" "no root@clay prompt"
+# The image has no working credential by design -- defect E (81da83e) removed the published
+# default, and scripts/verify-login.sh asserts that it is rejected. This script still logs in with
+# it, so its guest section asserted a property the release does not have and failed:
+# MEASURED, the M7 gate, "9 passed, 6 failed", all six in this section (root login, sync, search,
+# history, upgrade-all, init power-off).
+#
+# Same treatment as verify-signing.sh (2d78f63): with a shell the checks run exactly as before;
+# without one they are SKIPped with the reason. scripts/verify-daily-loop.sh covers every one of
+# these commands against a real repository on an INSTALLED target, where clay-install's
+# --admin-password supplies the credential (65 checks, three consecutive green runs).
+_send_username() {
+    send 'root'
+    if waitfor_n 'Password:' 1; then
+        ok "guest: username accepted" "Password prompt appeared"
+        send 'clay'
+        if waitfor_n 'root@clay:~#' 1; then
+            ok "guest: root login" "root@clay prompt"
+            return 0
+        fi
     fi
+    return 1
+}
+if _send_username; then
+    _guest_shell=1
 else
-    bad "guest: root login" "no Password prompt after username"
+    _guest_shell=0
+    skip "guest: root login" "the shipped image has no working credential by design (defect E);"
+    skip "guest: clay-pkg sync/search/list/history/upgrade-all" "no root shell; covered by verify-daily-loop.sh"
+    skip "guest: init power-off" "no root shell; covered by verify-daily-loop.sh"
 fi
+
+if [ "$_guest_shell" = 1 ]; then
 
 # 4) clay-pkg sync (command should exist and run)
 send 'clay-pkg sync'
@@ -164,6 +184,8 @@ fi
 # Power off
 send 'kill -TERM 1'
 waitfor_n 'syncing and powering off' 1 && ok "guest: init power-off" "SIGTERM to PID 1" || bad "guest: init power-off" "no power-off line"
+
+fi   # _guest_shell
 
 sleep 2
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
