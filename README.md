@@ -2,6 +2,12 @@
 
 Our confirmed goal is to build **CLAY**, our own from-scratch Linux distribution. This README is the project's **working guide for contributors and AI assistants**: it records project rules, a proposed roadmap, and verified achievements. **Keep it updated as the project evolves.** These project instructions do not override system instructions, tool permissions, or safety requirements.
 
+- Release: **v0.3.0** (annotated, local) — 144 signed `.clay` packages, a GPT image that
+  installs onto a real disk and boots, and the daily loop (`scripts/verify-daily-loop.sh`)
+  green three times running: boot -> login -> `clay-pkg sync` -> `install-remote` -> v2 published
+  -> `upgrade-all` -> reboot -> version survives -> `verify-installed` clean over all 145
+  packages. Image `sha256:d838e4540b881660bff66818e29e8dc3fc6730641fb36df53fbd04a4960cd5a9`. Reproducibility (H-6, a second independent build compared
+  byte for byte) is **NOT** part of this release and is recorded as not done.
 - Status: **Phase 11 COMPLETE: repo server + hardening + Go + full hardened rebuild** — every one of the 41 runtime packages rebuilt and packed with hardening flags (`-fstack-protector-strong`, `-fstack-clash-protection`, `-fcf-protection=full`, `-D_FORTIFY_SOURCE=3`, full RELRO, PIE); Go 1.22.5 packaged (pin 43→44); `clay-repo-server` Go HTTP repository server (static file serving of `.clay`+`.sig`, generated `index.txt`, Bearer-token `POST /api/upload`) with vendored deps for hermetic chroot builds; `clay-pkg upload` subcommand. `scripts/verify-repo.sh` 13/13. `verify-all.sh` includes P10 + P11.
 - Started: 2026-09-17
 - Host platform: Fedora Linux 44 (Server), x86_64 — audit: `docs/host-audit.md`
@@ -89,6 +95,11 @@ unprivileged bubblewrap chroot) — decision `docs/decisions/0003-phase2-method.
 - [x] Networking inside the booted distro — `/etc/rc.boot` proto-init (brought up after `switch_root`): hostname, `lo`, DHCP via busybox `udhcpc` + lease handler writing `/etc/resolv.conf`; verified inside QEMU (virtio-net + slirp): `inet 10.0.2.15/8`, default route, and a live `nslookup example.com` A-record resolve
 - [x] User documentation (`docs/union-linux-handbook.md`) — what CLAY is, build-from-zero order, feature-by-feature test table, interactive QEMU recipes, daily workflow, troubleshooting map
 - [x] One-shot feature tester (`scripts/verify-all.sh`) — runs every per-phase verifier (cross toolchain, chroot smoke, native gcc, base pkgs, both QEMU boots, package closure, DHCP marker) → 11/11 PASS; each FAIL names its recovery command
+- [x] Tag **v0.3.0** release — the M6 daily loop verified three consecutive runs (61 passed, 0 failed
+  each); `clay-pkg verify-installed` reports 0 packages with problems over all 144 installed packages on
+  the image and 145 in the guest; source integrity is now actually verified with `gpgv` where a
+  signature and a trusted key are both in-tree (16 of 146 sources), and the remainder are counted
+  rather than implied; all pin rows fetch over HTTPS. Annotated tag, LOCAL only (no push).
 - [x] Tag v0.1.0 release with reproducible build from clean checkout — clean clone at `a73581a`, `scripts/build-all.sh` all 19 steps green, `verify-all.sh` 11/11 PASS, annotated tag `v0.1.0` created
 - [x] Real user-facing tools through the pipeline — **nano 9.2** (real editor; `--disable-utf8/--disable-nls/--disable-libmagic` to match CLAY's narrow ncurses) and **mandoc 1.14.6 + man-pages 6.19** (real `man`/`apropos`/`whatis` beating busybox's stub); pins → fetch+verify → recipes → `.clay` → `mkunion` (mandoc.db indexed over the final union tree); boot-verified in QEMU: `nano --version`, interactive edit+save, `man ls`, `apropos gzip`, `whatis ls` — **Phase 5 polish complete (2026-09-22)**
 
