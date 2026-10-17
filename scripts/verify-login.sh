@@ -101,14 +101,45 @@ grep -q 'clay login:' "$guestlog" && ok "console agetty -> login:" "serial shows
 # What is worth asserting is the security property itself -- the shipped image must not
 # ACCEPT the old published credential, for either account. A test that passes only when the
 # system is secure is the correct polarity.
+#
+# THE POLARITY WAS WRONG IN BOTH DIRECTIONS, and this is a SECURITY gate, so the three outcomes
+# are now distinguished instead of collapsed:
+#
+#   * PASS  only on "Login incorrect" for THIS attempt. login has a deliberate fail delay, so the
+#          whole-file grep that was used here ran 0.8 s after the password -- before login had
+#          decided -- and then matched nothing. MEASURED on the boot of d838 (guest8.log):
+#          root's "Login incorrect" appears at line 413, i.e. it WAS rejected, and this check
+#          reported "root logged in with the old default password". A false FAIL on a secure
+#          system, and the clay attempt then "passed" only by matching ROOT's earlier rejection.
+#   * FAIL  if the account's shell prompt appears: the published credential authenticated.
+#          MEASURED as a live risk in the old code: `waitfor_n "${acct}@clay:~"` was on the PASS
+#          side, so a working default password produced "the published default credential is
+#          rejected".
+#   * FAIL  on neither within the timeout: no outcome. It is never PASS, because "I did not see
+#          it happen" is not evidence that it cannot.
+attempt=0
 for acct in root clay; do
+    attempt=$((attempt + 1))
+    _before=$(grep -c 'Login incorrect' "$guestlog" 2>/dev/null || echo 0)
     send "$acct"
     waitfor_n 'Password:' 1 || true
     send 'clay'
-    if grep -q 'Login incorrect' "$guestlog" || waitfor_n "${acct}@clay:~" 1; then
-        ok "the published default credential is rejected for $acct" "clay/$acct did not authenticate"
+    # 40 s covers login's three-attempt fail delay with room to spare; the old 0.8 s saw nothing.
+    _rejected=no; _prompt=no
+    if waitfor_n 'Login incorrect' $(( _before + 1 )) 2>/dev/null; then
+        _rejected=yes
+    elif waitfor_n "${acct}@clay" 1 2>/dev/null; then
+        _prompt=yes
+    fi
+    if [ "$_rejected" = yes ]; then
+        ok "the published default credential is rejected for $acct" \
+           "login reported 'Login incorrect' for attempt $attempt"
+    elif [ "$_prompt" = yes ]; then
+        bad "the published default credential is rejected for $acct" \
+            "SHELL PROMPT for $acct: the published default credential AUTHENTICATED"
     else
-        bad "the published default credential is rejected for $acct" "$acct logged in with the old default password"
+        bad "the published default credential is rejected for $acct" \
+            "no outcome within the timeout (neither 'Login incorrect' nor a shell prompt); NOT a pass"
     fi
     waitfor 'clay login:' 1 || true
 done
