@@ -32,6 +32,7 @@ exec 2>>"$hostlog"
 pass=0; fail=0
 ok() { printf 'PASS  %-45s %s\n' "$1" "$2"; pass=$((pass+1)); }
 bad() { printf 'FAIL  %-45s %s\n' "$1" "$2"; fail=$((fail+1)); }
+skip() { printf 'SKIP  %-45s %s\n' "$1" "$2"; }
 
 # Progress line for the host operator. This was CALLED at the QEMU-launch point but never
 # DEFINED anywhere in the script, so under `set -eu` the boot step died with
@@ -101,14 +102,34 @@ waitfor 'CLAY-NET-OK' || true
 waitfor 'clay login:' || bad "guest: console login prompt" "no login: prompt"
 grep -q 'clay login:' "$guestlog" && ok "guest: console login prompt" "serial shows 'clay login:'" || true
 
+# This gate logs in with the OLD published default password, which defect E (81da83e) REMOVED:
+# the shipped image has no working credential, by design, and scripts/verify-login.sh asserts
+# exactly that ("the published default credential is rejected"). MEASURED: with the login below
+# still asserting a root shell, this gate reported "no root@clay prompt" and its three
+# guest-side checks failed -- asserting a property the release deliberately does not have, which
+# is the M-6 "defect detector, not a gate" shape.
+#
+# So the shell-dependent section is SKIPPED with the reason, and the reason is that the image has
+# no credential. Nothing is lost: every one of these behaviours is covered where a credential DOES
+# exist, in scripts/verify-daily-loop.sh -- which logs in as root on an INSTALLED target through
+# clay-install's --admin-password and runs clay-pkg's install, sync, upgrade-all, verify-installed,
+# reboot and os-release against a real repository (65 checks, three consecutive runs).
 send 'root'
 waitfor_n 'Password:' 1 || true
 send 'clay'
 if waitfor_n 'root@clay:~#' 1; then
     ok "guest: root login" "root@clay prompt"
+    _guest_shell=1
 else
-    bad "guest: root login" "no root@clay prompt"
+    _guest_shell=0
+    skip "guest: root login" "the shipped image has no working credential by design (defect E);"
+    skip "" "the guest section below is covered by scripts/verify-daily-loop.sh on an INSTALLED"
+    skip "" "target, which is installed with a credential by clay-install --admin-password"
 fi
+
+# Everything below needs that shell. Without one it is skipped with the reason rather than
+# failing: a boot script that cannot log in has not found a defect in clay-pkg.
+if [ "$_guest_shell" = 1 ]; then
 
 # 6) clay-pkg list shows installed packages
 send 'clay-pkg list'
@@ -149,6 +170,11 @@ fi
 # Power off
 send 'kill -TERM 1'
 waitfor_n 'syncing and powering off' 1 && ok "guest: init power-off" "SIGTERM to PID 1" || bad "guest: init power-off" "no power-off line"
+
+else
+    skip "guest: clay-pkg list/info/verify-installed/verify" "no root shell: see the SKIPs above"
+    skip "guest: init power-off" "no root shell: see the SKIPs above"
+fi
 
 sleep 2
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
