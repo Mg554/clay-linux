@@ -677,8 +677,13 @@ def main():
         # source is the first of two layers; KERNEL_NOISE in run_cmd is the second, because a
         # message already in the pipe buffer cannot be recalled.
         out = run_cmd("PK", "echo 1 > /proc/sys/kernel/printk 2>&1; cat /proc/sys/kernel/printk", 60)
-        check("1" in (out or ""), "kernel printk quieted to level 1 for the session",
-              "printk is now '%s'" % (last(out) or "unchanged"))
+        # The FIRST field, not "1" anywhere: /proc/sys/kernel/printk is four numbers and the
+        # default ("4 4 1 7") already contains a 1, so a substring test can never fail. Only
+        # field 1 is the console level, and only 1 means "KERN_ALERT only".
+        pk = (out or "").strip().splitlines()
+        pk_level = pk[-1].split()[0] if pk and pk[-1].split() else "?"
+        check(pk_level == "1", "kernel printk quieted to level 1 for the session",
+              "printk is now '%s' (first field %s)" % (last(out) or "unchanged", pk_level))
 
         out = run_cmd("U", "id -u")
         check(last(out) == "0", "the shell really is uid 0", repr(last(out)) or "no reply")
@@ -927,8 +932,14 @@ echo
 echo "===== the guest driver's report ====="
 cat "$DRPT" 2>/dev/null
 echo
-GOK=$(grep -c '^PASS' "$DRPT" 2>/dev/null || echo 0)
-GFAIL=$(grep -c '^FAIL' "$DRPT" 2>/dev/null || echo 0)
+GOK=$(grep -c '^PASS' "$DRPT" 2>/dev/null || true); GOK=${GOK:-0}
+# `grep -c ... || echo 0` is the wrong idiom and this line WAS it: with no matches, grep prints
+# "0" AND exits 1, so the `||` branch appended a second line and GFAIL became "0\n0". Then
+# `[ "0\n0" = 0 ]` is false and a run in which the driver passed every check was reported as
+# "every guest step passed -- FAIL: driver rc=0, 0 failure(s)". MEASURED, r1h, whose driver
+# report held 34 PASS and 0 FAIL. `|| true` keeps the count and drops the exit status, which is
+# what was meant: this is a count, and zero is a legitimate answer to it.
+GFAIL=$(grep -c '^FAIL' "$DRPT" 2>/dev/null || true); GFAIL=${GFAIL:-0}
 pass=$((pass+GOK)); fail=$((fail+GFAIL))
 if [ "$DRC" = 0 ] && [ "$GFAIL" = 0 ]; then
     ok "every guest step passed" "$GOK checks in ${DWALL}s; serial log $(wc -c < "$DSER") bytes"
