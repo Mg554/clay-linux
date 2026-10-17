@@ -559,6 +559,14 @@ def main():
     def last(out):
         return out.strip().splitlines()[-1].strip() if out and out.strip() else ""
 
+    # The probe is sent as ONE shell line, so it cannot itself be what breaks the guest: every
+    # subshell is wrapped in a group whose failure is absorbed, and the whole thing ends in
+    # `head -12` so a pathological mount table cannot flood the console.
+    PROBE_CMD = ("readlink -f /tmp 2>&1 | sed 's/^/tmp is /'; "
+                 "{ df -h /tmp / ; } 2>&1 | tail -2; "
+                 "{ echo nofile=$(ulimit -n); ls /dev/fd 2>&1 | tr '\\n' ' '; echo; } 2>&1 | head -2; "
+                 "{ grep -E ' / | /tmp ' /proc/mounts; } 2>&1 | head -4")
+
     def clay(token, args, pattern, timeout=300):
         """Run clay-pkg in the GUEST and return (rc, lines matching pattern).
 
@@ -713,9 +721,18 @@ def main():
         # "Upgrading ... from 1.0 to 2.0..." and NOTHING explained it, because the evidence was
         # filtered away; this puts the whole of it in the report either way.
         upg_out = run_cmd("UPT", "tail -20 /tmp/m6.out", 60) or "(no output captured)"
+        # The guest's state at the moment the upgrade failed, ungated. The first M6b run died
+        # here with "line 617: /dev/fd/63: No such file or directory" and "awk: fatal: cannot
+        # open file /tmp/clay-pkg.XXXXXX/newfiles" -- the private staging directory clay-pkg
+        # had just created was gone, and bash could not allocate a descriptor for the
+        # process substitution that reads it. Nothing in the guest said why, so these probes
+        # now run every time: what /tmp is, whether it is full, how many descriptors the shell
+        # may open, and what is mounted there. One console round-trip, no verdict attached.
+        probe = run_cmd("UPP", PROBE_CMD, 90) or "(no probe output)"
         out = run_cmd("V2", "cat /var/lib/clay/installed/%s/version" % PKG, 60)
         check(last(out) == "2.0", "the recorded version is 2.0 before the reboot",
-              repr(last(out)) + " | upgrade output: " + " / ".join(upg_out.splitlines()[:20]))
+              repr(last(out)) + " | upgrade output: " + " / ".join(upg_out.splitlines()[:20])
+              + " | guest at failure: " + " / ".join(probe.splitlines()[:12]))
 
         # ---- 5. reboot, and the state has to survive it
         # `reboot -f`, not `reboot`: PID 1 here is clay-init, not systemd, and util-linux's
