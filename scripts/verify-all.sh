@@ -44,15 +44,31 @@ report_skip() { # name reason
 # Inside the sandbox the same binary works, because there / is CLAY's own rootfs (M6 NOTES N1), so
 # this is a property of the host and not of the product.
 HOST_CC="$project_root/toolchain/bin/x86_64-clay-linux-gnu-gcc"
-host_cc_probe() {   # prints the reason, or nothing when the compiler runs here
-    [ -x "$HOST_CC" ] || { echo "no in-tree cross compiler at $HOST_CC"; return; }
-    local err; err=$("$HOST_CC" --version 2>&1) || {
-        # The reason is the loader's own words, quoted: "version `GLIBC_2.38' not found".
-        printf '%s\n' "$err" | grep -oE "version .GLIBC(XX)?_?[0-9.]+. not found" | head -1 \
-            | tr -d '\n'
-        printf '%s' " | host: $(ldd --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+$')"
-        return
-    }
+
+# Returns a reason ONLY for the one host limitation this tree has: the in-tree cross compiler was
+# linked against a newer glibc/libstdc++ than the host provides, and the loader refuses it.
+#
+# Everything else returns EMPTY, so the caller keeps FAILING:
+#   * the compiler is missing                  -> empty. A broken tree is not a host limit.
+#   * it fails for any other reason            -> empty. Not the case this probe is about.
+#   * it fails with "version `GLIBC_2.38' not found" but the host HAS glibc >= 2.38 -> empty, because
+#     then the refusal is not the host's version and something else is wrong.
+host_cc_probe() {
+    [ -x "$HOST_CC" ] || return 0                    # missing -> no reason -> stays a FAIL
+    local err need have
+    err=$("$HOST_CC" --version 2>&1) && return 0    # it runs here -> no limitation at all
+    need=$(printf '%s\n' "$err" | grep -oE "version .GLIBC_2\.[0-9]+. not found" | grep -oE "2\.[0-9]+" | head -1)
+    [ -n "$need" ] || return 0                      # failed, but not for want of glibc -> FAIL
+    have=$(ldd --version 2>/dev/null | head -1 | grep -oE "2\.[0-9]+$")
+    [ -n "$have" ] || return 0                      # cannot measure the host -> do not skip
+    # Compare numerically, not as strings: "2.9" > "2.38" as text.
+    # sort -V puts the OLDER version first, so the host is too old only when the sort's first
+    # line is the host's AND the two differ; equal means the host HAS 2.38, which is not a limit.
+    if [ "$have" != "$need" ] && \
+       [ "$(printf '%s\n%s\n' "$have" "$need" | sort -V | head -1)" = "$have" ]; then
+        printf 'the in-tree cross compiler needs GLIBC_%s, this host has GLIBC_%s' "$need" "$have"
+    fi
+    # equal or newer host -> empty, so a real failure stays a failure
 }
 CC_HOST_LIMIT=$(host_cc_probe)
 
