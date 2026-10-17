@@ -1004,6 +1004,7 @@ else
 fi
 
 SHA_POST2=$(sha256sum "$ART" | cut -d' ' -f1)
+if [ "$SHA_PRE2" = "$SHA_POST2" ] && [ "$SHA_POST2" = "$ART_SHA_BEFORE" ]; then
     ok "the release artifact did not move during the daily-loop boot" "${SHA_POST2:0:16}… unchanged"
 else
     bad "the release artifact did not move during the daily-loop boot" "$SHA_PRE2 -> $SHA_POST2"
