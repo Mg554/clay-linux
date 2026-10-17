@@ -148,9 +148,10 @@ _guest_login() {
     bad "guest: root login" "no outcome after the password (neither a shell prompt nor 'Login incorrect')"
     return 2
 }
+_guest_shell=0
 _guest_login; _rc=$?
 case "$_rc" in
-    0) : ;;                                   # shell: run the guest section
+    0) _guest_shell=1 ;;                     # shell obtained: run the guest section
     3) _guest_shell=0
         skip "guest: root login" "the shipped image has no working credential by design (defect E):"
         skip "" "login said 'Login incorrect'. The commands below are covered, strictly, by"
