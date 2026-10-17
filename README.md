@@ -6,8 +6,11 @@ Our confirmed goal is to build **CLAY**, our own from-scratch Linux distribution
   installs onto a real disk and boots, and the daily loop (`scripts/verify-daily-loop.sh`)
   green three times running: boot -> login -> `clay-pkg sync` -> `install-remote` -> v2 published
   -> `upgrade-all` -> reboot -> version survives -> `verify-installed` clean over all 145
-  packages. Image `sha256:d838e4540b881660bff66818e29e8dc3fc6730641fb36df53fbd04a4960cd5a9`. Reproducibility (H-6, a second independent build compared
-  byte for byte) is **NOT** part of this release and is recorded as not done.
+  packages. The image and every installed target report their own identity: /etc/os-release ->
+  /usr/lib/os-release, ID=clay VERSION_ID=0.3.0 -- asserted at build time, and read back in the
+  guest after the install and again after the reboot. Image `sha256:c45e351cf716bc50aa937cae0101ce00cdeb00d15e3f7d2c3dcbfa7b3f2b5e4d`, unchanged by every boot
+  in those three runs. Reproducibility (H-6, a second independent build compared byte for byte) is
+  **NOT** part of this release and is recorded as not done.
 - Status: **Phase 11 COMPLETE: repo server + hardening + Go + full hardened rebuild** — every one of the 41 runtime packages rebuilt and packed with hardening flags (`-fstack-protector-strong`, `-fstack-clash-protection`, `-fcf-protection=full`, `-D_FORTIFY_SOURCE=3`, full RELRO, PIE); Go 1.22.5 packaged (pin 43→44); `clay-repo-server` Go HTTP repository server (static file serving of `.clay`+`.sig`, generated `index.txt`, Bearer-token `POST /api/upload`) with vendored deps for hermetic chroot builds; `clay-pkg upload` subcommand. `scripts/verify-repo.sh` 13/13. `verify-all.sh` includes P10 + P11.
 - Started: 2026-09-17
 - Host platform: Fedora Linux 44 (Server), x86_64 — audit: `docs/host-audit.md`
