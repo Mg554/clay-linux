@@ -269,9 +269,20 @@ CREATE_MAIL_SPOOL=no
 EOF
 
 # issue — printed by agetty above the "login:" prompt.
-cat > "$rootfs/etc/issue" <<'EOF'
-CLAY Linux (Phase 8 accounts)
-EOF
+#
+# DERIVED from rootfs/usr/lib/os-release, not written as a literal. It was a literal
+# ("CLAY Linux (Phase 8 accounts)") and nothing kept the two in step: this script writes it on
+# every run, so a later edit to rootfs/etc/issue was silently reverted by the next
+# verify-chroot-tools.sh or chroot-pass1-native.sh. One source, and a build that cannot find it
+# stops rather than shipping a stale banner.
+_osp="$rootfs/usr/lib/os-release"
+if [ ! -f "$_osp" ]; then
+    echo "FATAL: $_osp is missing; /etc/issue is derived from it and there is one source" >&2
+    exit 1
+fi
+_pretty=$(sed -n 's/^PRETTY_NAME="\(.*\)"$/\1/p' "$_osp" | head -1)
+[ -n "$_pretty" ] || { echo "FATAL: no PRETTY_NAME in $_osp" >&2; exit 1; }
+printf '%s\n' "$_pretty" > "$rootfs/etc/issue"
 
 # --- first non-root user's home -------------------------------------------------
 # The image is built root-owned (mke2fs runs inside the chroot userns, where
