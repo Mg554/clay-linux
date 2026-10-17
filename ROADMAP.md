@@ -42,17 +42,20 @@ Nothing else can be tested on hardware until this exists.
 
 | # | Task | State |
 |---|---|---|
-| A1 | `clay-install`: partition, ext4 root, ESP, deploy packages, install GRUB2, generate `fstab` | **absent.** There is no way to put CLAY on a disk |
-| A2 | `linux-firmware` as a package (Wi-Fi/BT blobs) | absent — zero firmware blobs ship |
+| A1 | `clay-install`: partition, ext4 root, ESP, deploy packages, install GRUB2, generate `fstab` | **implemented** — `rootfs/usr/sbin/clay-install`, shipped in the image and used to install onto a real disk (`scripts/verify-daily-loop.sh` installs and then boots the target) |
+| A2 | `linux-firmware` as a package (Wi-Fi/BT blobs) | **implemented as a derived subset** — the `firmware` `.clay` ships 540 entries, regenerated from a pinned upstream commit by `scripts/fetch-firmware.sh` (not the ~500 MB upstream tarball) |
 | A3 | First-boot wizard: user, password, timezone, hostname | accounts are hand-written in the image |
 | A4 | `fsck` of `/` at boot | **zero references in the tree.** A power cut can leave ext4 needing repair that nothing performs |
 
 ## Phase B — Hardware breadth
 
-The kernel is **1618 options built-in, 0 as modules, 2604 off**. That is the central
-constraint: `CONFIG_MODULES` is disabled, so every driver must be `=y` and contributes to
-every kernel. Adding drivers means a growing kernel, not a growing set of modules — a
-different tradeoff, not a config tweak.
+SUPERSEDED (M7): `CONFIG_MODULES` is no longer disabled. Modules were turned ON in Phase A2,
+when the wireless drivers had to be loadable so they stop probing before the root filesystem
+exists (`scripts/chroot-build-kernel.sh:337`). MEASURED in the current image:
+`lib/modules/6.12.110/kernel/drivers/net/wireless/ath/ath10k/ath10k_pci.ko` (108 440 bytes) is
+a real loadable module, and `modprobe` is used at boot. So "every driver must be `=y`" is no
+longer the constraint: drivers can be modules, and a kernel's size is no longer the price of
+breadth. The cost that replaced it is the one ath10k is currently paying (see M7 NOTES §C1).
 
 | # | Task | State |
 |---|---|---|
@@ -74,7 +77,7 @@ different tradeoff, not a config tweak.
 | C5 | Screen lock (`swaylock`) | none — a daily driver must lock |
 | C6 | `LANG=C` → a UTF-8 locale | foot warns on every launch |
 | C7 | Notifications, clipboard, power/brightness | partial (`pw-cat`) |
-| C8 | Finish the boot splash | implemented; blocked, see `docs/decisions/0013` |
+| C8 | Finish the boot splash | implemented and shipping (`clay-splash` runs at boot, logs `no connectors after 30000ms` and continues without a display); `docs/decisions/0013` **does not exist** — the decisions stop at 0012 |
 
 ## Phase D — Trustworthiness
 
