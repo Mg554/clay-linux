@@ -1476,7 +1476,14 @@ for f in /usr/bin/clay-session /usr/bin/clay-session-run /usr/bin/clay-session-u
         chmod 0755 "$mount_root$f" || warn "could not make $f executable"
     fi
 done
-for f in /etc/sway/config /usr/lib/udev/rules.d/99-clay.rules; do
+# /usr/lib/udev/rules.d/99-clay.rules used to be copied here, guarded by `if [ -f ]`, so the
+# guard never fired and the file was copied on no system in the world: it exists in neither
+# rootfs/ nor any .clay package (measured: `ls rootfs/usr/lib/udev/rules.d/` is empty, and no
+# package tarball carries it). A silent no-op in the site-policy block is worse than no line,
+# because the next person to add a udev rule will reasonably assume this is where it gets
+# deployed. Removed; if CLAY ever ships udev rules they ship as package files like everything
+# else, which also means clay-pkg verify-installed will hold them to their recorded hash.
+for f in /etc/sway/config; do
     if [ -f "$f" ]; then
         mkdir -p "$mount_root$(dirname "$f")"
         cp -p "$f" "$mount_root$f" || warn "could not copy $f"

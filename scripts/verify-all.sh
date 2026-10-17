@@ -120,6 +120,11 @@ out=$(bash "$project_root/scripts/verify-repo.sh" 2>&1); rc=$?
 report "P11 repo server (verify-repo)" $rc \
     "$(printf '%s' "$out" | grep -oE '[0-9]+ passed[^;]*' | head -1)  [scripts/verify-repo.sh]"
 
+# --- M7: the two site-policy lists agree (mkunion stages what clay-install reads) -------
+out=$(bash "$project_root/scripts/verify-site-policy.sh" 2>&1); rc=$?
+report "M7 site-policy lists agree (verify-site-policy)" $rc \
+    "$(printf '%s' "$out" | grep -oE '[0-9]+ passed[^;]*' | head -1)  [scripts/verify-site-policy.sh]"
+
 # --- verdict ----------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 if [ "$fail" -gt 0 ]; then
