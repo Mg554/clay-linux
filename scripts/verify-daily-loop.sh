@@ -981,8 +981,29 @@ else
     ok "every guest step passed" "$GOK checks in ${DWALL}s; serial log $(wc -c < "$DSER") bytes"
 fi
 
+# The module load order, asserted from the SERIAL LOG, not from the guest.
+#
+# rc.boot reports a module that loaded with unresolved symbols as CLAY-MOD-NOISY and deliberately
+# lets it pass ("a self-healed intermediate rejection does not mean the driver failed to load").
+# That is the right call inside the boot, because a boot script must not die over a driver for
+# absent hardware -- but it also means the ONLY place this can be caught is here, so it is caught
+# here. MEASURED before rc.boot learned to load dependencies first, on every boot:
+#   CLAY-MOD-NOISY: ath10k_pci loaded, but 80 unresolved-symbol error(s) ...
+#   CLAY-MOD-NOISY: ath11k_pci loaded, but 94 unresolved-symbol error(s) ...
+#   CLAY-MOD-NOISY: mt7921e   loaded, but 88 unresolved-symbol error(s) ...
+# and 386 "Unknown symbol" lines from the kernel itself.
+NOISY=$(grep -c 'CLAY-MOD-NOISY' "$DSER" 2>/dev/null || true); NOISY=${NOISY:-0}
+UNKSYM=$(grep -c 'Unknown symbol' "$DSER" 2>/dev/null || true); UNKSYM=${UNKSYM:-0}
+DEPFAIL=$(grep -c 'CLAY-MOD-DEPFAIL' "$DSER" 2>/dev/null || true); DEPFAIL=${DEPFAIL:-0}
+if [ "$NOISY" -eq 0 ] && [ "$UNKSYM" -eq 0 ] && [ "$DEPFAIL" -eq 0 ]; then
+    ok "every kernel module loaded with its dependencies first" \
+       "0 CLAY-MOD-NOISY, 0 'Unknown symbol', 0 CLAY-MOD-DEPFAIL in $(wc -c < "$DSER") bytes of serial log"
+else
+    bad "every kernel module loaded with its dependencies first" \
+        "NOISY=$NOISY 'Unknown symbol'=$UNKSYM DEPFAIL=$DEPFAIL; first: $(grep -m1 -E 'CLAY-MOD-NOISY|CLAY-MOD-DEPFAIL|Unknown symbol' "$DSER" 2>/dev/null | tr -s ' ' | cut -c1-90)"
+fi
+
 SHA_POST2=$(sha256sum "$ART" | cut -d' ' -f1)
-if [ "$SHA_PRE2" = "$SHA_POST2" ] && [ "$SHA_POST2" = "$ART_SHA_BEFORE" ]; then
     ok "the release artifact did not move during the daily-loop boot" "${SHA_POST2:0:16}… unchanged"
 else
     bad "the release artifact did not move during the daily-loop boot" "$SHA_PRE2 -> $SHA_POST2"

@@ -492,11 +492,27 @@ for drv in $CLAY_MOD_REQUIRED; do
     # driver's dependencies cannot be forgotten the way these were: modules.dep is what the
     # kernel build already computes, and it is the same file the check below verifies against.
     _clay_dep_paths=$(grep "/$(_clay_modname "$drv")\.ko:" "/lib/modules/$_kver/modules.dep" 2>/dev/null | cut -d: -f2)
+    # modules.dep lists a module's dependencies with the DEEPEST LAST, and kmod's modprobe walks
+    # that list in REVERSE. MEASURED on this tree's modules.dep:
+    #     mt7921e.ko:     mt7921-common.ko mt792x-lib.ko mt76-connac-lib.ko mt76.ko
+    #     mt76-connac-lib.ko: mt76-common.ko
+    # so mt76 is the base that the other three need, and iterating the line left to right loads
+    # mt76-connac-lib BEFORE mt76 -- the same failure one level down. Hence PREPEND, not append.
+    _clay_dep_order=""
     for _clay_dep in $_clay_dep_paths; do
         _clay_depname=$(_clay_modname "${_clay_dep##*/}"); _clay_depname=${_clay_depname%.ko}
         [ "$_clay_depname" = "$(_clay_modname "$drv")" ] && continue
+        _clay_dep_order="$_clay_depname $_clay_dep_order"
+    done
+    for _clay_depname in $_clay_dep_order; do
         _clay_mod_loaded "$_clay_depname" && continue
-        modprobe "$_clay_depname" 2>>/tmp/modprobe.deps.err || true
+        # A dependency that will not load is stated, not swallowed: the `|| true` that this
+        # replaced hid the one case where the new code is wrong -- a dependency that cannot be
+        # satisfied -- behind a boot that otherwise looked clean.
+        if ! modprobe "$_clay_depname" 2>>/tmp/modprobe.deps.err; then
+            mark "CLAY-MOD-DEPFAIL: $_clay_depname (dependency of $drv) would not load: $(tr '\n' ' ' < /tmp/modprobe.deps.err 2>/dev/null | cut -c1-70)"
+            _clay_mod_fail=$((_clay_mod_fail + 1))
+        fi
     done
 
     modprobe "$drv" 2>"/tmp/modprobe.$drv.err"
