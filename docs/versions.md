@@ -8,8 +8,12 @@ upstream, and **fails if a downloaded file's SHA-256 does not match the pinned h
 
 1. Change a version only via a documented decision (see `docs/decisions/0002-toolchain.md`),
    then update this table and re-run `scripts/fetch-sources.sh`.
-2. Hashes are pinned on 2026-09-18 from official HTTPS mirrors; GNU releases and the
-   kernel were additionally GPG-verified where key material is available (see note below).
+2. Hashes are pinned on 2026-09-18 from official HTTPS mirrors, and since M7 every pin row
+   is HTTPS (33 Debian rows used plain `http://deb.debian.org/` and now use the same host
+   over TLS). Where a detached signature and a trusted key are both in `sources/`,
+   `scripts/fetch-sources.sh` verifies it with `gpgv`; MEASURED 2026-10-17: **16 of 146**
+   sources GPG-verified, **3** carry a signature this tree holds no key for (busybox,
+   elfutils, shadow) and **127** are sha256-only. See the integrity note below.
 3. BusyBox is not required until Phase 3 but is pinned now so the lock is complete.
 
 ## Packages (all phases)
@@ -118,10 +122,10 @@ not `Libs.private`. Lua ships no `.pc` file at all, so the driver generates one
 
 | package | version | filename | sha256 | url |
 |---------|---------|----------|--------|-----|
-| lua | 5.4.9 | lua-5.4.9.tar.gz | 2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6 | http://deb.debian.org/debian/pool/main/l/lua5.4/lua5.4_5.4.9.orig.tar.gz |
-| alsalib | 1.2.16 | alsa-lib-1.2.16.tar.bz2 | 122b1e3166d55fe19bcde656535d7a36f2ab10e66c72c6ad2f43f20ffded0a96 | http://deb.debian.org/debian/pool/main/a/alsa-lib/alsa-lib_1.2.16.orig.tar.bz2 |
-| pipewire | 1.6.9 | pipewire-1.6.9.tar.gz | a0012db8aaca4448fd205035e07d264235e4a4fe50713085fc4a6899e738a298 | http://deb.debian.org/debian/pool/main/p/pipewire/pipewire_1.6.9.orig.tar.gz |
-| wireplumber | 0.5.17 | wireplumber-0.5.17.tar.gz | 41999be7bcbf07502d69e4cfe1ffde4cb7f8e3676d8a5b6aad5f956428f1ffe8 | http://deb.debian.org/debian/pool/main/w/wireplumber/wireplumber_0.5.17.orig.tar.gz |
+| lua | 5.4.9 | lua-5.4.9.tar.gz | 2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6 | https://deb.debian.org/debian/pool/main/l/lua5.4/lua5.4_5.4.9.orig.tar.gz |
+| alsalib | 1.2.16 | alsa-lib-1.2.16.tar.bz2 | 122b1e3166d55fe19bcde656535d7a36f2ab10e66c72c6ad2f43f20ffded0a96 | https://deb.debian.org/debian/pool/main/a/alsa-lib/alsa-lib_1.2.16.orig.tar.bz2 |
+| pipewire | 1.6.9 | pipewire-1.6.9.tar.gz | a0012db8aaca4448fd205035e07d264235e4a4fe50713085fc4a6899e738a298 | https://deb.debian.org/debian/pool/main/p/pipewire/pipewire_1.6.9.orig.tar.gz |
+| wireplumber | 0.5.17 | wireplumber-0.5.17.tar.gz | 41999be7bcbf07502d69e4cfe1ffde4cb7f8e3676d8a5b6aad5f956428f1ffe8 | https://deb.debian.org/debian/pool/main/w/wireplumber/wireplumber_0.5.17.orig.tar.gz |
 | libpng | 1.6.50 | libpng-1.6.50.tar.xz | 4df396518620a7aa3651443e87d1b2862e4e88cad135a8b93423e01706232307 | https://download.sourceforge.net/libpng/libpng-1.6.50.tar.xz |
 | cairo | 1.18.6 | cairo-1.18.6.tar.xz | 1c767308174337a74694da0f3ec069c271452163a1ef4540964c50c301f157d4 | https://cairographics.org/releases/cairo-1.18.6.tar.xz |
 | libevdev | 1.13.7 | libevdev-1.13.7.tar.xz | 0caf824971108f15bb2ad356433bae198d7d3bf1e82d43f63626e069e060bfa6 | https://www.freedesktop.org/software/libevdev/libevdev-1.13.7.tar.xz |
@@ -139,13 +143,13 @@ not `Libs.private`. Lua ships no `.pc` file at all, so the driver generates one
 | fribidi | 1.0.16 | fribidi-1.0.16.tar.xz | 1b1cde5b235d40479e91be2f0e88a309e3214c8ab470ec8a2744d82a5a9ea05c | https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz |
 | pango | 1.54.0 | pango-1.54.0.tar.xz | 8a9eed75021ee734d7fc0fdf3a65c3bba51dfefe4ae51a9b414a60c70b2d1ed8 | https://download.gnome.org/sources/pango/1.54/pango-1.54.0.tar.xz |
 | dejavufonts | 2.37 | dejavu-fonts-ttf-2.37.tar.bz2 | fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7 | https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2 |
-| hwdata | 0.411 | hwdata-0.411.tar.gz | 0b0508d1f17014aeb216f1cab9216f1377fd7c211ac94e0498c234e1e4a468d5 | http://deb.debian.org/debian/pool/main/h/hwdata/hwdata_0.411.orig.tar.gz |
+| hwdata | 0.411 | hwdata-0.411.tar.gz | 0b0508d1f17014aeb216f1cab9216f1377fd7c211ac94e0498c234e1e4a468d5 | https://deb.debian.org/debian/pool/main/h/hwdata/hwdata_0.411.orig.tar.gz |
 | libdisplayinfo | 0.2.0 | libdisplay-info-0.2.0.tar.gz | f7331fcaf5527251b84c8fb84238d06cd2f458422ce950c80e86c72927aa8c2b | https://gitlab.freedesktop.org/emersion/libdisplay-info/-/archive/0.2.0/libdisplay-info-0.2.0.tar.gz |
 | wlroots | 0.19.0 | wlroots-0.19.0.tar.gz | 967f3112c82e8ea18cbdc513e22196b30ccc9fad3fb836f1cff80312c66fab96 | https://gitlab.freedesktop.org/wlroots/wlroots/-/archive/0.19.0/wlroots-0.19.0.tar.gz |
 | jsonc | 0.19 | json-c-0.19.tar.gz | 37ad0249902e301bd9052bf712e511fcc6acff4ecaad4b5900aad9ce564e26de | https://github.com/json-c/json-c/releases/download/json-c-0.19-20260627/json-c-0.19.tar.gz |
 | sway | 1.11 | sway-1.11.tar.gz | 034ec4519326d6af5275814700dde46e852c5174614109affe4c86b2fbee062a | https://github.com/swaywm/sway/archive/refs/tags/1.11.tar.gz |
-| xkeyboardconfig | 2.48 | xkeyboard-config-2.48.tar.xz | b77041324f0109f77161ee43743fe04baa485866af8460d31e476ad3f7648fd5 | http://deb.debian.org/debian/pool/main/x/xkeyboard-config/xkeyboard-config_2.48.orig.tar.xz |
-| swaybg | 1.2.2 | swaybg-1.2.2.tar.xz | 5fecf4cc1d6c961d93e3d6591a6481d3cc5a3e9af411bd2edd165eb4ba80e7ea | http://deb.debian.org/debian/pool/main/s/swaybg/swaybg_1.2.2.orig.tar.xz |
+| xkeyboardconfig | 2.48 | xkeyboard-config-2.48.tar.xz | b77041324f0109f77161ee43743fe04baa485866af8460d31e476ad3f7648fd5 | https://deb.debian.org/debian/pool/main/x/xkeyboard-config/xkeyboard-config_2.48.orig.tar.xz |
+| swaybg | 1.2.2 | swaybg-1.2.2.tar.xz | 5fecf4cc1d6c961d93e3d6591a6481d3cc5a3e9af411bd2edd165eb4ba80e7ea | https://deb.debian.org/debian/pool/main/s/swaybg/swaybg_1.2.2.orig.tar.xz |
 
 ### Phase 14 — D-Bus (bus1 `c-util` chain + broker + client library)
 
@@ -166,7 +170,7 @@ declared minimum.
 | cshquote | 1.1.0 | cutil-c-shquote-v1.1.0.tar.gz | 396fddb4ad0855ae0c68ac104b9a7efd10d92c72eac60ba29e94abdb6dca3279 | https://github.com/c-util/c-shquote/archive/refs/tags/v1.1.0.tar.gz |
 | cutf8 | 1.1.0 | cutil-c-utf8-v1.1.0.tar.gz | 8f948eaaa4ac69393adf96632fd06174ca1531bb4bb0728355281411b87bdf7d | https://github.com/c-util/c-utf8/archive/refs/tags/v1.1.0.tar.gz |
 | dbusbroker | 37 | dbus-broker-37.tar.gz | c842f844cd052ef1ffacb11da41812c5801c6d1e32450ce26410f1a5143d71bc | https://github.com/bus1/dbus-broker/archive/refs/tags/v37.tar.gz |
-| dbus | 1.16.2 | dbus-1.16.2.tar.xz | 0ba2a1a4b16afe7bceb2c07e9ce99a8c2c3508e5dec290dbb643384bd6beb7e2 | http://deb.debian.org/debian/pool/main/d/dbus/dbus_1.16.2.orig.tar.xz |
+| dbus | 1.16.2 | dbus-1.16.2.tar.xz | 0ba2a1a4b16afe7bceb2c07e9ce99a8c2c3508e5dec290dbb643384bd6beb7e2 | https://deb.debian.org/debian/pool/main/d/dbus/dbus_1.16.2.orig.tar.xz |
 
 ### Phase 14 — sd-bus, and the packages systemd's build insists on
 
@@ -197,12 +201,12 @@ building one small pure-Python package.
 
 | package | version | filename | sha256 | url |
 |---------|---------|----------|--------|-----|
-| libcap | 2.78 | libcap-2.78.tar.xz | 0d621e562fd932ccf67b9660fb018e468a683d7b827541df27813228c996bb11 | http://deb.debian.org/debian/pool/main/libc/libcap2/libcap2_2.78.orig.tar.xz |
-| sdlib | 257.13 | systemd-257.13.tar.gz | 1eb7d5f9ff8a426ff880a3cded9ce819613ba8003ac5ddde9eca162f14ddabe7 | http://deb.debian.org/debian/pool/main/s/systemd/systemd_257.13.orig.tar.gz |
-| tllist | 1.1.0 | tllist-1.1.0.tar.gz | 85d33ecfa67b47ddf9586fda37b74d6f09c5b630275efdda6ab9d044e5da0ac2 | http://deb.debian.org/debian/pool/main/t/tllist/tllist_1.1.0.orig.tar.gz |
-| libutf8proc | 2.11.3 | libutf8proc-2.11.3.tar.gz | abfed50b6d4da51345713661370290f4f4747263ee73dc90356299dfc7990c78 | http://deb.debian.org/debian/pool/main/u/utf8proc/utf8proc_2.11.3.orig.tar.gz |
-| scdoc | 1.11.5 | scdoc-1.11.5.tar.xz | f494b538e1d92490026a9cdd40b58e3025553e69dd524f3f12befd6fb1e3ed27 | http://deb.debian.org/debian/pool/main/s/scdoc/scdoc_1.11.5.orig.tar.xz |
-| fcft | 3.3.3 | fcft-3.3.3.tar.xz | 67c587e9400405749c700d6f19e5bf6f1607195e5740f90688425073451c6983 | http://deb.debian.org/debian/pool/main/f/fcft/fcft_3.3.3.orig.tar.xz |
+| libcap | 2.78 | libcap-2.78.tar.xz | 0d621e562fd932ccf67b9660fb018e468a683d7b827541df27813228c996bb11 | https://deb.debian.org/debian/pool/main/libc/libcap2/libcap2_2.78.orig.tar.xz |
+| sdlib | 257.13 | systemd-257.13.tar.gz | 1eb7d5f9ff8a426ff880a3cded9ce819613ba8003ac5ddde9eca162f14ddabe7 | https://deb.debian.org/debian/pool/main/s/systemd/systemd_257.13.orig.tar.gz |
+| tllist | 1.1.0 | tllist-1.1.0.tar.gz | 85d33ecfa67b47ddf9586fda37b74d6f09c5b630275efdda6ab9d044e5da0ac2 | https://deb.debian.org/debian/pool/main/t/tllist/tllist_1.1.0.orig.tar.gz |
+| libutf8proc | 2.11.3 | libutf8proc-2.11.3.tar.gz | abfed50b6d4da51345713661370290f4f4747263ee73dc90356299dfc7990c78 | https://deb.debian.org/debian/pool/main/u/utf8proc/utf8proc_2.11.3.orig.tar.gz |
+| scdoc | 1.11.5 | scdoc-1.11.5.tar.xz | f494b538e1d92490026a9cdd40b58e3025553e69dd524f3f12befd6fb1e3ed27 | https://deb.debian.org/debian/pool/main/s/scdoc/scdoc_1.11.5.orig.tar.xz |
+| fcft | 3.3.3 | fcft-3.3.3.tar.xz | 67c587e9400405749c700d6f19e5bf6f1607195e5740f90688425073451c6983 | https://deb.debian.org/debian/pool/main/f/fcft/fcft_3.3.3.orig.tar.xz |
 | foot | 1.28.0 | foot-1.28.0.tar.gz | 4296be402b5684d049534598e69db92b918f92beac9dab76b585207045f0b037 | https://codeberg.org/dnkl/foot/archive/1.28.0.tar.gz |
 | mako | 1.11.0 | mako-1.11.0.tar.gz | e97eb5bd0dc6a9159019949f48b3db4e8781b56bd6377bd65827e1cb440a7def | https://github.com/emersion/mako/releases/download/v1.11.0/mako-1.11.0.tar.gz |
 | mesa | 23.3.6 | mesa-23.3.6.tar.xz | cd3d6c60121dea73abbae99d399dc2facaecde1a8c6bd647e6d85410ff4b577b | https://mesa.freedesktop.org/archive/mesa-23.3.6.tar.xz |
@@ -254,8 +258,8 @@ the `+` in the version column would also leak into package filenames.
 | fuse3 | 3.17.2 | fuse-3.17.2.tar.gz | 9d34adf5bd979cd62479340d9854e6a424a7ead7ee632e4a6da104ec0796f923 | https://github.com/libfuse/libfuse/archive/refs/tags/fuse-3.17.2.tar.gz |
 | gdkpixbuf | 2.44.8 | gdk-pixbuf-2.44.8.tar.xz | 919f529512961a12e81cd4b4b466a48c3933469e7f9a310c6513cd4fb252ba3c | https://download.gnome.org/sources/gdk-pixbuf/2.44/gdk-pixbuf-2.44.8.tar.xz |
 | jsonglib | 1.10.8 | json-glib-1.10.8.tar.xz | 55c5c141a564245b8f8fbe7698663c87a45a7333c2a2c56f06f811ab73b212dd | https://download.gnome.org/sources/json-glib/1.10/json-glib-1.10.8.tar.xz |
-| xdgportal | 1.16.0 | xdg-desktop-portal-1.16.0.tar.xz | 5b41a5915c11851493d8c33b9783f147a0a6f419db80ad760e84cd3420fd8c19 | http://deb.debian.org/debian/pool/main/x/xdg-desktop-portal/xdg-desktop-portal_1.16.0.orig.tar.xz |
-| xdgportalwlr | 0.8.4 | xdg-desktop-portal-wlr-0.8.4.tar.xz | 530bc3993509bd17d061aedd04fb5a69892764c2cd1d8eb9a60963719c622b3c | http://deb.debian.org/debian/pool/main/x/xdg-desktop-portal-wlr/xdg-desktop-portal-wlr_0.8.4.orig.tar.xz |
+| xdgportal | 1.16.0 | xdg-desktop-portal-1.16.0.tar.xz | 5b41a5915c11851493d8c33b9783f147a0a6f419db80ad760e84cd3420fd8c19 | https://deb.debian.org/debian/pool/main/x/xdg-desktop-portal/xdg-desktop-portal_1.16.0.orig.tar.xz |
+| xdgportalwlr | 0.8.4 | xdg-desktop-portal-wlr-0.8.4.tar.xz | 530bc3993509bd17d061aedd04fb5a69892764c2cd1d8eb9a60963719c622b3c | https://deb.debian.org/debian/pool/main/x/xdg-desktop-portal-wlr/xdg-desktop-portal-wlr_0.8.4.orig.tar.xz |
 
 ### Phase 15 — LLVM, for Mesa's llvmpipe
 
@@ -320,7 +324,7 @@ adds is the only newly-compiled C++ in that tree.
 
 | package | version | filename | sha256 | url |
 |---------|---------|----------|--------|-----|
-| openssl | 3.5.7 | openssl-3.5.7.tar.gz | a8c0d28a529ca480f9f36cf5792e2cd21984552a3c8e4aa11a24aa31aeac98e8 | http://deb.debian.org/debian/pool/main/o/openssl/openssl_3.5.7.orig.tar.gz |
+| openssl | 3.5.7 | openssl-3.5.7.tar.gz | a8c0d28a529ca480f9f36cf5792e2cd21984552a3c8e4aa11a24aa31aeac98e8 | https://deb.debian.org/debian/pool/main/o/openssl/openssl_3.5.7.orig.tar.gz |
 | cmake | 3.31.8 | cmake-3.31.8.tar.gz | e3cde3ca83dc2d3212105326b8f1b565116be808394384007e7ef1c253af6caa | https://github.com/Kitware/CMake/releases/download/v3.31.8/cmake-3.31.8.tar.gz |
 | llvm | 17.0.6 | llvm-project-17.0.6.src.tar.xz | 58a8818c60e6627064f312dbf46c02d9949956558340938b71cf731ad8bc0813 | https://github.com/llvm/llvm-project/releases/download/llvmorg-17.0.6/llvm-project-17.0.6.src.tar.xz |
 
@@ -404,10 +408,10 @@ portal is not something applications need, and it would mean carrying a whole
 GNOME library for it. `-Dwallpaper=disabled` drops that one interface and nothing
 else depends on it.
 
-| gsettingsdesktopschemas | 51.0 | gsettings-desktop-schemas-51.0.tar.xz | 1e2419a5f21d26c324b28ae1c00e29e9175e8b596fff385a04c2172b36652226 | http://deb.debian.org/debian/pool/main/g/gsettings-desktop-schemas/gsettings-desktop-schemas_51.0.orig.tar.xz |
+| gsettingsdesktopschemas | 51.0 | gsettings-desktop-schemas-51.0.tar.xz | 1e2419a5f21d26c324b28ae1c00e29e9175e8b596fff385a04c2172b36652226 | https://deb.debian.org/debian/pool/main/g/gsettings-desktop-schemas/gsettings-desktop-schemas_51.0.orig.tar.xz |
 | gettext | 0.23.1 | gettext-0.23.1.tar.xz | c1f97a72a7385b7e71dd07b5fea6cdaf12c9b88b564976b23bd8c11857af2970 | https://ftp.gnu.org/gnu/gettext/gettext-0.23.1.tar.xz |
-| atk | 2.36.0 | atk-2.36.0.tar.xz | fb76247e369402be23f1f5c65d38a9639c1164d934e40f6a9cf3c9e96b652788 | http://deb.debian.org/debian/pool/main/a/atk1.0/atk1.0_2.36.0.orig.tar.xz |
-| libepoxy | 1.5.10 | libepoxy-1.5.10.tar.gz | a7ced37f4102b745ac86d6a70a9da399cc139ff168ba6b8002b4d8d43c900c15 | http://deb.debian.org/debian/pool/main/libe/libepoxy/libepoxy_1.5.10.orig.tar.gz |
+| atk | 2.36.0 | atk-2.36.0.tar.xz | fb76247e369402be23f1f5c65d38a9639c1164d934e40f6a9cf3c9e96b652788 | https://deb.debian.org/debian/pool/main/a/atk1.0/atk1.0_2.36.0.orig.tar.xz |
+| libepoxy | 1.5.10 | libepoxy-1.5.10.tar.gz | a7ced37f4102b745ac86d6a70a9da399cc139ff168ba6b8002b4d8d43c900c15 | https://deb.debian.org/debian/pool/main/libe/libepoxy/libepoxy_1.5.10.orig.tar.gz |
 **grim 1.5.0 — because `portal.Screenshot` existing is not the same as working.**
 With the gtk backend supplying `Access`, the frontend now exports
 `portal.Screenshot` for the first time. Calling it then reaches
@@ -456,7 +460,7 @@ package now. The image already had `/usr/share/icons/hicolor/` with a stray
 produces the message above rather than a clean "no such theme". It is also Meson
 as of 0.17, with no `meson_options.txt` at all, so like adwaita it takes no flags.
 
-| hicoloricontheme | 0.18 | hicolor-icon-theme-0.18.tar.xz | db0e50a80aa3bf64bb45cbca5cf9f75efd9348cf2ac690b907435238c3cf81d7 | http://deb.debian.org/debian/pool/main/h/hicolor-icon-theme/hicolor-icon-theme_0.18.orig.tar.xz |
+| hicoloricontheme | 0.18 | hicolor-icon-theme-0.18.tar.xz | db0e50a80aa3bf64bb45cbca5cf9f75efd9348cf2ac690b907435238c3cf81d7 | https://deb.debian.org/debian/pool/main/h/hicolor-icon-theme/hicolor-icon-theme_0.18.orig.tar.xz |
 
 **`kernelheaders` is the package this step actually needed, and it has no
 tarball.** GCC's own three bignum libraries only get you so far. With gmp, mpc and
@@ -543,7 +547,7 @@ check accounts for them rather than suppressing them:
   a directory `ld.so.conf` does not list, so an `ld.so.cache`-only check reports it
   as missing when the loader itself would not
 
-| flex | 2.6.4 | flex-2.6.4.tar.gz | e87aae032bf07c26f85ac0ed3250998c37621d95f8bd748b31f15b33c45ee995 | http://deb.debian.org/debian/pool/main/f/flex/flex_2.6.4.orig.tar.gz |
+| flex | 2.6.4 | flex-2.6.4.tar.gz | e87aae032bf07c26f85ac0ed3250998c37621d95f8bd748b31f15b33c45ee995 | https://deb.debian.org/debian/pool/main/f/flex/flex_2.6.4.orig.tar.gz |
 | bison | 3.8.2 | bison-3.8.2.tar.xz | 9bba0214ccf7f1079c5d59210045227bcf619519840ebfa80cd3849cff5a5bf2 | https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz |
 
 ### Phase 16 Step 3 — diagnostics, media, lifecycle, freeze
@@ -643,9 +647,9 @@ index a staging install drops, after `ld.so.cache`, `gschemas.compiled` and
 is skipped or misdirected under `DESTDIR`. With no cache, fontconfig re-parses
 every font file on every lookup — a per-draw cost inside both GTK and foot.
 
-| autoconf | 2.73 | autoconf-2.73.tar.xz | 9fd672b1c8425fac2fa67fa0477b990987268b90ff36d5f016dae57be0d6b52e | http://deb.debian.org/debian/pool/main/a/autoconf/autoconf_2.73.orig.tar.xz |
-| automake | 1.19 | automake-1.19.tar.xz | e3e2c2e3abf37898138db5b6c1d1dc35c9160c5978be7947d2c741705251d445 | http://deb.debian.org/debian/pool/main/a/automake/automake_1.19.orig.tar.xz |
-| htop | 3.5.3 | htop-3.5.3.tar.gz | edf25ee020a5263ffbef9eef5a8c14392bf74e78b3d5c8bc64d9343dd9a82605 | http://deb.debian.org/debian/pool/main/h/htop/htop_3.5.3.orig.tar.gz |
+| autoconf | 2.73 | autoconf-2.73.tar.xz | 9fd672b1c8425fac2fa67fa0477b990987268b90ff36d5f016dae57be0d6b52e | https://deb.debian.org/debian/pool/main/a/autoconf/autoconf_2.73.orig.tar.xz |
+| automake | 1.19 | automake-1.19.tar.xz | e3e2c2e3abf37898138db5b6c1d1dc35c9160c5978be7947d2c741705251d445 | https://deb.debian.org/debian/pool/main/a/automake/automake_1.19.orig.tar.xz |
+| htop | 3.5.3 | htop-3.5.3.tar.gz | edf25ee020a5263ffbef9eef5a8c14392bf74e78b3d5c8bc64d9343dd9a82605 | https://deb.debian.org/debian/pool/main/h/htop/htop_3.5.3.orig.tar.gz |
 
 ### Phase 16 Step 1 — networking, utilities, and time
 
@@ -706,12 +710,12 @@ It also has a built-in `--enable-ntp`, which is a *second* route to clock sync
 alongside chrony.
 
 | cacerts | rolling | cacert.pem | a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505 | https://curl.se/ca/cacert.pem |
-| dhcpcd | 10.5.2 | dhcpcd-10.5.2.tar.xz | 3e476657fdb6eeb38b277da3a48d0ac0113ecce5858ebdcddff2b629faed52b4 | http://deb.debian.org/debian/pool/main/d/dhcpcd/dhcpcd_10.5.2.orig.tar.xz |
+| dhcpcd | 10.5.2 | dhcpcd-10.5.2.tar.xz | 3e476657fdb6eeb38b277da3a48d0ac0113ecce5858ebdcddff2b629faed52b4 | https://deb.debian.org/debian/pool/main/d/dhcpcd/dhcpcd_10.5.2.orig.tar.xz |
 | curl | 8.22.0 | curl-8.22.0.tar.xz | f7ef3ae8a22e521f289803fe93543eb64c329b58aa73a9e224dfd915a2a5f4f7 | https://curl.se/download/curl-8.22.0.tar.xz |
-| pciutils | 3.15.0 | pciutils-3.15.0.tar.gz | a42e6e3f76fb6b1f6ac2e08cdd151f6bf78bc4f6312c591f4b6ec197582ede3a | http://deb.debian.org/debian/pool/main/p/pciutils/pciutils_3.15.0.orig.tar.gz |
-| libusb | 1.0.30 | libusb-1.0.30.tar.bz2 | fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf | http://deb.debian.org/debian/pool/main/libu/libusb-1.0/libusb-1.0_1.0.30.orig.tar.bz2 |
-| usbutils | 019 | usbutils-019.tar.xz | 659f40c440e31ba865c52c818a33d3ba6a97349e3353f8b1985179cb2aa71ec5 | http://deb.debian.org/debian/pool/main/u/usbutils/usbutils_019.orig.tar.xz |
-| chrony | 4.9 | chrony-4.9.tar.gz | 4924c6f530105bcd5b9e9e33c48a2ae1bfd889222c8480bc41601110efc864d0 | http://deb.debian.org/debian/pool/main/c/chrony/chrony_4.9.orig.tar.gz |
+| pciutils | 3.15.0 | pciutils-3.15.0.tar.gz | a42e6e3f76fb6b1f6ac2e08cdd151f6bf78bc4f6312c591f4b6ec197582ede3a | https://deb.debian.org/debian/pool/main/p/pciutils/pciutils_3.15.0.orig.tar.gz |
+| libusb | 1.0.30 | libusb-1.0.30.tar.bz2 | fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf | https://deb.debian.org/debian/pool/main/libu/libusb-1.0/libusb-1.0_1.0.30.orig.tar.bz2 |
+| usbutils | 019 | usbutils-019.tar.xz | 659f40c440e31ba865c52c818a33d3ba6a97349e3353f8b1985179cb2aa71ec5 | https://deb.debian.org/debian/pool/main/u/usbutils/usbutils_019.orig.tar.xz |
+| chrony | 4.9 | chrony-4.9.tar.gz | 4924c6f530105bcd5b9e9e33c48a2ae1bfd889222c8480bc41601110efc864d0 | https://deb.debian.org/debian/pool/main/c/chrony/chrony_4.9.orig.tar.gz |
 
 ### Phase 15 Step 3 — GCC's bignum libraries, and the icon theme
 
@@ -790,13 +794,13 @@ cache is a whole-image index, not an artifact any one package owns.
 | gmp | 6.3.0 | gmp-6.3.0.tar.xz | a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898 | https://gmplib.org/download/gmp/gmp-6.3.0.tar.xz |
 | mpfr | 4.2.2 | mpfr-4.2.2.tar.xz | b67ba0383ef7e8a8563734e2e889ef5ec3c3b898a01d00fa0a6869ad81c6ce01 | https://www.mpfr.org/mpfr-4.2.2/mpfr-4.2.2.tar.xz |
 | mpc | 1.3.1 | mpc-1.3.1.tar.gz | ab642492f5cf882b74aa0cb730cd410a81edcdbec895183ce930e706c1c759b8 | https://ftp.gnu.org/gnu/mpc/mpc-1.3.1.tar.gz |
-| adwaitaicontheme | 51.0 | adwaita-icon-theme-51.0.tar.xz | ba561cf3c96305a47179fa5605856ad695c9238ea07f7093aebd9ba80c4e323b | http://deb.debian.org/debian/pool/main/a/adwaita-icon-theme/adwaita-icon-theme_51.0.orig.tar.xz |
+| adwaitaicontheme | 51.0 | adwaita-icon-theme-51.0.tar.xz | ba561cf3c96305a47179fa5605856ad695c9238ea07f7093aebd9ba80c4e323b | https://deb.debian.org/debian/pool/main/a/adwaita-icon-theme/adwaita-icon-theme_51.0.orig.tar.xz |
 
 | grim | 1.5.0 | grim-1.5.0.tar.gz | 9e72a98f7621b1f5741b405b8dbd447acf7d300ddb12667ec526db1ce6154eaa | https://gitlab.freedesktop.org/emersion/grim/-/archive/v1.5.0/grim-v1.5.0.tar.gz |
-| sndfile | 1.2.2 | libsndfile-1.2.2.tar.gz | ffe12ef8add3eaca876f04087734e6e8e029350082f3251f565fa9da55b52121 | http://deb.debian.org/debian/pool/main/libs/libsndfile/libsndfile_1.2.2.orig.tar.gz |
+| sndfile | 1.2.2 | libsndfile-1.2.2.tar.gz | ffe12ef8add3eaca876f04087734e6e8e029350082f3251f565fa9da55b52121 | https://deb.debian.org/debian/pool/main/libs/libsndfile/libsndfile_1.2.2.orig.tar.gz |
 | graphene | 1.10.8 | graphene-1.10.8.tar.xz | a37bb0e78a419dcbeaa9c7027bcff52f5ec2367c25ec859da31dfde2928f279a | https://download.gnome.org/sources/graphene/1.10/graphene-1.10.8.tar.xz |
 | gtk3 | 3.24.51 | gtk-3.24.51.tar.xz | 0013877c6bd23c2dbe42ad7c70a053d0e449be66736574e37867c49c5f905a4f | https://download.gnome.org/sources/gtk/3.24/gtk-3.24.51.tar.xz |
-| xdpportalgtk | 1.15.3 | xdg-desktop-portal-gtk-1.15.3.tar.xz | 47a3743d2419a8601e691db37e85bb5fac5ae4b26842177065cd5f22ada23b37 | http://deb.debian.org/debian/pool/main/x/xdg-desktop-portal-gtk/xdg-desktop-portal-gtk_1.15.3.orig.tar.xz |
+| xdpportalgtk | 1.15.3 | xdg-desktop-portal-gtk-1.15.3.tar.xz | 47a3743d2419a8601e691db37e85bb5fac5ae4b26842177065cd5f22ada23b37 | https://deb.debian.org/debian/pool/main/x/xdg-desktop-portal-gtk/xdg-desktop-portal-gtk_1.15.3.orig.tar.xz |
 | firmware | 20260916 | linux-firmware-20260916-subset.tar.xz | 4cf87455258a392fe7aba09f2a4ec1a936d02f1dd269e9e656e53be57c42999a | derived:linux-firmware@ab23307cfe7f9366c819025ca3e4778299bc2db2 (scripts/fetch-firmware.sh) |
 
 The firmware subset's sha256 changed from `bc66f50e…` to `4cf87455…` when the curation rule was
@@ -919,7 +923,23 @@ Graphics foundation per `docs/GUI.md` — new to CLAY:
   downloaded tarballs. GitHub/GitLab tag archives are immutable, so re-fetches
   reproduce the same bytes.
 
-## Integrity notes (as verified 2026-09-18; fetch re-runs 2026-09-22, 2026-09-23, 2026-09-24)
+## Integrity notes (as verified 2026-09-18; fetch re-runs 2026-09-22, 2026-09-23, 2026-09-24, and M7 2026-10-17)
+
+### What `scripts/fetch-sources.sh` checks, measured 2026-10-17
+
+* **sha256, every pin, mandatory.** A mismatch fails the script. 146 sources, 0 failures.
+* **GPG, where the material exists.** The script runs `gpgv --status-fd` with the two keyrings
+  in `sources/` (`gnu-keyring.gpg`, `libxcrypt-gpgkey.asc`) against any `<tarball>.sig`/`.asc`
+  present, and classifies by gpgv's own status: `VALIDSIG` = verified (16 sources),
+  `BADSIG`/`EXPKEYSIG`/`REVKEYSIG` for a key this tree holds = **FAIL**, `NO_PUBKEY` = reported
+  as unverifiable and counted (busybox, elfutils, shadow), and a signature gpgv cannot read =
+  **FAIL**.
+* **What is NOT verified.** 127 sources have no upstream signature in `sources/`, so for those
+  the pinned hash is the only check. A pinned hash proves the bytes did not change since the pin
+  was written; it does not prove who published them. GPG is the only check in the tree that can
+  authenticate a publisher, and it covers 16 of 146 sources today.
+
+### Earlier runs (2026-09-18 .. 2026-09-24)
 
 - All **66** pin locks above were downloaded over HTTPS from their official
   upstreams and their SHA-256s match the pinned hashes above

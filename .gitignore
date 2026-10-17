@@ -8,6 +8,14 @@
 # it is force-added (git add -f) and must stay committed or the Mesa build
 # silently changes behaviour.
 /!sources/*.patch
+# ...and so are the upstream SIGNATURES and the trusted KEYRINGS, for the same reason and with
+# the same consequence: without them `scripts/fetch-sources.sh` can only check sha256, and the
+# "GPG-verified" claim in README.md and docs/versions.md would be true on this machine and
+# false on a fresh clone. 16 sources verify against these; 3 more have signatures with no key
+# in tree and are reported as unverifiable rather than verified.
+/!sources/*.sig
+/!sources/*.asc
+/!sources/*.gpg
 /toolchain/
 # rootfs/ is mostly BUILD OUTPUT: the driver live-installs every package into it,
 # so it holds thousands of files (vim syntax, wayland-protocols XML, binutils'
