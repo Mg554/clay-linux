@@ -925,7 +925,7 @@ cmd_verify_installed() {
     # only shows up once it is run for real.
     stage_init
     msg "Verifying installed packages against their manifest hashes..."
-    local n_ok=0 n_bad=0 n_sig=0 n_total=0 n_nodigest=0 n_shared=0
+    local n_ok=0 n_bad=0 n_sig=0 n_total=0 n_nodigest=0 n_shared=0 n_cfg=0 n_cfgdiff=0
 
     # Which recorded paths belong to more than one installed package.
     #
@@ -1005,6 +1005,33 @@ CANON_AWK
             n_bad=$((n_bad+1))
             continue
         fi
+        # `config:` -- the paths this package declares as CONFIGURATION, read from the manifest
+        # recorded at install time (mkpkg.sh writes the section before `files:`, and both this
+        # script's install path and mkunion.sh store the manifest verbatim).
+        #
+        # WHY THEY EXIST. A package's hash for a config file describes UPSTREAM'S DEFAULT, not
+        # this system's file. Two things legitimately change it: the site's own policy overlays
+        # it at image build time (mkunion copies rootfs/etc/login.defs over shadow's copy), and
+        # an administrator edits it per machine (/etc/sway/config is the whole point of sway).
+        # MEASURED on the live image: shadow/etc/login.defs and sway/etc/sway/config were two of
+        # the seven false alarms, and both came from such an overlay. A changed NON-config file
+        # is still a failure, and a declared config file that is MISSING is still a failure too:
+        # what the declaration gives up is the comparison, not the requirement to exist.
+        #
+        # Canonicalised through the same usrmerge map the shared-path comparison uses, so a
+        # config path recorded as `bin/x` is recognised on a system whose /bin is a symlink
+        # into /usr. Loaded into an associative array because this lookup runs once per recorded
+        # path -- 61k times over this image -- and a grep per path would cost more than the
+        # hashing it guards.
+        local -A _cfgset=()
+        if awk '/^config:$/{f=1;next} /^files:$/{f=0} f {print}' "$pkgdir/manifest" 2>/dev/null \
+             | awk -v MAP="$_pfxmap" -f "$STAGE_DIR/vi-canon.awk" > "$STAGE_DIR/vi-cfg-$name"; then
+            local _cp
+            while IFS= read -r _cp; do
+                if [[ -n "$_cp" ]]; then _cfgset["$_cp"]=1; fi
+            done < "$STAGE_DIR/vi-cfg-$name"
+        fi
+        local cfg=0 cfgdiff=0
         # Re-derive every recorded hash. The file list is "<path> <sha256|-> <mode>":
         # regular files carry a digest; directories carry "-"; symlinks carry "LINK:<target>".
         # A path may contain spaces, so the rows arrive TAB-separated from file_list_rows.
@@ -1014,6 +1041,24 @@ CANON_AWK
         while IFS=$'\t' read -r path hash mode; do
             [[ -n "$path" ]] || continue
             target="/$path"
+            # Declared configuration: hashed and compared, but a difference is REPORTED rather
+            # than failed, because this file is not supposed to keep the bytes it shipped with.
+            if [[ -n "${_cfgset[$path]:-}" ]]; then
+                cfg=$((cfg+1)); n_cfg=$((n_cfg+1))
+                if [[ ! -e "$target" && ! -L "$target" ]]; then
+                    missing=$((missing+1))
+                else
+                    checked=$((checked+1))
+                    if [[ "$hash" != "-" && "$hash" != LINK:* ]]; then
+                        actual=$(sha256sum "$target" 2>/dev/null | cut -d' ' -f1)
+                        if [[ "$actual" != "$hash" ]]; then
+                            cfgdiff=$((cfgdiff+1)); n_cfgdiff=$((n_cfgdiff+1))
+                            printf '    CONFIG CHANGED %s/%s\n' "$name" "$path" >&2
+                        fi
+                    fi
+                fi
+                continue
+            fi
             if [[ "$hash" == "-" ]]; then
                 # A directory. Recorded as "-" by the manifest; existence is all there is.
                 [[ -d "$target" ]] || missing=$((missing+1))
@@ -1075,8 +1120,15 @@ CANON_AWK
             n_bad=$((n_bad+1))
         else
             n_shared=$((n_shared+shared))
+            local tail=""
             if [[ "$shared" -gt 0 ]]; then
-                msg "OK: $name ($checked entries match; $shared entr(y|ies) shared with another installed package, owned by it)"
+                tail="$shared entr(y|ies) shared with another installed package, owned by it"
+            fi
+            if [[ "$cfgdiff" -gt 0 ]]; then
+                tail="${tail:+$tail; }$cfgdiff declared config file(s) changed on this system"
+            fi
+            if [[ -n "$tail" ]]; then
+                msg "OK: $name ($checked entries match; $tail)"
             else
                 msg "OK: $name ($checked entries match; state intact)"
             fi
@@ -1086,6 +1138,13 @@ CANON_AWK
     echo
     # The honest statement of what this did and did not establish.
     msg "checked $n_total package(s): $n_ok intact, $n_bad with problems"
+    if [[ "$n_cfg" -gt 0 ]]; then
+        msg "$n_cfg recorded file(s) are declared configuration and $n_cfgdiff of them differ from"
+        msg "the bytes the package shipped. Those are reported as CONFIG CHANGED and are NOT"
+        msg "counted as damage: an administrator, or the site's own rootfs/ policy, owns them."
+        msg "A declared config file that is missing is still counted as a problem, and every"
+        msg "other file of every package was still verified against its recorded hash."
+    fi
     if [[ "$n_shared" -gt 0 ]]; then
         msg "$n_shared recorded entr(y|ies) match no package's hash because another installed"
         msg "package also ships that path and owns the bytes. They were NOT verified against"

@@ -24,6 +24,11 @@ set -o pipefail
 export LC_ALL=C
 
 stage="$1"; name="$2"; ver="$3"; deps="$4"; out="$5"
+# Optional 6th argument: the paths this package ships as CONFIGURATION rather than as
+# immutable payload, comma-separated and DESTDIR-relative ("etc/login.defs"). They are
+# recorded in the manifest's `config:` section and `clay-pkg verify-installed` reports a
+# changed config file as "config changed" instead of failing on it -- see the section below.
+config="${6:-}"
 arch="x86_64"
 
 [[ -d "$stage" ]] || { echo "FAIL mkpkg: stage dir missing: $stage" >&2; exit 1; }
@@ -35,23 +40,75 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/.clay"
 
+# The file list first, on its own, so the `config:` section above can be checked against it.
+# `<path> <hash|-> <mode>` per line; a path may contain a space, so the path is everything
+# before the LAST TWO fields.
+( cd "$stage" && find . -mindepth 1 -printf '%y %m %p\n' | sort -k3 ) |
+while read -r type mode path; do
+    rel=${path#./}
+    if [[ "$type" == d ]]; then
+        printf '%s - %s\n' "$rel" "$mode"
+    elif [[ "$type" == l ]]; then
+        printf '%s LINK:%s %s\n' "$rel" "$(readlink "$stage/$rel")" "$mode"
+    elif [[ "$type" == f ]]; then
+        printf '%s %s %s\n' "$rel" "$(sha256sum "$stage/$rel" | awk '{print $1}')" "$mode"
+    else
+        printf 'FAIL mkpkg: unsupported type %s: %s\n' "$type" "$rel" >&2
+        exit 1
+    fi
+done > "$work/.clay/filelist"
+
+# The paths a `config:` declaration may name: the regular files this package ships. A
+# directory ("-" as the hash) and a symlink (LINK:<target>) are not configuration -- one is a
+# container, the other is a pointer -- so neither can be declared.
+awk '{
+    mode = $NF; hash = $(NF - 1); path = ""
+    for (i = 1; i <= NF - 2; i++) path = (i == 1 ? $i : path " " $i)
+    if (path != "" && hash != "-" && hash !~ /^LINK:/) print path
+}' "$work/.clay/filelist" > "$work/.clay/configurable"
+
 {
-    printf 'name: %s\nversion: %s\narch: %s\ndepends: %s\nfiles:\n' \
+    printf 'name: %s\nversion: %s\narch: %s\ndepends: %s\n' \
         "$name" "$ver" "$arch" "$deps"
-    ( cd "$stage" && find . -mindepth 1 -printf '%y %m %p\n' | sort -k3 ) |
-    while read -r type mode path; do
-        rel=${path#./}
-        if [[ "$type" == d ]]; then
-            printf '%s - %s\n' "$rel" "$mode"
-        elif [[ "$type" == l ]]; then
-            printf '%s LINK:%s %s\n' "$rel" "$(readlink "$stage/$rel")" "$mode"
-        elif [[ "$type" == f ]]; then
-            printf '%s %s %s\n' "$rel" "$(sha256sum "$stage/$rel" | awk '{print $1}')" "$mode"
-        else
-            printf 'FAIL mkpkg: unsupported type %s: %s\n' "$type" "$rel" >&2
-            exit 1
-        fi
-    done
+    # The `config:` section, emitted BEFORE `files:` and only when the package declares any.
+    #
+    # Placement is load-bearing. Every consumer in this tree reads the file list as
+    # "everything from the line `files:` to the end of the manifest" (awk '/^files:$/{f=1;next}
+    # f' in mkunion.sh, pkg-closure.sh and clay-pkg.sh), so a section AFTER `files:` would be
+    # read as file rows. Before it, the header stays a header and the old readers are untouched.
+    #
+    # One path per line, not a comma-separated value, because a recorded path may contain a
+    # space (26 of them do) and could contain a comma: cmake's "Visual Studio 17 2022.rst" is
+    # the reason the file list is TAB-normalised everywhere, and a second delimiter-sensitive
+    # format would be the same defect one level up.
+    if [ -n "$config" ]; then
+        printf 'config:\n'
+        IFS=',' read -r -a _cfg <<< "$config"
+        for _c in ${_cfg[@]+"${_cfg[@]}"}; do
+            _c=$(printf '%s' "$_c" | awk '{$1=$1};1')     # trim
+            [ -n "$_c" ] || continue
+            # A declared config path must be a regular file this package actually ships.
+            # The declaration is the only thing that makes `verify-installed` stop comparing a
+            # path, so an unchecked one would be a way to exempt anything from the check --
+            # including a path that does not exist, or a whole directory.
+            case "$_c" in
+                /*|./*|../*|*/../*|*/..)
+                    printf 'FAIL mkpkg: %s: config path "%s" must be relative to /, no ".." \n' \
+                        "$name" "$_c" >&2
+                    exit 1 ;;
+            esac
+            if ! grep -qxF "$_c" "$work/.clay/configurable"; then
+                printf 'FAIL mkpkg: %s declares config path "%s", which it does not ship as a regular file\n' \
+                    "$name" "$_c" >&2
+                printf '       A config declaration exempts that path from verify-installed'"'"'s hash\n' >&2
+                printf '       comparison, so it may only name a file in this package'"'"'s own files list.\n' >&2
+                exit 1
+            fi
+            printf '%s\n' "$_c"
+        done
+    fi
+    printf 'files:\n'
+    cat "$work/.clay/filelist"
 } > "$work/.clay/manifest"
 
 # Payload + manifest, deterministic order, root-owned, xz.

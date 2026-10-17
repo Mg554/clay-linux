@@ -252,9 +252,23 @@ unpack() {
         "CONSUMED" "$CLAY_CONSUM_SEQ"
 }
 
+# PKG_CONFIG -- the paths a package ships as CONFIGURATION rather than as immutable payload,
+# comma-separated and DESTDIR-relative. Set it before calling a build helper (e.g.
+# PKG_CONFIG=etc/sway/config meson_ sway ...) and it becomes the 4th field of that package's
+# built.list row, which mkpkg.sh records in the manifest's `config:` section. `verify-installed`
+# then reports a changed config file instead of failing on it.
+#
+# It is a global for the same reason meson_patch is: the helpers take their arguments
+# positionally and a package's config paths are a property of the recipe, not of the build
+# system it uses. Each helper captures AND clears it on entry -- before `want`, so a filtered
+# -out package cannot leak its declaration into the next one, which is exactly the leak the
+# meson_patch comment above documents.
+PKG_CONFIG=""
+
 # auto <name> <ver> <tarball> <deps> <extra configure args...>
 # Out-of-tree autotools with our standard prefix/libdir.
 auto() {
+    local cfg=${PKG_CONFIG:-}; PKG_CONFIG=""
     local name=$1 ver=$2 tarball=$3 deps=$4; shift 4
     want "$name" || return 0
     echo "== pkg: $name $ver =="
@@ -275,13 +289,14 @@ auto() {
         cp -a "$stage/." /
         ldconfig 2>/dev/null || true
     fi
-    printf "%s|%s|%s\n" "$name" "$ver" "$deps" >> "$BUILT"
+    printf "%s|%s|%s|%s\n" "$name" "$ver" "$deps" "$cfg" >> "$BUILT"
 }
 
 # meson_ <name> <ver> <tarball> <deps> <srcdir> <meson args...>
 # Meson out-of-tree build: setup, ninja, DESTDIR install to stage, THEN live
 # install into the rootfs so chained builds in the same run can use headers/.pc.
 meson_() {
+    local cfg=${PKG_CONFIG:-}; PKG_CONFIG=""
     local name=$1 ver=$2 tarball=$3 deps=$4 srcdir=$5; shift 5
     # Clear any pending patch on EVERY exit path, including the filtered-out one.
     # meson_patch is a global; if this function returns early (package filtered out
@@ -312,7 +327,7 @@ meson_() {
     # Live install so later packages in this run can find headers, .pc files, libs
     cp -a "$stage/." /
     ldconfig 2>/dev/null || true
-    printf "%s|%s|%s\n" "$name" "$ver" "$deps" >> "$BUILT"
+    printf "%s|%s|%s|%s\n" "$name" "$ver" "$deps" "$cfg" >> "$BUILT"
 }
 
 # CMake-build helper. Needed because LLVM has no Meson build (the root
@@ -325,6 +340,7 @@ meson_() {
 # not optional in meson_(): if it is skipped, the next package in the run cannot
 # see what this one produced.
 cmake_() {
+    local cfg=${PKG_CONFIG:-}; PKG_CONFIG=""
     local name=$1 ver=$2 tarball=$3 deps=$4 srcdir=$5; shift 5
     want "$name" || return 0
     echo "== pkg: $name $ver =="
@@ -1429,7 +1445,12 @@ chmod 4755 "$STAGE/shadow/bin/su" 2>/dev/null || true
 [ -x "$STAGE/shadow/bin/su" ] || { echo "FAIL: shadow su missing" >&2; exit 1; }
 [ -x "$STAGE/shadow/usr/sbin/useradd" ] || [ -x "$STAGE/shadow/usr/bin/useradd" ] \
     || { echo "FAIL: shadow useradd missing" >&2; exit 1; }
-printf "shadow|4.20.2|glibc,libxcrypt\n" >> "$BUILT"
+# etc/login.defs is CONFIGURATION, not payload. mkunion.sh overlays the tracked site policy
+# (rootfs/etc/login.defs) over shadow's own copy, and an administrator edits it per machine --
+# so the package's recorded hash is a statement about upstream's default, not about this
+# system's file. Declaring it here is what lets `clay-pkg verify-installed` report a change as
+# "config changed" instead of failing on it. Measured: the image's copy differs from shadow's.
+printf "shadow|4.20.2|glibc,libxcrypt|etc/login.defs\n" >> "$BUILT"
 fi
 
 if want clay-pkg; then
@@ -2002,6 +2023,7 @@ meson_ xkeyboard-config 2.48 xkeyboard-config-2.48.tar.xz glibc xkeyboard-config
 if want sway; then
 meson_patch=/sources/sway-libinput-scroll.patch
 fi
+PKG_CONFIG=etc/sway/config
 meson_ sway 1.11 sway-1.11.tar.gz "wlroots,pango,libxkbcommon,seatd,xkeyboard-config" sway-1.11 \
     -Dman-pages=disabled -Dtray=disabled -Dswaybar=true -Ddefault-wallpaper=false \
     -Dbash-completions=false
@@ -3847,11 +3869,14 @@ if ! CLAY_BWRAP_BINDS="$binds" \
 fi
 
 echo "== packing stages on the host =="
-while IFS='|' read -r name ver deps; do
+# built.list rows are "name|version|deps|config": the 4th field is the comma-separated list of
+# paths the recipe declares as CONFIGURATION, which mkpkg.sh records in the manifest's
+# `config:` section. It is optional, so a three-field row is still valid.
+while IFS='|' read -r name ver deps cfg; do
     [ -n "$name" ] || continue
     bash "$project_root/scripts/mkpkg.sh" \
         "$native_dir/pkg-stage/$name" "$name" "$ver" "$deps" \
-        "$pkg_dir/$name-$ver-x86_64.clay"
+        "$pkg_dir/$name-$ver-x86_64.clay" "$cfg"
 done < "$native_dir/pkg-stage/built.list"
 
 echo "== dependency closure over the set =="

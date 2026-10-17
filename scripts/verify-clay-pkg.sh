@@ -818,6 +818,108 @@ else
     bad "glibc's package is present to check" "missing $gl"
 fi
 
+# ================================================================= 20. declared configuration
+# A package's hash for a configuration file describes upstream's default, not this system's
+# file: the site's rootfs/ policy overlays it at image build time and an administrator edits it
+# per machine. The manifest now has a `config:` section for exactly those paths, and
+# verify-installed reports a change there instead of failing on it.
+#
+# MEASURED on the live image before this: shadow/etc/login.defs and sway/etc/sway/config were
+# reported MODIFIED, and both are deliberate overlays (mkunion copies rootfs/etc/login.defs over
+# shadow's copy). Failing on them means verify-installed can never return 0 on a healthy CLAY,
+# which is what blocked the M6 daily loop.
+sec "20. declared configuration: reported, not failed (M6)"
+m6mkcfg() {  # <name> <config-path> <payload-path> <content>
+    local n="$1" cfg="$2" p="$3" c="$4"
+    local stg="$fix/stage-$n"
+    rm -rf "$stg"; mkdir -p "$stg/$(dirname "$p")" "$stg/$(dirname "$cfg")"
+    printf '%s\n' "$c" > "$stg/$p"
+    printf '%s\n' "$c" > "$stg/$cfg"
+    chmod 644 "$stg/$p" "$stg/$cfg"
+    bash "$project_root/scripts/mkpkg.sh" "$stg" "$n" 1.0 "" "$fix/$n-1.0-x86_64.clay" "$cfg" \
+        > "$fix/$n.mkpkg.log" 2>&1 || bad "fixture $n" "mkpkg.sh failed: $(tail -1 "$fix/$n.mkpkg.log")"
+}
+m6mkcfg m6-conf "etc/m6test/site.conf" "usr/share/m6test/payload.txt" "as shipped"
+clay install "$fix/m6-conf-1.0-x86_64.clay" >/dev/null 2>&1
+clay verify-installed; dump <<< "$OUT"
+# SCOPE. The verdict asserted here is about m6-conf, not about the whole root. Section 16
+# deliberately appended a line to clay-m4-tool's payload and never took it back, so the root
+# already carries one damaged package before this section starts and `verify-installed` exits
+# 1 for that reason alone. Asserting rc=0 here would be asserting about a package this section
+# does not own, and "fixing" it by restoring clay-m4-tool's file would silently unmake
+# section 16's tamper for any later section. So the check is: m6-conf is OK, m6-conf has no
+# WARN line, and -- printed in the message when it fails -- who else does have problems.
+m6conf_problems() { grep -c '^WARN: m6-conf' <<< "$OUT"; }
+if grep -q "^OK: m6-conf " <<< "$OUT" && [ "$(m6conf_problems)" = "0" ]; then
+    ok "an unmodified declared config file verifies like any other" \
+       "$(grep -m1 '^OK: m6-conf' <<< "$OUT")"
+else
+    bad "an unmodified declared config file verifies like any other" \
+       "$(grep -m1 -E '^(OK|WARN): m6-conf' <<< "$OUT"); others: $(grep -c '^WARN: ' <<< "$OUT") package(s) damaged by earlier sections"
+fi
+
+# 1. The change itself: reported as CONFIG CHANGED, m6-conf intact, not counted as damage.
+printf 'edited by the administrator\n' > "$root/etc/m6test/site.conf"
+clay verify-installed; dump <<< "$OUT"
+if grep -q 'CONFIG CHANGED m6-conf/etc/m6test/site.conf' <<< "$OUT" \
+   && grep -q '^OK: m6-conf ' <<< "$OUT" \
+   && ! grep -q 'MODIFIED m6-conf' <<< "$OUT" \
+   && [ "$(m6conf_problems)" = "0" ]; then
+    ok "a changed declared config file is reported, not failed" \
+       "$(grep -m1 'CONFIG CHANGED' <<< "$OUT" | tr -s ' ')"
+else
+    bad "a changed declared config file is reported, not failed" \
+       "rc=$RC: $(grep -m1 -E 'CONFIG CHANGED|MODIFIED m6-conf|WARN: m6-conf|^OK: m6-conf' <<< "$OUT" | tr -s ' ')"
+fi
+
+# 2. THE CONTROL. The declaration exempts ONE path. Everything else in the same package is
+#    still compared, so the check above would pass just as well against a checker that
+#    verified nothing at all after the config path.
+printf 'tampered\n' >> "$root/usr/share/m6test/payload.txt"
+clay verify-installed; dump <<< "$OUT"
+if [ $RC -ne 0 ] && grep -q 'MODIFIED m6-conf/usr/share/m6test/payload.txt' <<< "$OUT"; then
+    ok "CONTROL: a changed NON-config file in the same package still fails" \
+       "$(grep -m1 'MODIFIED m6-conf' <<< "$OUT" | tr -s ' ')"
+else
+    bad "CONTROL: a changed NON-config file in the same package still fails" "rc=$RC"
+fi
+printf 'as shipped\n' > "$root/usr/share/m6test/payload.txt"
+
+# 3. A declared config file that is GONE is damage, not a preference: the declaration gives up
+#    the comparison, not the requirement that the file exist.
+mv "$root/etc/m6test/site.conf" "$fix/site.conf.kept"
+clay verify-installed; dump <<< "$OUT"
+if [ $RC -ne 0 ] && grep -q 'WARN: m6-conf: 0 modified, 1 missing' <<< "$OUT"; then
+    ok "a MISSING declared config file still fails" "$(grep -m1 'WARN: m6-conf' <<< "$OUT")"
+else
+    bad "a MISSING declared config file still fails" "rc=$RC: $(grep -m1 'm6-conf' <<< "$OUT")"
+fi
+mv "$fix/site.conf.kept" "$root/etc/m6test/site.conf"
+
+# 4. The declaration is checked at pack time, so it cannot become a way to exempt anything:
+#    a path the package does not ship as a regular file is refused. The OLD mkpkg.sh had no
+#    config argument and packed that package without complaint, which is why this is a check.
+mkdir -p "$fix/stage-nope/etc"; printf 'x\n' > "$fix/stage-nope/etc/real.conf"
+mkout=$(bash "$project_root/scripts/mkpkg.sh" "$fix/stage-nope" m6-nope 1.0 "" \
+        "$fix/m6-nope.clay" "etc/absent.conf" 2>&1); rc_mk=$?
+if [ "$rc_mk" -ne 0 ] && grep -q 'which it does not ship as a regular file' <<< "$mkout"; then
+    ok "mkpkg.sh refuses a config path the package does not ship" \
+       "$(grep -m1 'FAIL mkpkg' <<< "$mkout" | tr -s ' ')"
+else
+    bad "mkpkg.sh refuses a config path the package does not ship" "rc=$rc_mk"
+fi
+
+# 5. The section's PLACEMENT is what keeps every existing manifest reader working: a consumer
+#    that takes "everything from `files:` to the end" must still get file rows and nothing else.
+secrows=$(tar -xOf "$fix/m6-conf-1.0-x86_64.clay" .clay/manifest | awk '/^files:$/{f=1;next} f')
+if ! grep -q 'config' <<< "$secrows" && grep -q '^usr/share/m6test/payload.txt ' <<< "$secrows"; then
+    ok "the config: section sits BEFORE files:, so manifest readers are unchanged" \
+       "$(grep -c . <<< "$secrows") file rows, no config line among them"
+else
+    bad "the config: section sits BEFORE files:, so manifest readers are unchanged" \
+        "$(head -2 <<< "$secrows")"
+fi
+
 # ---------------------------------------------------------------- verdict
 say ""
 say "$pass passed, $fail failed"

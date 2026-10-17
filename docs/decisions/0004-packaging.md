@@ -25,9 +25,17 @@ image, staying minimal and reproducible (README Rules 6, 12).
 ## Decision
 
 1. **Format `.clay`**: xz-compressed tar containing `./.clay/manifest`
-   (`name`, `version`, `arch`, `depends`, per-file `path sha256 mode`) plus
+   (`name`, `version`, `arch`, `depends`, optional `config`, per-file `path sha256 mode`) plus
    the payload at DESTDIR-relative paths. Built by `scripts/mkpkg.sh` from
    a staged install dir. No install scripts in v0.1 (files + manifest only).
+   The optional `config:` section lists, one per line and **before** `files:`, the paths a
+   recipe declares as configuration rather than payload (`etc/login.defs` for shadow,
+   `etc/sway/config` for sway). Those files are expected to differ from the bytes the package
+   shipped (the site's `rootfs/` policy overlays them at image build time, and an
+   administrator edits them per machine), so `clay-pkg verify-installed` reports a change as
+   `CONFIG CHANGED` instead of failing. mkpkg.sh refuses a declaration naming anything the
+   package does not ship as a regular file, and a declared config file that is *missing* is
+   still reported as a problem.
 2. **Runtime set**: glibc, gcc, binutils, the 15 temp tools, the 5 base
    packages, python, perl, zlib, elfutils, bzip2, pkgconf, kernel
    (bzImage), busybox (static + applet links). Deps recorded per package
