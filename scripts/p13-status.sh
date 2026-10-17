@@ -17,12 +17,13 @@ BUILD_LOG=${BUILD_LOG:-${TMPDIR:-/tmp}/p13-final.out}
 
 snapshot() {
     local n done_pkgs live
-    n=$(grep -c '^== pkg:' "$BUILD_LOG" 2>/dev/null || echo 0)
-    done_pkgs=$(grep -c '^SIG  OK' "$BUILD_LOG" 2>/dev/null || echo 0)
+    # grep -c prints 0 AND exits 1 on no match, so `|| echo 0` makes a two-line string.
+    n=$(grep -c '^== pkg:' "$BUILD_LOG" 2>/dev/null || true); n=${n:-0}
+    done_pkgs=$(grep -c '^SIG  OK' "$BUILD_LOG" 2>/dev/null || true); done_pkgs=${done_pkgs:-0}
     live=$(ls packages/*.clay 2>/dev/null | wc -l)
     {
         echo "================ $(date '+%Y-%m-%d %H:%M:%S') ================"
-        echo "  driver running : $(pgrep -cf chroot-pkg-all 2>/dev/null || echo 0) proc(s)"
+        echo "  driver running : $(pgrep -cf chroot-pkg-all 2>/dev/null || true) proc(s)"
         echo "  packages built : $n"
         echo "  current        : $(grep -oE '^== pkg: [a-z0-9._+-]+' "$BUILD_LOG" 2>/dev/null | tail -1)"
         echo "  packed .clay   : $live"

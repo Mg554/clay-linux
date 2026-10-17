@@ -387,7 +387,9 @@ if [ ! -f "$stage/etc/ld.so.conf" ]; then
     exit 1
 fi
 ldconfig -r "$stage" >/dev/null 2>&1 || true
-n=$(ldconfig -p -C "$stage/etc/ld.so.cache" 2>/dev/null | grep -c '=>' || echo 0)
+# `grep -c P f || echo 0` is a two-line string when there is no match: grep prints 0 AND exits 1,
+    # so the `||` branch appends a second 0. Any arithmetic on that is a syntax error.
+    n=$(ldconfig -p -C "$stage/etc/ld.so.cache" 2>/dev/null | grep -c '=>' || true); n=${n:-0}
 echo "== ldconfig: regenerated $stage/etc/ld.so.cache (${n} entries) =="
 # An empty or near-empty cache is a silent, total breakage of dynamic linking whose
 # only symptom is a session that never starts. So assert it is populated, and that a

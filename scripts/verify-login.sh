@@ -120,7 +120,11 @@ grep -q 'clay login:' "$guestlog" && ok "console agetty -> login:" "serial shows
 attempt=0
 for acct in root clay; do
     attempt=$((attempt + 1))
-    _before=$(grep -c 'Login incorrect' "$guestlog" 2>/dev/null || echo 0)
+    # `grep -c P f || echo 0` is a TWO-LINE string when nothing matches: grep prints 0 and
+    # exits 1, so `|| echo 0` appends a second line, and `$(( _before + 1 ))` is then
+    # "syntax error in expression (error token is \"0\")" -- measured. `|| true` keeps the count
+    # and drops the exit status, which is what a count needs.
+    _before=$(grep -c 'Login incorrect' "$guestlog" 2>/dev/null || true); _before=${_before:-0}
     send "$acct"
     waitfor_n 'Password:' 1 || true
     send 'clay'
