@@ -691,17 +691,28 @@ def main():
               "printk is now '%s' (first field %s)" % (m.group(0).strip() if m else "not read",
                                                       m.group(1) if m else "?"))
 
-        out = run_cmd("U", "id -u")
-        check(last(out) == "0", "the shell really is uid 0", repr(last(out)) or "no reply")
+        # Every in-guest answer below is KEY=value, parsed with a regex over the WHOLE window.
+        # Reason, measured twice: a banner or a kernel line can land inside the marker window and
+        # whichever end it lands on breaks a `last(out)` or a first-line parse. r2 read "?" for a
+        # count that was 0 because the parse took the first line and the count was not it; M6b's
+        # printk check failed for the mirror-image reason (the banner was the LAST line). A
+        # self-delimiting value cannot be displaced by anything.
+        out = run_cmd("U", "echo UIDO=$(id -u)")
+        m = re.search(r"(?m)^UIDO=(\S*)\s*$", out or "")
+        check(m is not None and m.group(1) == "0", "the shell really is uid 0",
+              "id -u = %s" % (m.group(1) if m else "not read"))
 
         # The precondition: B4's package database has to exist and be usable, or every
         # later step is measuring nothing.
-        out = run_cmd("N", "clay-pkg list 2>/dev/null | wc -l", 90)
-        check(last(out) == "144", "the installed system has a usable package database (144)",
-              repr(last(out)) or "no reply")
-        out = run_cmd("K", "ls /usr/lib/clay/trusted-keys/*.pub | wc -l", 60)
-        check(last(out) == "1", "the installed system carries the trusted keyring",
-              "%s key(s)" % last(out))
+        out = run_cmd("N", "echo PKGN=$(clay-pkg list 2>/dev/null | wc -l | tr -d ' ')", 90)
+        m = re.search(r"(?m)^PKGN=(\S*)\s*$", out or "")
+        check(m is not None and m.group(1) == "144",
+              "the installed system has a usable package database (144)",
+              "clay-pkg list | wc -l = %s" % (m.group(1) if m else "not read"))
+        out = run_cmd("K", "echo KEYN=$(ls /usr/lib/clay/trusted-keys/*.pub | wc -l | tr -d ' ')", 60)
+        m = re.search(r"(?m)^KEYN=(\S*)\s*$", out or "")
+        check(m is not None and m.group(1) == "1", "the installed system carries the trusted keyring",
+              "%s key(s)" % (m.group(1) if m else "not read"))
         # /dev/fd, because a target without it cannot run a staged upgrade at all. MEASURED on
         # the run before this check existed: `ls /dev/fd` answered "No such file or directory",
         # and `clay-pkg upgrade-all` then died with "/dev/fd/63: No such file or directory"
@@ -722,15 +733,24 @@ def main():
         # deployed by clay-install from the running system, so a target that skipped it would
         # have no /etc/os-release at all. `. /etc/os-release; echo "$ID $VERSION_ID"` must print
         # exactly "clay 0.3.0" -- the version the user approved, read back through the symlink.
-        out = run_cmd("OSR", ". /etc/os-release 2>/dev/null && echo \"$ID $VERSION_ID\"", 60)
-        check((out or "").strip() == "clay 0.3.0", "the installed system reports the release it was built from",
-              "ID/VERSION_ID = %r" % ((out or "no reply").strip()[:40]))
-        out = run_cmd("US", "dmesg | grep -c 'Unknown symbol'; dmesg | grep -m2 'Unknown symbol'", 60)
-        us_count = (out or "").strip().splitlines()
-        us_n = us_count[0].strip() if us_count and us_count[0].strip().isdigit() else "?"
+        out = run_cmd("OSR", ". /etc/os-release 2>/dev/null && echo OSR=$ID $VERSION_ID", 60)
+        m = re.search(r"(?m)^OSR=(\S+ \S+)\s*$", out or "")
+        check(m is not None and m.group(1) == "clay 0.3.0",
+              "the installed system reports the release it was built from",
+              "ID/VERSION_ID = %s" % (m.group(1) if m else "not read"))
+        out = run_cmd("US", "echo USN=$(dmesg | grep -c 'Unknown symbol'); dmesg | grep -m2 'Unknown symbol'", 60)
+        # Scan every line for the COUNT rather than trusting the first: a kernel line can land
+        # inside the marker window (that is the whole reason this probe exists), and MEASURED on
+        # r2 the first line was one, so the check read "?" and failed a system with zero
+        # unresolved symbols. grep -c prints the number as a line of its own; anything else in the
+        # window is kernel output and is reported as the example, never as the count.
+        m = re.search(r"(?m)^USN=(\d+)\s*$", out or "")
+        us_n = m.group(1) if m else "not read"
+        us_example = next((l.strip() for l in (out or "").splitlines()
+                           if not re.match(r"^USN=", l)), "")
         check(us_n == "0", "no kernel module loaded with unresolved symbols",
               ("%s unresolved-symbol error(s)" % us_n) + ("" if us_n == "0" else
-              " e.g. " + (us_count[1].strip()[:70] if len(us_count) > 1 else "")))
+              (" e.g. " + us_example[:70] if us_example else "")))
 
         # Point the client at the host through user-mode NAT. 10.0.2.2 is slirp's gateway,
         # which libslirp maps onto the host's loopback -- which is why the repository is
@@ -761,8 +781,10 @@ def main():
               sigline[0].strip() if sigline else "no 'Signature OK' in the output")
         check(out is not None and "Installed %s-1.0" % PKG in out,
               "install-remote installed the package", repr(last(out)) if out else "no reply")
-        out = run_cmd("V", "cat /var/lib/clay/installed/%s/version" % PKG, 60)
-        check(last(out) == "1.0", "the recorded version is 1.0", repr(last(out)) or "no reply")
+        out = run_cmd("V", "echo VER=$(cat /var/lib/clay/installed/%s/version)" % PKG, 60)
+        v1 = re.search(r"(?m)^VER=(\S*)\s*$", out or "")
+        check(v1 is not None and v1.group(1) == "1.0", "the recorded version is 1.0",
+              "version = %s" % (v1.group(1) if v1 else "not read"))
         out = run_cmd("F", "cat /usr/share/m6/version; /usr/bin/%s" % PKG, 60)
         check("version 1.0" in (out or ""), "the installed payload on disk is v1",
               repr(out.strip()[:60]) if out else "no reply")
@@ -801,9 +823,11 @@ def main():
         # os-release answer: MEASURED, r1 on the os-release image, "the recorded version is 2.0
         # before the reboot -- 'clay 0.3.0'". A shared scratch variable is a gate bug waiting for
         # the next check anyone adds.
-        ver_before = run_cmd("V2", "cat /var/lib/clay/installed/%s/version" % PKG, 60)
-        check(last(ver_before) == "2.0", "the recorded version is 2.0 before the reboot",
-              repr(last(ver_before)) + " | upgrade output: " + " / ".join(upg_out.splitlines()[:20])
+        ver_before = run_cmd("V2", "echo VER=$(cat /var/lib/clay/installed/%s/version)" % PKG, 60)
+        vb = re.search(r"(?m)^VER=(\S*)\s*$", ver_before or "")
+        check(vb is not None and vb.group(1) == "2.0", "the recorded version is 2.0 before the reboot",
+              ("version = %s | upgrade output: " % (vb.group(1) if vb else "not read"))
+              + " / ".join(upg_out.splitlines()[:20])
               + " | guest at failure: " + " / ".join(probe.splitlines()[:12]))
 
         # ---- 5. reboot, and the state has to survive it
@@ -836,15 +860,18 @@ def main():
                 break
         check(ready2, "console usable after the reboot")
 
-        ver_after = run_cmd("W", "cat /var/lib/clay/installed/%s/version" % PKG, 60)
+        ver_after = run_cmd("W", "echo VER=$(cat /var/lib/clay/installed/%s/version)" % PKG, 60)
         # The release identity, read AFTER the reboot: the reboot is what proves it came from the
         # installed disk rather than from the installer's medium, which is still attached here.
-        osr_after = run_cmd("OSR2", ". /etc/os-release 2>/dev/null && echo \"$ID $VERSION_ID\"", 60)
-        check((osr_after or "").strip() == "clay 0.3.0",
+        osr_after = run_cmd("OSR2", ". /etc/os-release 2>/dev/null && echo OSR=$ID $VERSION_ID", 60)
+        mo = re.search(r"(?m)^OSR=(\S+ \S+)\s*$", osr_after or "")
+        check(mo is not None and mo.group(1) == "clay 0.3.0",
               "AFTER THE REBOOT the system still reports clay 0.3.0",
-              "ID/VERSION_ID = %r" % ((osr_after or "no reply").strip()[:40]))
-        check(last(ver_after) == "2.0", "AFTER THE REBOOT the installed version is still 2.0",
-              repr(last(ver_after)) or "no reply")
+              "ID/VERSION_ID = %s" % (mo.group(1) if mo else "not read"))
+        va = re.search(r"(?m)^VER=(\S*)\s*$", ver_after or "")
+        check(va is not None and va.group(1) == "2.0",
+              "AFTER THE REBOOT the installed version is still 2.0",
+              "version = %s" % (va.group(1) if va else "not read"))
         out = run_cmd("G2", "cat /usr/share/m6/version; /usr/bin/%s" % PKG, 60)
         check("version 2.0" in (out or ""), "AFTER THE REBOOT the payload on disk is v2",
               repr(out.strip()[:60]) if out else "no reply")
