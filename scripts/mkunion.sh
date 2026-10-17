@@ -987,31 +987,6 @@ mkdir -p "$stage/etc/clay"
            exit 1; }
   echo "== lifecycle: /usr/sbin/clay-halt is in the image, so the installer can read it =="
 
-  # THE CLASS, not this one file. Every path clay-install copies FROM THE RUNNING SYSTEM onto a
-  # target must exist in this image, or the target silently loses it -- or, for the ones it
-  # dies on, cannot be installed at all. Asserted as a list here, at the point where the image's
-  # contents are decided: this is the same reasoning as the /bin assertions below, and the
-  # reason the clay-halt defect was invisible. Nothing compared the installer's list with the
-  # image's, so a path could be added to one side and forgotten on the other.
-  _site_policy="/usr/bin/clay-session /usr/bin/clay-session-run /usr/bin/clay-session-user
-/usr/sbin/clay-install /usr/sbin/clay-halt /etc/sway/config /usr/share/dbus-1/system.conf
-/etc/rc.boot /etc/passwd /etc/group /etc/shadow /etc/nsswitch.conf /etc/hosts
-/etc/resolv.conf /etc/ld.so.conf /etc/profile /etc/login.defs /etc/shells /etc/securetty
-/etc/hostname /etc/mtab /etc/issue /etc/chrony.conf"
-  _sp_missing=""
-  for f in $_site_policy; do
-      [ -e "$stage$f" ] || _sp_missing="$_sp_missing $f"
-  done
-  if [ -n "$_sp_missing" ]; then
-      echo "FAIL mkunion: the image does not carry site policy its own installer reads:" >&2
-      for f in $_sp_missing; do echo "         $f" >&2; done
-      echo "       rootfs/usr/sbin/clay-install copies these from the RUNNING system onto" >&2
-      echo "       every target it creates, so a path missing here is a broken installation." >&2
-      exit 1
-  fi
-  _sp_n=$(printf '%s\n' $_site_policy | wc -l)
-  echo "== site policy: $_sp_n installer-read paths are all present in the image =="
-
   # Assert the result rather than the intent. A copy that silently failed, or a busybox
   # symlink that survived, both look identical from here and neither is what a shutdown
   # command is supposed to be.
@@ -1297,6 +1272,31 @@ if [ -d "$project_root/rootfs/usr/share/dbus-1" ]; then
     cp -f "$project_root/rootfs/usr/share/dbus-1/"*.conf "$stage/usr/share/dbus-1/"
     chmod 644 "$stage/usr/share/dbus-1/"*.conf
 fi
+
+  # THE CLASS, not this one file. Every path clay-install copies FROM THE RUNNING SYSTEM onto a
+  # target must exist in this image, or the target silently loses it -- or, for the ones it
+  # dies on, cannot be installed at all. Asserted as a list here, at the point where the image's
+  # contents are decided: this is the same reasoning as the /bin assertions above, and the
+  # reason the clay-halt defect was invisible. Nothing compared the installer's list with the
+  # image's, so a path could be added to one side and forgotten on the other.
+  _site_policy="/usr/bin/clay-session /usr/bin/clay-session-run /usr/bin/clay-session-user
+/usr/sbin/clay-install /usr/sbin/clay-halt /etc/sway/config /usr/share/dbus-1/system.conf
+/etc/rc.boot /etc/passwd /etc/group /etc/shadow /etc/nsswitch.conf /etc/hosts
+/etc/resolv.conf /etc/ld.so.conf /etc/profile /etc/login.defs /etc/shells /etc/securetty
+/etc/hostname /etc/mtab /etc/issue /etc/chrony.conf"
+  _sp_missing=""
+  for f in $_site_policy; do
+      [ -e "$stage$f" ] || _sp_missing="$_sp_missing $f"
+  done
+  if [ -n "$_sp_missing" ]; then
+      echo "FAIL mkunion: the image does not carry site policy its own installer reads:" >&2
+      for f in $_sp_missing; do echo "         $f" >&2; done
+      echo "       rootfs/usr/sbin/clay-install copies these from the RUNNING system onto" >&2
+      echo "       every target it creates, so a path missing here is a broken installation." >&2
+      exit 1
+  fi
+  _sp_n=$(printf '%s\n' $_site_policy | wc -l)
+  echo "== site policy: $_sp_n installer-read paths are all present in the image =="
 
 # --- size + partitioning + GRUB (Phase 7: GPT + BIOS/UEFI dual-boot) --------------------
 # Strategy: build ESP and root filesystems as separate files, then combine
