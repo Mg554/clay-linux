@@ -1508,6 +1508,33 @@ for h in halt poweroff reboot; do
     head -1 "$mount_root/bin/$h" 2>/dev/null | grep -q '^#!' \
         || die "/bin/$h is not a script after installation"
 done
+
+# ldconfig on the target, which is what mkunion does for the image and NOTHING was doing here.
+#
+# MEASURED, boot of a target installed by this script against a boot of the image itself
+# (same packages, same day):
+#
+#     image      : 0 "error while loading shared libraries"
+#     target     : ip: error while loading shared libraries: libbz2.so.1.0: cannot open
+#                  shared object file: No such file or directory     (twice, from rc.boot)
+#
+# The cause, traced file by file: /usr/lib64/libbz2.so.1.0 IS a symlink to libbz2.so.1.0.8,
+# and NO package ships it -- bzip2's package ships libbz2.so, libbz2.so.1, libbz2.so.1.0.8 and
+# libbz2.a, and the SONAME symlink libbz2.so.1.0 is created by ldconfig, which mkunion runs
+# over the stage (mkunion.sh:389). An installed root is assembled by extracting packages, and
+# nothing had ever run ldconfig on it, so every such symlink was missing and every binary that
+# links against a soname nobody ships was unloadable. `ip` links against libbz2.so.1.0.
+#
+# It is not the same bug as the missing ld.so.cache (removing the cache from a working image was
+# measured to break nothing: the loader's built-in search path covers this layout), and this fix
+# does not depend on that question: both files are produced by the same command, on the image,
+# and an installed root is supposed to BE the image.
+ldconfig -r "$mount_root" \
+    || die "ldconfig failed on the target; the installed system's libraries would be unusable"
+if [ ! -s "$mount_root/etc/ld.so.cache" ]; then
+    die "ldconfig produced no /etc/ld.so.cache on the target"
+fi
+say "  ldconfig: $(grep -c . "$mount_root/etc/ld.so.cache" 2>/dev/null || echo '?') cache entries"
 [ -x "$mount_root/usr/bin/clay-session-run" ] \
     || die "clay-session-run was not deployed executable. clay-init gates the session on
        access(\"$mount_root/usr/bin/clay-session-run\", X_OK), so without it the machine

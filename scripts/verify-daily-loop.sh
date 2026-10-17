@@ -701,15 +701,21 @@ def main():
         rc2, out = clay("S2", "sync", "Sync complete|packages indexed", 240)
         check(rc2 == 0 and out and "Sync complete" in out, "clay-pkg sync again, after v2",
               last(out) or "no reply")
-        rc, out = clay("G", "upgrade-all", "Upgrad|up to date|FAIL", 900)
+        rc, out = clay("G", "upgrade-all", "Upgrad|up to date|FAIL|WARN|error while loading|not found", 900)
         upg = [l for l in (out or "").splitlines() if "Upgrad" in l]
-        check(out is not None and ("Upgraded 1 package" in out or
+        check(out is not None and rc == 0 and ("Upgraded 1 package" in out or
                                    "Upgrade available: %s 1.0 -> 2.0" % PKG in out),
               "upgrade-all found and applied the upgrade",
-              "; ".join(upg[:2]) if upg else "no reply")
+              "rc=%s; " % rc + ("; ".join(upg[:2]) if upg else "no reply"))
+        # DIAGNOSTIC, deliberately ungated: if the upgrade did not take, clay-pkg's own output
+        # is the only thing that says why, and the grep above carries five patterns out of a
+        # run that can print anything. On the first M6b run the upgrade stopped after
+        # "Upgrading ... from 1.0 to 2.0..." and NOTHING explained it, because the evidence was
+        # filtered away; this puts the whole of it in the report either way.
+        upg_out = run_cmd("UPT", "tail -20 /tmp/m6.out", 60) or "(no output captured)"
         out = run_cmd("V2", "cat /var/lib/clay/installed/%s/version" % PKG, 60)
         check(last(out) == "2.0", "the recorded version is 2.0 before the reboot",
-              repr(last(out)) or "no reply")
+              repr(last(out)) + " | upgrade output: " + " / ".join(upg_out.splitlines()[:20]))
 
         # ---- 5. reboot, and the state has to survive it
         # `reboot -f`, not `reboot`: PID 1 here is clay-init, not systemd, and util-linux's
