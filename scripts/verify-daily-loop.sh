@@ -665,6 +665,20 @@ def main():
         send("unset LC_ALL LANG LANGUAGE; export LC_ALL=C LANG=C")
         send("stty cols 400 2>/dev/null; stty -echo 2>/dev/null; echo READY")
         check(wait_for(r"READY", 30), "console widened and echo disabled")
+        # Quiet the kernel console for the rest of the session, BEFORE anything else runs.
+        # printk level 1 leaves only KERN_ALERT on the console; the level cannot be raised
+        # again afterwards without another write, which is why this is the first command.
+        #
+        # Measured, and the reason this is not cosmetic: kernel messages arrive on the same
+        # 115200-baud wire as the command output and land INSIDE the marker windows. r1f lost
+        # three checks to them ("ath10k_pci: Unknown symbol ... (err -2)" and a PTY banner),
+        # including one where the kernel line was spliced into the MIDDLE of an answer, so
+        # stripping the line also deleted the "1" the check needed. Stopping the printk at the
+        # source is the first of two layers; KERNEL_NOISE in run_cmd is the second, because a
+        # message already in the pipe buffer cannot be recalled.
+        out = run_cmd("PK", "echo 1 > /proc/sys/kernel/printk 2>&1; cat /proc/sys/kernel/printk", 60)
+        check("1" in (out or ""), "kernel printk quieted to level 1 for the session",
+              "printk is now '%s'" % (last(out) or "unchanged"))
 
         out = run_cmd("U", "id -u")
         check(last(out) == "0", "the shell really is uid 0", repr(last(out)) or "no reply")
