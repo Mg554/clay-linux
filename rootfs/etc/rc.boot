@@ -461,6 +461,44 @@ for drv in $CLAY_MOD_REQUIRED; do
         continue
     fi
 
+    # DEPENDENCIES FIRST, read from modules.dep, because the image's modprobe is busybox's
+    # applet and does not resolve modules.dep itself.
+    #
+    # MEASURED at every boot before this (build/scratch/m6/run-r1/daily-serial.log):
+    #     CLAY-MOD-NOISY: ath10k_pci loaded, but 80 unresolved-symbol error(s) ...
+    #     CLAY-MOD-NOISY: ath11k_pci loaded, but 94 unresolved-symbol error(s) ...
+    #     CLAY-MOD-NOISY: mt7921e   loaded, but 88 unresolved-symbol error(s) ...
+    #     [    7.112631] mt7921e: Unknown symbol mt7921_mcu_radio_led_ctrl (err -2)
+    #
+    # None of that is a mismatched build, and each of those was checked before this conclusion
+    # was drawn:
+    #   * vermagic of ath10k_core.ko and ath10k_pci.ko: both "6.12.110 SMP preempt mod_unload",
+    #     both files written 2026-09-20T16:44 by the same build (the kernel is built once, by
+    #     scripts/chroot-build-kernel.sh, and staged, not rebuilt per package);
+    #   * both symbols ARE exported by ath10k_core.ko -- `modprobe --show-exports` lists
+    #     ath10k_coredump_get_mem_layout and ath10k_ce_send_nolock -- so it is not a missing
+    #     EXPORT_SYMBOL;
+    #   * modules.dep is not stale -- it records
+    #     "ath10k_pci.ko: .../ath10k_core.ko .../ath.ko" and the mt76/ath11k equivalents.
+    #
+    # The cause is the ORDER: `iwlwifi mt76 mt7921e ath10k_pci ath10k_core ...` asks for
+    # ath10k_pci before ath10k_core, and nothing resolves it in between because /usr/bin/modprobe
+    # in this image is a symlink to busybox (the image ships no kmod), and busybox's modprobe does
+    # not walk modules.dep. So the resolution fails, the kernel logs one "Unknown symbol" per
+    # unresolved reference, and the driver is only fine once its dependency has been loaded --
+    # which happens two lines later, by luck of the list order.
+    #
+    # Deriving the order from modules.dep instead of fixing the list by hand also means a new
+    # driver's dependencies cannot be forgotten the way these were: modules.dep is what the
+    # kernel build already computes, and it is the same file the check below verifies against.
+    _clay_dep_paths=$(grep "/$(_clay_modname "$drv")\.ko:" "/lib/modules/$_kver/modules.dep" 2>/dev/null | cut -d: -f2)
+    for _clay_dep in $_clay_dep_paths; do
+        _clay_depname=$(_clay_modname "${_clay_dep##*/}"); _clay_depname=${_clay_depname%.ko}
+        [ "$_clay_depname" = "$(_clay_modname "$drv")" ] && continue
+        _clay_mod_loaded "$_clay_depname" && continue
+        modprobe "$_clay_depname" 2>>/tmp/modprobe.deps.err || true
+    done
+
     modprobe "$drv" 2>"/tmp/modprobe.$drv.err"
     _clay_mod_rc=$?
 

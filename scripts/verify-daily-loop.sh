@@ -711,6 +711,19 @@ def main():
         check("/proc/self/fd" in (out or "") and "resolves" in (out or ""),
               "the installed system has /dev/fd (process substitution needs it)",
               " / ".join((out or "no reply").split()[:4]))
+        # No module may load with unresolved symbols. MEASURED before the ordering fix in
+        # rc.boot, on every boot: "ath10k_pci loaded, but 80 unresolved-symbol error(s)",
+        # "ath11k_pci ... 94", "mt7921e ... 88", and the kernel's own
+        # "mt7921e: Unknown symbol mt7921_mcu_radio_led_ctrl (err -2)" lines. The image's
+        # modprobe is busybox's applet, which does not walk modules.dep, so rc.boot now loads a
+        # driver's dependencies first. This asserts the outcome, not the mechanism: any
+        # "Unknown symbol" in the kernel log is a module that is in the image but not in memory.
+        out = run_cmd("US", "dmesg | grep -c 'Unknown symbol'; dmesg | grep -m2 'Unknown symbol'", 60)
+        us_count = (out or "").strip().splitlines()
+        us_n = us_count[0].strip() if us_count and us_count[0].strip().isdigit() else "?"
+        check(us_n == "0", "no kernel module loaded with unresolved symbols",
+              ("%s unresolved-symbol error(s)" % us_n) + ("" if us_n == "0" else
+              " e.g. " + (us_count[1].strip()[:70] if len(us_count) > 1 else "")))
 
         # Point the client at the host through user-mode NAT. 10.0.2.2 is slirp's gateway,
         # which libslirp maps onto the host's loopback -- which is why the repository is
