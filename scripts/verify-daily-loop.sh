@@ -470,6 +470,19 @@ usage: driver.py <sock> <serial-log> <pw-file> <report> <qemu-pid> <budget-s> <r
 """
 import os, re, signal, socket, subprocess, sys, time
 
+# Kernel ring-buffer lines, and nothing else: `[    9.051836] ath10k_pci: Unknown symbol ...`.
+# They arrive on the same 115200-baud wire as the command's own output and can land INSIDE the
+# marker window, which this file's own docstring already records as having turned two PASSes
+# into FAILs. MEASURED, r1f: three checks failed against kernel text and no command output --
+#     FAIL the shell really is uid 0            -- 'clay-session-run: PTY ready at session ready (...)'
+#     FAIL the installed system has a usable package database (144) -- '[    9.051836] ath10k_pci: ...'
+#     FAIL the installed system carries the trusted keyring   -- '[    9.120823] ath10k_pci: ...'
+# The check was never wrong about the system; it was reading the wrong line. This strips a line
+# that can only have come from the kernel -- a leading monotonic timestamp in the kernel's own
+# `[    S.SSSSSS] ` format -- so `last()` returns the command's own last line. No requirement is
+# relaxed: uid 0, 144 packages and 1 key are still exactly what has to come back.
+KERNEL_NOISE = re.compile(r"^\[\s*\d+\.\d+\][^\n]*\n?", re.M)
+
 sock_path, ser_path, pw_path, rpt_path, qpid, budget, rundir = sys.argv[1:8]
 qpid, budget = int(qpid), int(budget)
 REPO_PORT = os.environ["M6_REPO_PORT"]
@@ -553,7 +566,7 @@ def main():
             pump()
             m = rx.search(seen[before:])
             if m:
-                return m.group(1).decode("utf-8", "replace")
+                return KERNEL_NOISE.sub("", m.group(1).decode("utf-8", "replace"))
         return None
 
     def last(out):
