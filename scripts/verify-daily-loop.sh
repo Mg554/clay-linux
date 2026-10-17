@@ -718,6 +718,13 @@ def main():
         # modprobe is busybox's applet, which does not walk modules.dep, so rc.boot now loads a
         # driver's dependencies first. This asserts the outcome, not the mechanism: any
         # "Unknown symbol" in the kernel log is a module that is in the image but not in memory.
+        # The release identity, from the INSTALLED target and not from the medium: this file is
+        # deployed by clay-install from the running system, so a target that skipped it would
+        # have no /etc/os-release at all. `. /etc/os-release; echo "$ID $VERSION_ID"` must print
+        # exactly "clay 0.3.0" -- the version the user approved, read back through the symlink.
+        out = run_cmd("OSR", ". /etc/os-release 2>/dev/null && echo \"$ID $VERSION_ID\"", 60)
+        check((out or "").strip() == "clay 0.3.0", "the installed system reports the release it was built from",
+              "ID/VERSION_ID = %r" % ((out or "no reply").strip()[:40]))
         out = run_cmd("US", "dmesg | grep -c 'Unknown symbol'; dmesg | grep -m2 'Unknown symbol'", 60)
         us_count = (out or "").strip().splitlines()
         us_n = us_count[0].strip() if us_count and us_count[0].strip().isdigit() else "?"
@@ -790,6 +797,12 @@ def main():
         # may open, and what is mounted there. One console round-trip, no verdict attached.
         probe = run_cmd("UPP", PROBE_CMD, 90) or "(no probe output)"
         out = run_cmd("V2", "cat /var/lib/clay/installed/%s/version" % PKG, 60)
+        # ...and again AFTER the reboot, because the reboot is what proves the identity came from
+        # the installed disk rather than from anything the installer's medium still had mounted.
+        out = run_cmd("OSR2", ". /etc/os-release 2>/dev/null && echo \"$ID $VERSION_ID\"", 60)
+        check((out or "").strip() == "clay 0.3.0",
+              "after the reboot the system still reports clay 0.3.0",
+              "ID/VERSION_ID = %r" % ((out or "no reply").strip()[:40]))
         check(last(out) == "2.0", "the recorded version is 2.0 before the reboot",
               repr(last(out)) + " | upgrade output: " + " / ".join(upg_out.splitlines()[:20])
               + " | guest at failure: " + " / ".join(probe.splitlines()[:12]))

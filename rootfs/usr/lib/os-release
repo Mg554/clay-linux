@@ -1,0 +1,9 @@
+NAME="CLAY Linux"
+ID=clay
+VERSION="0.3.0"
+VERSION_ID=0.3.0
+PRETTY_NAME="CLAY Linux 0.3.0"
+HOME_URL="https://github.com/Mg554/clay-linux"
+SUPPORT_URL="https://github.com/Mg554/clay-linux/issues"
+BUG_REPORT_URL="https://github.com/Mg554/clay-linux/issues"
+ANSI_COLOR="0;36"

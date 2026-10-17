@@ -1273,6 +1273,25 @@ if [ -d "$project_root/rootfs/usr/share/dbus-1" ]; then
     chmod 644 "$stage/usr/share/dbus-1/"*.conf
 fi
 
+  # The release identity, and the two paths it lives at. /usr/lib/os-release is the file;
+  # /etc/os-release is a RELATIVE symlink to it (an absolute one would break on any target
+  # whose root is mounted somewhere other than /, and this installer mounts by UUID).
+  # ASSERTED rather than copied blindly: a staged os-release that does not carry the version
+  # means the image and the repository disagree about what they are.
+  mkdir -p "$stage/usr/lib" "$stage/etc"
+  cp -f "$project_root/rootfs/usr/lib/os-release" "$stage/usr/lib/os-release"
+  chmod 644 "$stage/usr/lib/os-release"
+  ln -sfn ../usr/lib/os-release "$stage/etc/os-release"
+  _osp_ver=$(sed -n 's/^VERSION_ID=//p' "$stage/usr/lib/os-release" 2>/dev/null | tr -d '"' | head -1)
+  _osp_id=$(sed -n 's/^ID=//p' "$stage/usr/lib/os-release" 2>/dev/null | tr -d '"' | head -1)
+  if [ "$_osp_ver" != "0.3.0" ] || [ "$_osp_id" != "clay" ]; then
+      echo "FAIL mkunion: staged /usr/lib/os-release does not declare this release:" >&2
+      echo "       ID=$_osp_id VERSION_ID=$_osp_ver (expected clay / 0.3.0)" >&2
+      exit 1
+  fi
+  [ -L "$stage/etc/os-release" ] || { echo "FAIL mkunion: /etc/os-release is not a symlink in the image" >&2; exit 1; }
+  echo "== release identity: ID=$_osp_id VERSION_ID=$_osp_ver, /etc/os-release -> ../usr/lib/os-release =="
+
   # THE CLASS, not this one file. Every path clay-install copies FROM THE RUNNING SYSTEM onto a
   # target must exist in this image, or the target silently loses it -- or, for the ones it
   # dies on, cannot be installed at all. Asserted as a list here, at the point where the image's
@@ -1281,6 +1300,7 @@ fi
   # image's, so a path could be added to one side and forgotten on the other.
   _site_policy="/usr/bin/clay-session /usr/bin/clay-session-run /usr/bin/clay-session-user
 /usr/sbin/clay-install /usr/sbin/clay-halt /etc/sway/config /usr/share/dbus-1/system.conf
+/usr/lib/os-release
 /etc/rc.boot /etc/passwd /etc/group /etc/shadow /etc/nsswitch.conf /etc/hosts
 /etc/resolv.conf /etc/ld.so.conf /etc/profile /etc/login.defs /etc/shells /etc/securetty
 /etc/hostname /etc/mtab /etc/issue /etc/chrony.conf"

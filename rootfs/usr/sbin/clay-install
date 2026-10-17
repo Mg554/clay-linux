@@ -1483,6 +1483,23 @@ done
 # because the next person to add a udev rule will reasonably assume this is where it gets
 # deployed. Removed; if CLAY ever ships udev rules they ship as package files like everything
 # else, which also means clay-pkg verify-installed will hold them to their recorded hash.
+# The release identity. /usr/lib/os-release is the file (mkunion asserts its VERSION_ID, so the
+# image and this installer cannot disagree about what they are) and /etc/os-release is created as
+# the same RELATIVE symlink mkunion makes -- relative, because this installer mounts the target by
+# UUID at an arbitrary path and an absolute symlink would dangle there.
+if [ -f /usr/lib/os-release ]; then
+    mkdir -p "$mount_root/usr/lib" || die "could not create /usr/lib on the target"
+    cp -p /usr/lib/os-release "$mount_root/usr/lib/os-release" \
+        || die "could not install /usr/lib/os-release; a system that cannot report its version is not finished"
+    ln -sfn ../usr/lib/os-release "$mount_root/etc/os-release"
+    . "$mount_root/usr/lib/os-release" 2>/dev/null || true
+    [ "${ID:-}" = "clay" ] || die "staged os-release declares ID='${ID:-}' (expected clay)"
+    [ -n "${VERSION_ID:-}" ] || die "staged os-release declares no VERSION_ID"
+    say "  release identity: $PRETTY_NAME (ID=$ID VERSION_ID=$VERSION_ID)"
+else
+    die "/usr/lib/os-release is missing from this system; the target would not know its own version"
+fi
+
 for f in /etc/sway/config; do
     if [ -f "$f" ]; then
         mkdir -p "$mount_root$(dirname "$f")"
