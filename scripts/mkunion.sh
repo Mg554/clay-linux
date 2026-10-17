@@ -969,6 +969,49 @@ mkdir -p "$stage/etc/clay"
   done
   echo "== lifecycle: /bin/{poweroff,reboot,halt} now signal PID 1 instead of calling reboot(2) =="
 
+  # clay-halt ITSELF, not only the three names it serves.
+  #
+  # This image is also the installer medium: rootfs/usr/sbin/clay-install reads site policy off
+  # the RUNNING system and copies it onto the target, and 1fa7644 made it read clay-halt from
+  # there. MEASURED, on a real install of this image before this line existed:
+  #     clay-install: /usr/sbin/clay-halt is missing from this system; /bin/halt cannot be provided
+  #     clay-install: EXIT rc=1
+  # i.e. every install of the image died, and nothing in mkunion noticed, because mkunion only
+  # ever asserted the three NAMES it writes.
+  mkdir -p "$stage/usr/sbin"
+  cp -f "$project_root/rootfs/usr/sbin/clay-halt" "$stage/usr/sbin/clay-halt"
+  chmod 755 "$stage/usr/sbin/clay-halt"
+  cmp -s "$project_root/rootfs/usr/sbin/clay-halt" "$stage/usr/sbin/clay-halt" \
+      || { echo "FAIL mkunion: the staged /usr/sbin/clay-halt differs from rootfs/" >&2
+           echo "       the installer deploys this file to every target it creates" >&2
+           exit 1; }
+  echo "== lifecycle: /usr/sbin/clay-halt is in the image, so the installer can read it =="
+
+  # THE CLASS, not this one file. Every path clay-install copies FROM THE RUNNING SYSTEM onto a
+  # target must exist in this image, or the target silently loses it -- or, for the ones it
+  # dies on, cannot be installed at all. Asserted as a list here, at the point where the image's
+  # contents are decided: this is the same reasoning as the /bin assertions below, and the
+  # reason the clay-halt defect was invisible. Nothing compared the installer's list with the
+  # image's, so a path could be added to one side and forgotten on the other.
+  _site_policy="/usr/bin/clay-session /usr/bin/clay-session-run /usr/bin/clay-session-user
+/usr/sbin/clay-install /usr/sbin/clay-halt /etc/sway/config /usr/share/dbus-1/system.conf
+/etc/rc.boot /etc/passwd /etc/group /etc/shadow /etc/nsswitch.conf /etc/hosts
+/etc/resolv.conf /etc/ld.so.conf /etc/profile /etc/login.defs /etc/shells /etc/securetty
+/etc/hostname /etc/mtab /etc/issue /etc/chrony.conf"
+  _sp_missing=""
+  for f in $_site_policy; do
+      [ -e "$stage$f" ] || _sp_missing="$_sp_missing $f"
+  done
+  if [ -n "$_sp_missing" ]; then
+      echo "FAIL mkunion: the image does not carry site policy its own installer reads:" >&2
+      for f in $_sp_missing; do echo "         $f" >&2; done
+      echo "       rootfs/usr/sbin/clay-install copies these from the RUNNING system onto" >&2
+      echo "       every target it creates, so a path missing here is a broken installation." >&2
+      exit 1
+  fi
+  _sp_n=$(printf '%s\n' $_site_policy | wc -l)
+  echo "== site policy: $_sp_n installer-read paths are all present in the image =="
+
   # Assert the result rather than the intent. A copy that silently failed, or a busybox
   # symlink that survived, both look identical from here and neither is what a shutdown
   # command is supposed to be.
