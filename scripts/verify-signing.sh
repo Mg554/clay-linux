@@ -148,8 +148,14 @@ _guest_login() {
     bad "guest: root login" "no outcome after the password (neither a shell prompt nor 'Login incorrect')"
     return 2
 }
+# `_guest_login` RETURNS NON-ZERO for two of its three outcomes, so it must be called in a
+# condition context: under `set -eu` a bare call that returns 3 exits the script there and the
+# next line never runs. MEASURED: that is exactly how this gate died -- it stopped after
+# "PASS guest: username accepted" with rc=3, no SKIPs, no verdict, and verify-all showed P9 with
+# an empty detail because there was no "N passed" line to quote.
 _guest_shell=0
-_guest_login; _rc=$?
+_rc=0
+_guest_login || _rc=$?
 case "$_rc" in
     0) _guest_shell=1 ;;                     # shell obtained: run the guest section
     3) _guest_shell=0
