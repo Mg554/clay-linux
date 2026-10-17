@@ -114,21 +114,54 @@ grep -q 'clay login:' "$guestlog" && ok "guest: console login prompt" "serial sh
 # exist, in scripts/verify-daily-loop.sh -- which logs in as root on an INSTALLED target through
 # clay-install's --admin-password and runs clay-pkg's install, sync, upgrade-all, verify-installed,
 # reboot and os-release against a real repository (65 checks, three consecutive runs).
-send 'root'
-waitfor_n 'Password:' 1 || true
-send 'clay'
-if waitfor_n 'root@clay:~#' 1; then
-    ok "guest: root login" "root@clay prompt"
-    _guest_shell=1
-else
-    _guest_shell=0
-    skip "guest: root login" "the shipped image has no working credential by design (defect E);"
-    skip "" "the guest section below is covered by scripts/verify-daily-loop.sh on an INSTALLED"
-    skip "" "target, which is installed with a credential by clay-install --admin-password"
-fi
+# THREE OUTCOMES, and they are not the same fact. This was one `if` that turned every failure into
+# a SKIP, which would have hidden a broken login path behind "no credential":
+#
+#   no "Password:" after the username                     -> FAIL. agetty/login itself is broken;
+#                                                          that is a product defect.
+#   "Password:" then "Login incorrect"                    -> SKIP. The credential is refused, which
+#                                                          is what defect E (81da83e) intends:
+#                                                          the image has no working password.
+#   "Password:" then neither within the timeout           -> FAIL. No outcome is not evidence of
+#                                                          anything, and it is never a SKIP.
+#   "Password:" then a shell prompt                       -> run the guest section exactly as before.
+#
+# The rejection is counted the same way verify-login.sh counts it (the N-th occurrence since the
+# log began), so one account's rejection cannot vouch for another's.
+_guest_login() {
+    local _before
+    _before=$(grep -c 'Login incorrect' "$guestlog" 2>/dev/null || true); _before=${_before:-0}
+    send 'root'
+    if ! waitfor_n 'Password:' 1; then
+        bad "guest: root login" "no Password prompt after username -- the login path itself is broken"
+        return 2
+    fi
+    ok "guest: username accepted" "Password prompt appeared"
+    send 'clay'
+    if waitfor_n 'root@clay:~#' 1; then
+        ok "guest: root login" "root@clay prompt"
+        return 0
+    fi
+    if waitfor_n 'Login incorrect' $(( _before + 1 )) 2>/dev/null; then
+        return 3
+    fi
+    bad "guest: root login" "no outcome after the password (neither a shell prompt nor 'Login incorrect')"
+    return 2
+}
+_guest_login; _rc=$?
+case "$_rc" in
+    0) : ;;                                   # shell: run the guest section
+    3) _guest_shell=0
+        skip "guest: root login" "the shipped image has no working credential by design (defect E):"
+        skip "" "login said 'Login incorrect'. The commands below are covered, strictly, by"
+        skip "" "scripts/verify-daily-loop.sh on an INSTALLED target (clay-install --admin-password)."
+        ;;
+    *) _guest_shell=0 ;;                      # already reported as FAIL above
+esac
 
 # Everything below needs that shell. Without one it is skipped with the reason rather than
-# failing: a boot script that cannot log in has not found a defect in clay-pkg.
+# failing: a boot script that cannot log in has not found a defect in clay-pkg -- except for the
+# three login outcomes above, which are decided on their own evidence.
 if [ "$_guest_shell" = 1 ]; then
 
 # 6) clay-pkg list shows installed packages
