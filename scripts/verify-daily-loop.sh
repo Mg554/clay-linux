@@ -573,8 +573,17 @@ def main():
         """
         mark = ("Z%sZ" % token).encode()
         before = len(seen)
+        # `|M6RC` IS PART OF THE GREP, not decoration. The exit status is appended to the same
+        # file, and every caller's pattern ("Sync complete|packages indexed", "Upgrad|up to
+        # date|FAIL", ...) does not match "M6RC=0", so the grep threw the exit status away and
+        # rc was ALWAYS None. Every check that requires rc == 0 was therefore unpassable:
+        # MEASURED on the first M6b run, "clay-pkg sync reached the repository and indexed it"
+        # FAILED while its own evidence showed "m6: 1 packages indexed; Sync complete. Total
+        # packages indexed: 1", and the STRICT verify-installed check would have failed the
+        # same way. This is the fix, not a relaxation: the status is now observed, and a
+        # non-zero exit still fails the step.
         send("clay-pkg %s > /tmp/m6.out 2>&1; echo M6RC=$? >> /tmp/m6.out; "
-             "echo %s-A; grep -E '%s' /tmp/m6.out | tail -4; echo %s-B"
+             "echo %s-A; grep -E '%s|M6RC' /tmp/m6.out | tail -6; echo %s-B"
              % (args, mark.decode(), pattern, mark.decode()))
         end = time.time() + timeout
         rx = re.compile(mark + rb"-A\r?\n(.*?)" + mark + rb"-B", re.S)

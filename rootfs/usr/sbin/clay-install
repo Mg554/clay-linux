@@ -1482,6 +1482,32 @@ for f in /etc/sway/config /usr/lib/udev/rules.d/99-clay.rules; do
         cp -p "$f" "$mount_root$f" || warn "could not copy $f"
     fi
 done
+# The three NAMES clay-halt serves, which are in no package.
+#
+# scripts/mkunion.sh gives the image /bin/{halt,poweroff,reboot} by removing whatever is there
+# and copying rootfs/usr/sbin/clay-halt over it -- busybox's applets call reboot(2) directly
+# and, in practice, did nothing at all. A package cannot carry them (this installer extracts
+# packages, and busybox's recipe no longer ships those applets precisely because the image does
+# not use them), so an installed root would have NO shutdown command at all.
+#
+# MEASURED, the M6 daily loop against a target installed by this script: the guest reached a
+# shell and `reboot -f` answered "-sh: reboot: not found", and `poweroff -f` the same. The system
+# it was driving could not be shut down or rebooted by any means.
+#
+# Deployed from the running system, like every other file in the set above, and ASSERTED rather
+# than assumed: a target with no working `reboot` cannot complete an upgrade-and-reboot cycle,
+# and nothing else in the installation would notice.
+for h in halt poweroff reboot; do
+    if [ ! -f /usr/sbin/clay-halt ]; then
+        die "/usr/sbin/clay-halt is missing from this system; /bin/$h cannot be provided"
+    fi
+    mkdir -p "$mount_root/bin" || die "could not create /bin on the target"
+    cp -p /usr/sbin/clay-halt "$mount_root/bin/$h" \
+        || die "could not install /bin/$h; an installed system with no shutdown command is not usable"
+    chmod 0755 "$mount_root/bin/$h" || die "/bin/$h is not executable after installation"
+    head -1 "$mount_root/bin/$h" 2>/dev/null | grep -q '^#!' \
+        || die "/bin/$h is not a script after installation"
+done
 [ -x "$mount_root/usr/bin/clay-session-run" ] \
     || die "clay-session-run was not deployed executable. clay-init gates the session on
        access(\"$mount_root/usr/bin/clay-session-run\", X_OK), so without it the machine
